@@ -188,7 +188,7 @@ class Core:
             did = record_decision(self.store, self.clock, "message", "suggest", [s.memory["id"]], s.reason, cid)
             lines.append(f"{s.reason}（#{s.memory['handle']}）。")
             out.append({"memory_id": s.memory["id"], "handle": s.memory["handle"], "reason": s.reason,
-                        "kind": s.kind, "decision_id": did})
+                        "kind": s.kind, "decision_id": did, "evidence_ids": [cid] if cid else []})
         for mem, why in suppressed:
             record_decision(self.store, self.clock, "message", "silent", [mem["id"]], why, cid)
         return lines, out
