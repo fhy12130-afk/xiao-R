@@ -1,0 +1,48 @@
+{
+  "set": "holdout_v2",
+  "now": "2026-10-07T20:00:00+08:00",
+  "metrics": {
+    "extraction": {
+      "singles": 22,
+      "recall": 1.0,
+      "all_fields_correct": 0.909,
+      "multi_cases": 4,
+      "multi_item_recall": 1.0,
+      "multi_exact": 1.0,
+      "negatives": 8,
+      "false_positive_rate": 0.0
+    },
+    "llm": {
+      "calls": 25,
+      "outcomes": {
+        "ok": 25
+      },
+      "avg_ms": 12268,
+      "p90_ms": 20985,
+      "model": "gpt-5.5"
+    }
+  },
+  "failures": {
+    "extraction": [
+      {
+        "text": "陈默是我本科室友，现在在深圳工作",
+        "diff": {
+          "who": {
+            "want": "陈默",
+            "got": "室友"
+          }
+        }
+      },
+      {
+        "text": "赵磊是我女朋友的哥哥，在银行上班",
+        "diff": {
+          "who": {
+            "want": "赵磊",
+            "got": "女朋友"
+          }
+        }
+      }
+    ],
+    "llm": []
+  }
+}

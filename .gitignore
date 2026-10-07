@@ -12,21 +12,27 @@ build/
 venv/
 env/
 
-# IDE
+# IDE / OS
 .idea/
 .vscode/
 *.swp
 *.swo
-
-# OS
 .DS_Store
 Thumbs.db
 
-# Environment
+# Environment and local data
 .env
 .env.local
+config.env
+*.sqlite3
+*.sqlite3-*
 
-# Test / Coverage
+# Test / coverage / caches
 .coverage
 htmlcov/
 .pytest_cache/
+.ruff_cache/
+
+# Diagnostics and generated evaluation reports
+abs-diagnose*.zip
+eval/last_report*.json

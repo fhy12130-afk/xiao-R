@@ -1,0 +1,7 @@
+# abs-lab v0.1 运行依赖（版本锁定，和 M0 骨架 pyproject 的范围兼容）
+pydantic>=2.12,<3
+fastapi>=0.128,<1
+uvicorn>=0.30,<1
+# Windows 没有系统时区库，zoneinfo 需要它；macOS/Linux 装了也无害
+tzdata>=2024.1
+keyring>=24.3

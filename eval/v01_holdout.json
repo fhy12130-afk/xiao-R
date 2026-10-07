@@ -1,0 +1,163 @@
+{
+  "note": "保留集：在 cases.json 跑完并修过规则之后才写，写完只跑一次，之后不为它改规则。用来估计「没见过的句子」上的表现。仍是同一个作者写的，正式验收请另找人写。 v0.2 改动：健康、就医相关的承诺默认标为敏感，所以「后天下午2点要去医院复查」的期望加上 sensitive。",
+  "now": "2026-10-07T20:00:00+08:00",
+  "extraction": [
+    {
+      "text": "我跟张姐说好下周一把合同发给她",
+      "kind": "commitment",
+      "category": "i_promised",
+      "who": "张姐",
+      "due": "2026-10-12"
+    },
+    {
+      "text": "爷爷让我这周日回去吃饭",
+      "kind": "commitment",
+      "category": "entrusted",
+      "who": "爷爷",
+      "due": "2026-10-11"
+    },
+    {
+      "text": "后天下午2点要去医院复查",
+      "kind": "commitment",
+      "category": "appointment",
+      "due": "2026-10-09",
+      "sensitive": true
+    },
+    {
+      "text": "提醒我周五早上带伞",
+      "kind": "commitment",
+      "category": "reminder",
+      "due": "2026-10-09"
+    },
+    {
+      "text": "我芒果过敏",
+      "kind": "preference",
+      "category": "allergy",
+      "sensitive": true
+    },
+    {
+      "text": "我不喝咖啡",
+      "kind": "preference",
+      "category": "diet"
+    },
+    {
+      "text": "我比较喜欢简短的回复",
+      "kind": "preference",
+      "category": "communication"
+    },
+    {
+      "text": "我爸的生日是3月12日",
+      "kind": "fact",
+      "category": "person_date",
+      "who": "爸爸",
+      "due": "2027-03-12"
+    },
+    {
+      "text": "同事请我帮忙周四前看一下PPT",
+      "kind": "commitment",
+      "category": "entrusted",
+      "who": "同事",
+      "due": "2026-10-08"
+    },
+    {
+      "text": "记住我的车停在B2层",
+      "kind": "fact",
+      "category": "note"
+    },
+    {
+      "text": "这家店的咖啡还不错",
+      "none": true
+    },
+    {
+      "text": "我刚才吃过饭了",
+      "none": true
+    },
+    {
+      "text": "明天天气怎么样？",
+      "none": true
+    },
+    {
+      "text": "累死了今天",
+      "none": true
+    }
+  ],
+  "time": [
+    {
+      "text": "下周日晚上8点",
+      "expect": "2026-10-18 20:00"
+    },
+    {
+      "text": "后天上午10点",
+      "expect": "2026-10-09 10:00"
+    },
+    {
+      "text": "12月25日",
+      "expect": "2026-12-25 09:00"
+    },
+    {
+      "text": "一小时后",
+      "expect": "2026-10-07 21:00"
+    },
+    {
+      "text": "周四中午",
+      "expect": "2026-10-08 12:00"
+    },
+    {
+      "text": "20号之前",
+      "expect": "2026-10-20 23:59"
+    }
+  ],
+  "seeds_from": "cases.json",
+  "retrieval": [
+    {
+      "q": "师姐找我帮什么忙来着",
+      "expect": "S2"
+    },
+    {
+      "q": "导师的会是什么时候",
+      "expect": "S3"
+    },
+    {
+      "q": "我不喜欢吃什么",
+      "expect": "S5"
+    },
+    {
+      "q": "我答应过导师什么",
+      "expect": null
+    },
+    {
+      "q": "我上周答应谁的事",
+      "expect": null
+    },
+    {
+      "q": "王老师的电话是多少",
+      "expect": null
+    }
+  ],
+  "care": [
+    {
+      "seeds": [
+        "S5"
+      ],
+      "msg": "帮我点一份牛肉面",
+      "proactivity": "standard",
+      "expect": "S5"
+    },
+    {
+      "seeds": [
+        "S7"
+      ],
+      "msg": "我下周要坐高铁去北京",
+      "proactivity": "standard",
+      "expect": null
+    },
+    {
+      "seeds": [
+        "S9"
+      ],
+      "msg": "室友问我周末有没有空",
+      "proactivity": "standard",
+      "expect": "S9"
+    }
+  ]
+}

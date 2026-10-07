@@ -1,0 +1,21 @@
+{
+  "name": "concise",
+  "display_name": "简洁版",
+  "description": "尽量少说话，只说结论。",
+  "style_prompt": "回答尽量短，只说结论，不寒暄。",
+  "templates": {
+    "greeting": "后台秘书已就绪。/帮助 查看命令。",
+    "propose": "要记吗：",
+    "saved": "已记：{title}（#{handle}）。{extra}「撤销」可删。",
+    "confirmed": "已记：{title}（#{handle}）。{extra}",
+    "rejected": "不记。",
+    "suggest_prefix": "注意：",
+    "fired_prefix": "提醒：",
+    "no_answer": "记忆里没有。",
+    "fallback": "收到。",
+    "task_offline": "离线模式，只能提醒你：",
+    "done": "已完成：{title}。",
+    "snoozed": "{when}再提醒：{title}。",
+    "dismissed": "不再提醒：{title}。"
+  }
+}

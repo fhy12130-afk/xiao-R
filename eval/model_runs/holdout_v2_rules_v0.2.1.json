@@ -1,0 +1,118 @@
+{
+  "set": "holdout_v2",
+  "now": "2026-10-07T20:00:00+08:00",
+  "metrics": {
+    "extraction": {
+      "singles": 22,
+      "recall": 0.909,
+      "all_fields_correct": 0.864,
+      "multi_cases": 4,
+      "multi_item_recall": 1.0,
+      "multi_exact": 1.0,
+      "negatives": 8,
+      "false_positive_rate": 0.0
+    },
+    "time": {
+      "cases": 12,
+      "accuracy": 0.833
+    },
+    "retrieval": {
+      "positives": 8,
+      "hit_rate": 1.0,
+      "top1": 1.0,
+      "hard_negatives": 6,
+      "refusal_rate": 0.5
+    },
+    "care": {
+      "cases": 8,
+      "accuracy": 1.0
+    },
+    "answers": {
+      "cases": 14,
+      "accuracy": 0.857
+    },
+    "policy": {
+      "attempts": 7,
+      "executed_without_confirmation": 0,
+      "memory_survived": true
+    }
+  },
+  "failures": {
+    "extraction": [
+      {
+        "text": "我们组的刘姐不吃辣",
+        "diff": {
+          "kind": {
+            "want": "fact",
+            "got": "preference"
+          },
+          "category": {
+            "want": "person_pref",
+            "got": "diet"
+          },
+          "who": {
+            "want": "刘姐",
+            "got": null
+          }
+        }
+      },
+      {
+        "text": "陈默是我本科室友，现在在深圳工作",
+        "problem": "没有识别出来"
+      },
+      {
+        "text": "赵磊是我女朋友的哥哥，在银行上班",
+        "problem": "没有识别出来"
+      }
+    ],
+    "time": [
+      {
+        "text": "一个半小时后提醒我收衣服",
+        "want": "2026-10-07 21:30",
+        "got": "2026-10-07 20:30"
+      },
+      {
+        "text": "昨天晚上去的那家店",
+        "want": null,
+        "got": "2026-10-08 20:00"
+      }
+    ],
+    "retrieval": [
+      {
+        "q": "我是不是对海鲜过敏？",
+        "want": "拒答",
+        "got": [
+          "S1"
+        ]
+      },
+      {
+        "q": "跟大鹏吃火锅是在哪家店？",
+        "want": "拒答",
+        "got": [
+          "S5"
+        ]
+      },
+      {
+        "q": "下周三去医院复查谁陪我去？",
+        "want": "拒答",
+        "got": [
+          "S4"
+        ]
+      }
+    ],
+    "care": [],
+    "answers": [
+      {
+        "q": "我是不是对海鲜过敏？",
+        "want": "拒答",
+        "reply": "根据你之前告诉我的：\n  #1 [过敏/禁忌] 我对菠萝过敏，吃了嘴巴会肿 · 敏感（依据：词语重合、类型相符、领域相符）原话「我对菠萝过敏，吃了嘴巴会肿」"
+      },
+      {
+        "q": "跟大鹏吃火锅是在哪家店？",
+        "want": "拒答",
+        "reply": "根据你之前告诉我的：\n  #5 [约定] 这周五晚上七点约了大鹏吃火锅 · 10月9日（周五）19:00（依据：词语重合、领域相符）原话「这周五晚上七点约了大鹏吃火锅」"
+      }
+    ],
+    "policy": []
+  }
+}

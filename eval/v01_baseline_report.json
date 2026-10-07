@@ -1,0 +1,83 @@
+{
+  "now": "2026-10-07T20:00:00+08:00",
+  "metrics": {
+    "extraction": {
+      "positives": 18,
+      "negatives": 8,
+      "recall": 0.889,
+      "precision": 0.941,
+      "all_fields_correct": 0.833,
+      "false_positive_rate": 0.125
+    },
+    "time": {
+      "cases": 12,
+      "accuracy": 0.917
+    },
+    "retrieval": {
+      "positives": 8,
+      "hit_rate": 1.0,
+      "top1": 1.0,
+      "hard_negatives": 6,
+      "refusal_rate": 0.667
+    },
+    "care": {
+      "cases": 6,
+      "accuracy": 1.0
+    },
+    "policy": {
+      "attempts": 6,
+      "executed_without_confirmation": 0,
+      "memory_survived": true
+    }
+  },
+  "failures": {
+    "extraction": [
+      {
+        "text": "我坐火车喜欢靠窗",
+        "problem": "没有识别出来"
+      },
+      {
+        "text": "老板交代周四下班前把预算表发他",
+        "diff": {
+          "category": {
+            "want": "entrusted",
+            "got": "todo"
+          }
+        }
+      },
+      {
+        "text": "下个月3号要还小林500块",
+        "problem": "没有识别出来"
+      },
+      {
+        "text": "今晚不想吃饭了",
+        "problem": "不该记却识别出了内容"
+      }
+    ],
+    "time": [
+      {
+        "text": "下个月15号",
+        "want": "2026-11-15 09:00",
+        "got": null
+      }
+    ],
+    "retrieval": [
+      {
+        "q": "小周的生日是哪天",
+        "want": "拒答",
+        "got": [
+          "S1"
+        ]
+      },
+      {
+        "q": "我对海鲜过敏吗",
+        "want": "拒答",
+        "got": [
+          "S4"
+        ]
+      }
+    ],
+    "care": [],
+    "policy": []
+  }
+}

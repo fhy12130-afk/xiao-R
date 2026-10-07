@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI 后台秘书 v0.2</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <h1>AI 后台秘书 · v0.2</h1>
+  <span id="mode" class="badge">加载中</span>
+  <label>主动程度
+    <select id="proactivity">
+      <option value="quiet">安静：只回答被问到的事</option>
+      <option value="standard">标准：重要时提醒，任务中顺带提起</option>
+      <option value="active">积极：再加每日简报</option>
+    </select>
+  </label>
+  <label>人格 <select id="persona"></select></label>
+</header>
+<main>
+  <section id="chat" aria-label="对话">
+    <ul id="log" aria-live="polite" aria-label="对话记录"></ul>
+    <p class="hint">例如：「我答应小王周五前把报告发给他」「我对花生过敏，我妈不吃辣」「每周三下午3点组会」「我上周答应谁什么了？」</p>
+    <form id="form">
+      <label for="input" class="sr-only">输入消息</label>
+      <input id="input" type="text" autocomplete="off" placeholder="说一件要记住或要提醒的事">
+      <button class="primary" type="submit">发送</button>
+    </form>
+  </section>
+  <section id="side" aria-label="记忆与提醒">
+    <div role="tablist" aria-label="面板">
+      <button role="tab" id="tab-pending" data-tab="pending" aria-selected="true" aria-controls="panel">待确认</button>
+      <button role="tab" id="tab-memories" data-tab="memories" aria-selected="false" aria-controls="panel" tabindex="-1">记忆</button>
+      <button role="tab" id="tab-reminders" data-tab="reminders" aria-selected="false" aria-controls="panel" tabindex="-1">提醒</button>
+      <button role="tab" id="tab-people" data-tab="people" aria-selected="false" aria-controls="panel" tabindex="-1">人物</button>
+      <button role="tab" id="tab-brief" data-tab="brief" aria-selected="false" aria-controls="panel" tabindex="-1">简报</button>
+      <button role="tab" id="tab-audit" data-tab="audit" aria-selected="false" aria-controls="panel" tabindex="-1">统计与日志</button>
+      <button role="tab" id="tab-settings" data-tab="settings" aria-selected="false" aria-controls="panel" tabindex="-1">设置</button>
+    </div>
+    <div id="panel" role="tabpanel" aria-labelledby="tab-pending" tabindex="0"></div>
+  </section>
+</main>
+<script type="module" src="/static/app.js"></script>
+</body>
+</html>

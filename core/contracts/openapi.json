@@ -1,0 +1,2706 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "AI Background Secretary contract",
+    "version": "0.3.0",
+    "description": "Machine-readable M0 v0.3 data contract."
+  },
+  "paths": {},
+  "components": {
+    "schemas": {
+      "Source": {
+        "additionalProperties": false,
+        "properties": {
+          "type": {
+            "title": "Type",
+            "type": "string"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Name"
+          },
+          "uri": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Uri"
+          }
+        },
+        "required": [
+          "type"
+        ],
+        "title": "Source",
+        "type": "object"
+      },
+      "SourceRef": {
+        "additionalProperties": false,
+        "properties": {
+          "type": {
+            "title": "Type",
+            "type": "string"
+          },
+          "value": {
+            "title": "Value",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "value"
+        ],
+        "title": "SourceRef",
+        "type": "object"
+      },
+      "Conversation": {
+        "additionalProperties": false,
+        "properties": {
+          "platform": {
+            "title": "Platform",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Title"
+          }
+        },
+        "required": [
+          "platform",
+          "id"
+        ],
+        "title": "Conversation",
+        "type": "object"
+      },
+      "ContextItem": {
+        "$defs": {
+          "Conversation": {
+            "additionalProperties": false,
+            "properties": {
+              "platform": {
+                "title": "Platform",
+                "type": "string"
+              },
+              "id": {
+                "title": "Id",
+                "type": "string"
+              },
+              "title": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Title"
+              }
+            },
+            "required": [
+              "platform",
+              "id"
+            ],
+            "title": "Conversation",
+            "type": "object"
+          },
+          "Source": {
+            "additionalProperties": false,
+            "properties": {
+              "type": {
+                "title": "Type",
+                "type": "string"
+              },
+              "name": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Name"
+              },
+              "uri": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Uri"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "title": "Source",
+            "type": "object"
+          },
+          "SourceRef": {
+            "additionalProperties": false,
+            "properties": {
+              "type": {
+                "title": "Type",
+                "type": "string"
+              },
+              "value": {
+                "title": "Value",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "value"
+            ],
+            "title": "SourceRef",
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "description": "An original context record from an active or passive input source.",
+        "properties": {
+          "id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Id"
+          },
+          "modality": {
+            "default": "text",
+            "enum": [
+              "text",
+              "image",
+              "audio",
+              "video",
+              "mixed"
+            ],
+            "title": "Modality",
+            "type": "string"
+          },
+          "source": {
+            "$ref": "#/components/schemas/Source"
+          },
+          "timestamp": {
+            "title": "Timestamp",
+            "type": "string"
+          },
+          "content": {
+            "title": "Content",
+            "type": "string"
+          },
+          "structured_fields": {
+            "additionalProperties": true,
+            "title": "Structured Fields",
+            "type": "object"
+          },
+          "source_ref": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SourceRef"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "embedding_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Embedding Ref"
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Tags",
+            "type": "array"
+          },
+          "confidence": {
+            "default": 1.0,
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "Confidence",
+            "type": "number"
+          },
+          "created_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Created At"
+          },
+          "plugin_id": {
+            "default": "builtin.chat",
+            "title": "Plugin Id",
+            "type": "string"
+          },
+          "trust": {
+            "default": "trusted",
+            "enum": [
+              "trusted",
+              "untrusted"
+            ],
+            "title": "Trust",
+            "type": "string"
+          },
+          "author": {
+            "default": "self",
+            "enum": [
+              "self",
+              "other",
+              "system"
+            ],
+            "title": "Author",
+            "type": "string"
+          },
+          "conversation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Conversation"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "retain_until": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Retain Until"
+          }
+        },
+        "required": [
+          "source",
+          "timestamp",
+          "content"
+        ],
+        "title": "ContextItem",
+        "type": "object"
+      },
+      "MemoryItem": {
+        "additionalProperties": false,
+        "description": "A memory or pending candidate (``status=pending_confirm``).",
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "handle": {
+            "title": "Handle",
+            "type": "integer"
+          },
+          "kind": {
+            "enum": [
+              "commitment",
+              "preference",
+              "fact"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "category": {
+            "title": "Category",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "content": {
+            "title": "Content",
+            "type": "string"
+          },
+          "obj": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Obj"
+          },
+          "domains": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Domains",
+            "type": "array"
+          },
+          "sensitivity": {
+            "default": "normal",
+            "enum": [
+              "normal",
+              "sensitive"
+            ],
+            "title": "Sensitivity",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "pending_confirm",
+              "active",
+              "paused",
+              "done",
+              "dismissed"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "counterpart": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Counterpart"
+          },
+          "direction": {
+            "anyOf": [
+              {
+                "enum": [
+                  "i_promised",
+                  "entrusted_to_me",
+                  "appointment",
+                  "self"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Direction"
+          },
+          "due_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Due At"
+          },
+          "due_has_time": {
+            "default": false,
+            "title": "Due Has Time",
+            "type": "boolean"
+          },
+          "recurrence": {
+            "anyOf": [
+              {
+                "enum": [
+                  "daily",
+                  "weekdays",
+                  "weekly",
+                  "monthly",
+                  "yearly"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Recurrence"
+          },
+          "source_context_id": {
+            "title": "Source Context Id",
+            "type": "string"
+          },
+          "confidence": {
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "Confidence",
+            "type": "number"
+          },
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "updated_at": {
+            "title": "Updated At",
+            "type": "string"
+          },
+          "confirmed_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Confirmed At"
+          },
+          "origin": {
+            "default": "chat",
+            "enum": [
+              "chat",
+              "passive",
+              "learning",
+              "agent"
+            ],
+            "title": "Origin",
+            "type": "string"
+          },
+          "plugin_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Plugin Id"
+          },
+          "reason": {
+            "default": "",
+            "title": "Reason",
+            "type": "string"
+          },
+          "evidence_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Evidence Ids",
+            "type": "array"
+          },
+          "dedupe_key": {
+            "default": "",
+            "title": "Dedupe Key",
+            "type": "string"
+          },
+          "updates_memory_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Updates Memory Id"
+          },
+          "expires_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Expires At"
+          }
+        },
+        "required": [
+          "id",
+          "handle",
+          "kind",
+          "category",
+          "title",
+          "content",
+          "status",
+          "source_context_id",
+          "confidence",
+          "created_at",
+          "updated_at"
+        ],
+        "title": "MemoryItem",
+        "type": "object"
+      },
+      "Reminder": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "memory_id": {
+            "title": "Memory Id",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "due",
+              "followup",
+              "snooze",
+              "overdue"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "fire_at": {
+            "title": "Fire At",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "scheduled",
+              "fired",
+              "done",
+              "snoozed",
+              "dismissed",
+              "cancelled"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          },
+          "fired_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Fired At"
+          }
+        },
+        "required": [
+          "id",
+          "memory_id",
+          "kind",
+          "fire_at",
+          "status",
+          "reason"
+        ],
+        "title": "Reminder",
+        "type": "object"
+      },
+      "CareDecision": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "trigger": {
+            "enum": [
+              "message",
+              "reminder",
+              "brief"
+            ],
+            "title": "Trigger",
+            "type": "string"
+          },
+          "outcome": {
+            "enum": [
+              "silent",
+              "ask",
+              "suggest",
+              "remind"
+            ],
+            "title": "Outcome",
+            "type": "string"
+          },
+          "memory_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Memory Ids",
+            "type": "array"
+          },
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          },
+          "context_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Context Id"
+          },
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "reaction": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Reaction"
+          }
+        },
+        "required": [
+          "id",
+          "trigger",
+          "outcome",
+          "memory_ids",
+          "reason",
+          "created_at"
+        ],
+        "title": "CareDecision",
+        "type": "object"
+      },
+      "ActionRequest": {
+        "additionalProperties": false,
+        "description": "The v0.1 action request; risk is always re-evaluated by Core.",
+        "properties": {
+          "action_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Action Id"
+          },
+          "action_type": {
+            "title": "Action Type",
+            "type": "string"
+          },
+          "task_desc": {
+            "title": "Task Desc",
+            "type": "string"
+          },
+          "params": {
+            "additionalProperties": true,
+            "title": "Params",
+            "type": "object"
+          },
+          "context_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Context Ids",
+            "type": "array"
+          },
+          "requested_by": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Requested By",
+            "type": "object"
+          },
+          "risk_level": {
+            "anyOf": [
+              {
+                "enum": [
+                  "low",
+                  "medium",
+                  "high",
+                  "critical"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Risk Level"
+          },
+          "requires_confirmation": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Requires Confirmation"
+          },
+          "created_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Created At"
+          }
+        },
+        "required": [
+          "action_type",
+          "task_desc"
+        ],
+        "title": "ActionRequest",
+        "type": "object"
+      },
+      "ActionError": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "retryable": {
+            "default": false,
+            "title": "Retryable",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "code",
+          "message"
+        ],
+        "title": "ActionError",
+        "type": "object"
+      },
+      "Confirmation": {
+        "additionalProperties": false,
+        "properties": {
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "risk_level": {
+            "enum": [
+              "low",
+              "medium",
+              "high",
+              "critical"
+            ],
+            "title": "Risk Level",
+            "type": "string"
+          }
+        },
+        "required": [
+          "title",
+          "message",
+          "risk_level"
+        ],
+        "title": "Confirmation",
+        "type": "object"
+      },
+      "ActionResult": {
+        "$defs": {
+          "ActionError": {
+            "additionalProperties": false,
+            "properties": {
+              "code": {
+                "title": "Code",
+                "type": "string"
+              },
+              "message": {
+                "title": "Message",
+                "type": "string"
+              },
+              "retryable": {
+                "default": false,
+                "title": "Retryable",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ],
+            "title": "ActionError",
+            "type": "object"
+          },
+          "Confirmation": {
+            "additionalProperties": false,
+            "properties": {
+              "title": {
+                "title": "Title",
+                "type": "string"
+              },
+              "message": {
+                "title": "Message",
+                "type": "string"
+              },
+              "risk_level": {
+                "enum": [
+                  "low",
+                  "medium",
+                  "high",
+                  "critical"
+                ],
+                "title": "Risk Level",
+                "type": "string"
+              }
+            },
+            "required": [
+              "title",
+              "message",
+              "risk_level"
+            ],
+            "title": "Confirmation",
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "properties": {
+          "action_id": {
+            "title": "Action Id",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "completed",
+              "requires_confirmation",
+              "failed",
+              "denied",
+              "cancelled"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "result": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Result"
+          },
+          "confirmation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Confirmation"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ActionError"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "log_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Log Ref"
+          },
+          "started_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Started At"
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Finished At"
+          }
+        },
+        "required": [
+          "action_id",
+          "status"
+        ],
+        "title": "ActionResult",
+        "type": "object"
+      },
+      "Requester": {
+        "additionalProperties": false,
+        "properties": {
+          "type": {
+            "enum": [
+              "user",
+              "engine",
+              "agent",
+              "plugin"
+            ],
+            "title": "Type",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "id"
+        ],
+        "title": "Requester",
+        "type": "object"
+      },
+      "Approval": {
+        "$defs": {
+          "Requester": {
+            "additionalProperties": false,
+            "properties": {
+              "type": {
+                "enum": [
+                  "user",
+                  "engine",
+                  "agent",
+                  "plugin"
+                ],
+                "title": "Type",
+                "type": "string"
+              },
+              "id": {
+                "title": "Id",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "id"
+            ],
+            "title": "Requester",
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "save",
+              "action",
+              "plan",
+              "profile"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "detail": {
+            "title": "Detail",
+            "type": "string"
+          },
+          "risk": {
+            "enum": [
+              "low",
+              "medium",
+              "high",
+              "critical"
+            ],
+            "title": "Risk",
+            "type": "string"
+          },
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          },
+          "evidence_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Evidence Ids",
+            "type": "array"
+          },
+          "reversible": {
+            "title": "Reversible",
+            "type": "boolean"
+          },
+          "payload_ref": {
+            "title": "Payload Ref",
+            "type": "string"
+          },
+          "presentation": {
+            "enum": [
+              "inline",
+              "inbox",
+              "toast",
+              "modal"
+            ],
+            "title": "Presentation",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "pending",
+              "approved",
+              "rejected",
+              "expired",
+              "edited"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "requested_by": {
+            "$ref": "#/components/schemas/Requester"
+          },
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "expires_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Expires At"
+          },
+          "resolved_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Resolved At"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "title",
+          "detail",
+          "risk",
+          "reason",
+          "reversible",
+          "payload_ref",
+          "presentation",
+          "status",
+          "requested_by",
+          "created_at"
+        ],
+        "title": "Approval",
+        "type": "object"
+      },
+      "Budget": {
+        "additionalProperties": false,
+        "properties": {
+          "usd": {
+            "minimum": 0.0,
+            "title": "Usd",
+            "type": "number"
+          },
+          "seconds": {
+            "minimum": 0.0,
+            "title": "Seconds",
+            "type": "number"
+          }
+        },
+        "required": [
+          "usd",
+          "seconds"
+        ],
+        "title": "Budget",
+        "type": "object"
+      },
+      "Spent": {
+        "additionalProperties": false,
+        "properties": {
+          "usd": {
+            "default": 0.0,
+            "minimum": 0.0,
+            "title": "Usd",
+            "type": "number"
+          },
+          "seconds": {
+            "default": 0.0,
+            "minimum": 0.0,
+            "title": "Seconds",
+            "type": "number"
+          },
+          "tokens": {
+            "default": 0,
+            "minimum": 0,
+            "title": "Tokens",
+            "type": "integer"
+          }
+        },
+        "title": "Spent",
+        "type": "object"
+      },
+      "SubTaskResult": {
+        "additionalProperties": false,
+        "properties": {
+          "summary": {
+            "title": "Summary",
+            "type": "string"
+          },
+          "sources": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Sources",
+            "type": "array"
+          }
+        },
+        "required": [
+          "summary"
+        ],
+        "title": "SubTaskResult",
+        "type": "object"
+      },
+      "SubTask": {
+        "$defs": {
+          "SubTaskResult": {
+            "additionalProperties": false,
+            "properties": {
+              "summary": {
+                "title": "Summary",
+                "type": "string"
+              },
+              "sources": {
+                "items": {
+                  "type": "string"
+                },
+                "title": "Sources",
+                "type": "array"
+              }
+            },
+            "required": [
+              "summary"
+            ],
+            "title": "SubTaskResult",
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "goal": {
+            "title": "Goal",
+            "type": "string"
+          },
+          "depends_on": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Depends On",
+            "type": "array"
+          },
+          "tools": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Tools",
+            "type": "array"
+          },
+          "model_role": {
+            "enum": [
+              "planner",
+              "worker",
+              "fast",
+              "local"
+            ],
+            "title": "Model Role",
+            "type": "string"
+          },
+          "success_check": {
+            "title": "Success Check",
+            "type": "string"
+          },
+          "max_steps": {
+            "minimum": 1,
+            "title": "Max Steps",
+            "type": "integer"
+          },
+          "tainted": {
+            "default": false,
+            "title": "Tainted",
+            "type": "boolean"
+          },
+          "status": {
+            "enum": [
+              "waiting",
+              "running",
+              "done",
+              "failed",
+              "skipped"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "result": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SubTaskResult"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
+        "required": [
+          "id",
+          "goal",
+          "model_role",
+          "success_check",
+          "max_steps",
+          "status"
+        ],
+        "title": "SubTask",
+        "type": "object"
+      },
+      "Plan": {
+        "$defs": {
+          "SubTask": {
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "title": "Id",
+                "type": "string"
+              },
+              "goal": {
+                "title": "Goal",
+                "type": "string"
+              },
+              "depends_on": {
+                "items": {
+                  "type": "string"
+                },
+                "title": "Depends On",
+                "type": "array"
+              },
+              "tools": {
+                "items": {
+                  "type": "string"
+                },
+                "title": "Tools",
+                "type": "array"
+              },
+              "model_role": {
+                "enum": [
+                  "planner",
+                  "worker",
+                  "fast",
+                  "local"
+                ],
+                "title": "Model Role",
+                "type": "string"
+              },
+              "success_check": {
+                "title": "Success Check",
+                "type": "string"
+              },
+              "max_steps": {
+                "minimum": 1,
+                "title": "Max Steps",
+                "type": "integer"
+              },
+              "tainted": {
+                "default": false,
+                "title": "Tainted",
+                "type": "boolean"
+              },
+              "status": {
+                "enum": [
+                  "waiting",
+                  "running",
+                  "done",
+                  "failed",
+                  "skipped"
+                ],
+                "title": "Status",
+                "type": "string"
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/SubTaskResult"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              }
+            },
+            "required": [
+              "id",
+              "goal",
+              "model_role",
+              "success_check",
+              "max_steps",
+              "status"
+            ],
+            "title": "SubTask",
+            "type": "object"
+          },
+          "SubTaskResult": {
+            "additionalProperties": false,
+            "properties": {
+              "summary": {
+                "title": "Summary",
+                "type": "string"
+              },
+              "sources": {
+                "items": {
+                  "type": "string"
+                },
+                "title": "Sources",
+                "type": "array"
+              }
+            },
+            "required": [
+              "summary"
+            ],
+            "title": "SubTaskResult",
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "properties": {
+          "summary": {
+            "title": "Summary",
+            "type": "string"
+          },
+          "subtasks": {
+            "items": {
+              "$ref": "#/components/schemas/SubTask"
+            },
+            "title": "Subtasks",
+            "type": "array"
+          },
+          "risk_ceiling": {
+            "title": "Risk Ceiling",
+            "type": "string"
+          },
+          "est_usd": {
+            "minimum": 0.0,
+            "title": "Est Usd",
+            "type": "number"
+          },
+          "est_seconds": {
+            "minimum": 0.0,
+            "title": "Est Seconds",
+            "type": "number"
+          },
+          "questions": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Questions"
+          }
+        },
+        "required": [
+          "summary",
+          "risk_ceiling",
+          "est_usd",
+          "est_seconds"
+        ],
+        "title": "Plan",
+        "type": "object"
+      },
+      "TaskReportItem": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "summary": {
+            "title": "Summary",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "summary"
+        ],
+        "title": "TaskReportItem",
+        "type": "object"
+      },
+      "TaskCost": {
+        "additionalProperties": false,
+        "properties": {
+          "usd": {
+            "minimum": 0.0,
+            "title": "Usd",
+            "type": "number"
+          },
+          "seconds": {
+            "minimum": 0.0,
+            "title": "Seconds",
+            "type": "number"
+          }
+        },
+        "required": [
+          "usd",
+          "seconds"
+        ],
+        "title": "TaskCost",
+        "type": "object"
+      },
+      "TaskReport": {
+        "$defs": {
+          "TaskCost": {
+            "additionalProperties": false,
+            "properties": {
+              "usd": {
+                "minimum": 0.0,
+                "title": "Usd",
+                "type": "number"
+              },
+              "seconds": {
+                "minimum": 0.0,
+                "title": "Seconds",
+                "type": "number"
+              }
+            },
+            "required": [
+              "usd",
+              "seconds"
+            ],
+            "title": "TaskCost",
+            "type": "object"
+          },
+          "TaskReportItem": {
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "title": "Id",
+                "type": "string"
+              },
+              "summary": {
+                "title": "Summary",
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "summary"
+            ],
+            "title": "TaskReportItem",
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "properties": {
+          "summary": {
+            "title": "Summary",
+            "type": "string"
+          },
+          "per_subtask": {
+            "items": {
+              "$ref": "#/components/schemas/TaskReportItem"
+            },
+            "title": "Per Subtask",
+            "type": "array"
+          },
+          "actions_taken": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Actions Taken",
+            "type": "array"
+          },
+          "pending_approvals": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Pending Approvals",
+            "type": "array"
+          },
+          "sources": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Sources",
+            "type": "array"
+          },
+          "cost": {
+            "$ref": "#/components/schemas/TaskCost"
+          }
+        },
+        "required": [
+          "summary",
+          "cost"
+        ],
+        "title": "TaskReport",
+        "type": "object"
+      },
+      "Task": {
+        "$defs": {
+          "Budget": {
+            "additionalProperties": false,
+            "properties": {
+              "usd": {
+                "minimum": 0.0,
+                "title": "Usd",
+                "type": "number"
+              },
+              "seconds": {
+                "minimum": 0.0,
+                "title": "Seconds",
+                "type": "number"
+              }
+            },
+            "required": [
+              "usd",
+              "seconds"
+            ],
+            "title": "Budget",
+            "type": "object"
+          },
+          "Plan": {
+            "additionalProperties": false,
+            "properties": {
+              "summary": {
+                "title": "Summary",
+                "type": "string"
+              },
+              "subtasks": {
+                "items": {
+                  "$ref": "#/components/schemas/SubTask"
+                },
+                "title": "Subtasks",
+                "type": "array"
+              },
+              "risk_ceiling": {
+                "title": "Risk Ceiling",
+                "type": "string"
+              },
+              "est_usd": {
+                "minimum": 0.0,
+                "title": "Est Usd",
+                "type": "number"
+              },
+              "est_seconds": {
+                "minimum": 0.0,
+                "title": "Est Seconds",
+                "type": "number"
+              },
+              "questions": {
+                "anyOf": [
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Questions"
+              }
+            },
+            "required": [
+              "summary",
+              "risk_ceiling",
+              "est_usd",
+              "est_seconds"
+            ],
+            "title": "Plan",
+            "type": "object"
+          },
+          "Spent": {
+            "additionalProperties": false,
+            "properties": {
+              "usd": {
+                "default": 0.0,
+                "minimum": 0.0,
+                "title": "Usd",
+                "type": "number"
+              },
+              "seconds": {
+                "default": 0.0,
+                "minimum": 0.0,
+                "title": "Seconds",
+                "type": "number"
+              },
+              "tokens": {
+                "default": 0,
+                "minimum": 0,
+                "title": "Tokens",
+                "type": "integer"
+              }
+            },
+            "title": "Spent",
+            "type": "object"
+          },
+          "SubTask": {
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "title": "Id",
+                "type": "string"
+              },
+              "goal": {
+                "title": "Goal",
+                "type": "string"
+              },
+              "depends_on": {
+                "items": {
+                  "type": "string"
+                },
+                "title": "Depends On",
+                "type": "array"
+              },
+              "tools": {
+                "items": {
+                  "type": "string"
+                },
+                "title": "Tools",
+                "type": "array"
+              },
+              "model_role": {
+                "enum": [
+                  "planner",
+                  "worker",
+                  "fast",
+                  "local"
+                ],
+                "title": "Model Role",
+                "type": "string"
+              },
+              "success_check": {
+                "title": "Success Check",
+                "type": "string"
+              },
+              "max_steps": {
+                "minimum": 1,
+                "title": "Max Steps",
+                "type": "integer"
+              },
+              "tainted": {
+                "default": false,
+                "title": "Tainted",
+                "type": "boolean"
+              },
+              "status": {
+                "enum": [
+                  "waiting",
+                  "running",
+                  "done",
+                  "failed",
+                  "skipped"
+                ],
+                "title": "Status",
+                "type": "string"
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/SubTaskResult"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              }
+            },
+            "required": [
+              "id",
+              "goal",
+              "model_role",
+              "success_check",
+              "max_steps",
+              "status"
+            ],
+            "title": "SubTask",
+            "type": "object"
+          },
+          "SubTaskResult": {
+            "additionalProperties": false,
+            "properties": {
+              "summary": {
+                "title": "Summary",
+                "type": "string"
+              },
+              "sources": {
+                "items": {
+                  "type": "string"
+                },
+                "title": "Sources",
+                "type": "array"
+              }
+            },
+            "required": [
+              "summary"
+            ],
+            "title": "SubTaskResult",
+            "type": "object"
+          },
+          "TaskCost": {
+            "additionalProperties": false,
+            "properties": {
+              "usd": {
+                "minimum": 0.0,
+                "title": "Usd",
+                "type": "number"
+              },
+              "seconds": {
+                "minimum": 0.0,
+                "title": "Seconds",
+                "type": "number"
+              }
+            },
+            "required": [
+              "usd",
+              "seconds"
+            ],
+            "title": "TaskCost",
+            "type": "object"
+          },
+          "TaskReport": {
+            "additionalProperties": false,
+            "properties": {
+              "summary": {
+                "title": "Summary",
+                "type": "string"
+              },
+              "per_subtask": {
+                "items": {
+                  "$ref": "#/components/schemas/TaskReportItem"
+                },
+                "title": "Per Subtask",
+                "type": "array"
+              },
+              "actions_taken": {
+                "items": {
+                  "type": "string"
+                },
+                "title": "Actions Taken",
+                "type": "array"
+              },
+              "pending_approvals": {
+                "items": {
+                  "type": "string"
+                },
+                "title": "Pending Approvals",
+                "type": "array"
+              },
+              "sources": {
+                "items": {
+                  "type": "string"
+                },
+                "title": "Sources",
+                "type": "array"
+              },
+              "cost": {
+                "$ref": "#/components/schemas/TaskCost"
+              }
+            },
+            "required": [
+              "summary",
+              "cost"
+            ],
+            "title": "TaskReport",
+            "type": "object"
+          },
+          "TaskReportItem": {
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "title": "Id",
+                "type": "string"
+              },
+              "summary": {
+                "title": "Summary",
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "summary"
+            ],
+            "title": "TaskReportItem",
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "request": {
+            "title": "Request",
+            "type": "string"
+          },
+          "context_id": {
+            "title": "Context Id",
+            "type": "string"
+          },
+          "complexity": {
+            "enum": [
+              "S0",
+              "S1",
+              "S2",
+              "S3",
+              "clarify"
+            ],
+            "title": "Complexity",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "planning",
+              "awaiting_approval",
+              "running",
+              "verifying",
+              "done",
+              "failed",
+              "cancelled"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "plan": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Plan"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "report": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TaskReport"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "budget": {
+            "$ref": "#/components/schemas/Budget"
+          },
+          "spent": {
+            "$ref": "#/components/schemas/Spent"
+          },
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "updated_at": {
+            "title": "Updated At",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "request",
+          "context_id",
+          "complexity",
+          "status",
+          "budget",
+          "created_at",
+          "updated_at"
+        ],
+        "title": "Task",
+        "type": "object"
+      },
+      "ToolCall": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "subtask_id": {
+            "title": "Subtask Id",
+            "type": "string"
+          },
+          "tool": {
+            "title": "Tool",
+            "type": "string"
+          },
+          "args_digest": {
+            "title": "Args Digest",
+            "type": "string"
+          },
+          "risk": {
+            "title": "Risk",
+            "type": "string"
+          },
+          "approval_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Approval Id"
+          },
+          "idempotency_key": {
+            "title": "Idempotency Key",
+            "type": "string"
+          },
+          "outcome": {
+            "enum": [
+              "ok",
+              "denied",
+              "failed"
+            ],
+            "title": "Outcome",
+            "type": "string"
+          },
+          "ms": {
+            "minimum": 0.0,
+            "title": "Ms",
+            "type": "number"
+          }
+        },
+        "required": [
+          "id",
+          "subtask_id",
+          "tool",
+          "args_digest",
+          "risk",
+          "idempotency_key",
+          "outcome",
+          "ms"
+        ],
+        "title": "ToolCall",
+        "type": "object"
+      },
+      "ProfileTrait": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "domain": {
+            "enum": [
+              "schedule",
+              "reminder",
+              "communication",
+              "food",
+              "travel",
+              "work",
+              "people",
+              "device",
+              "shopping",
+              "other"
+            ],
+            "title": "Domain",
+            "type": "string"
+          },
+          "key": {
+            "title": "Key",
+            "type": "string"
+          },
+          "value": {
+            "title": "Value",
+            "type": "string"
+          },
+          "statement": {
+            "title": "Statement",
+            "type": "string"
+          },
+          "origin": {
+            "enum": [
+              "explicit",
+              "inferred"
+            ],
+            "title": "Origin",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "proposed",
+              "active",
+              "paused",
+              "rejected"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "confidence": {
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "Confidence",
+            "type": "number"
+          },
+          "evidence_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Evidence Ids",
+            "type": "array"
+          },
+          "applies_to": {
+            "items": {
+              "enum": [
+                "reminder_timing",
+                "care",
+                "style",
+                "planner",
+                "retrieval"
+              ],
+              "type": "string"
+            },
+            "title": "Applies To",
+            "type": "array"
+          },
+          "sensitive": {
+            "title": "Sensitive",
+            "type": "boolean"
+          },
+          "first_seen": {
+            "title": "First Seen",
+            "type": "string"
+          },
+          "last_seen": {
+            "title": "Last Seen",
+            "type": "string"
+          },
+          "half_life_days": {
+            "minimum": 0.0,
+            "title": "Half Life Days",
+            "type": "number"
+          }
+        },
+        "required": [
+          "id",
+          "domain",
+          "key",
+          "value",
+          "statement",
+          "origin",
+          "status",
+          "confidence",
+          "sensitive",
+          "first_seen",
+          "last_seen",
+          "half_life_days"
+        ],
+        "title": "ProfileTrait",
+        "type": "object"
+      },
+      "Signal": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "type": {
+            "enum": [
+              "reminder_reaction",
+              "candidate_decision",
+              "edit",
+              "task_feedback",
+              "device_event",
+              "active_time",
+              "reply_style",
+              "source_rule"
+            ],
+            "title": "Type",
+            "type": "string"
+          },
+          "subject_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Subject Id"
+          },
+          "value": {
+            "title": "Value",
+            "type": "string"
+          },
+          "ts": {
+            "title": "Ts",
+            "type": "string"
+          },
+          "plugin_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Plugin Id"
+          }
+        },
+        "required": [
+          "id",
+          "type",
+          "value",
+          "ts"
+        ],
+        "title": "Signal",
+        "type": "object"
+      },
+      "PluginRuntime": {
+        "additionalProperties": false,
+        "properties": {
+          "type": {
+            "enum": [
+              "stdio",
+              "http"
+            ],
+            "title": "Type",
+            "type": "string"
+          },
+          "command": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Command"
+          },
+          "url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Url"
+          }
+        },
+        "required": [
+          "type"
+        ],
+        "title": "PluginRuntime",
+        "type": "object"
+      },
+      "PluginPermissions": {
+        "additionalProperties": false,
+        "properties": {
+          "data_read": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Data Read",
+            "type": "array"
+          },
+          "data_write": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Data Write",
+            "type": "array"
+          },
+          "network": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Network",
+            "type": "array"
+          },
+          "secrets": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Secrets",
+            "type": "array"
+          }
+        },
+        "title": "PluginPermissions",
+        "type": "object"
+      },
+      "PluginTool": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "category": {
+            "title": "Category",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "category"
+        ],
+        "title": "PluginTool",
+        "type": "object"
+      },
+      "PluginManifest": {
+        "$defs": {
+          "PluginPermissions": {
+            "additionalProperties": false,
+            "properties": {
+              "data_read": {
+                "items": {
+                  "type": "string"
+                },
+                "title": "Data Read",
+                "type": "array"
+              },
+              "data_write": {
+                "items": {
+                  "type": "string"
+                },
+                "title": "Data Write",
+                "type": "array"
+              },
+              "network": {
+                "items": {
+                  "type": "string"
+                },
+                "title": "Network",
+                "type": "array"
+              },
+              "secrets": {
+                "items": {
+                  "type": "string"
+                },
+                "title": "Secrets",
+                "type": "array"
+              }
+            },
+            "title": "PluginPermissions",
+            "type": "object"
+          },
+          "PluginRuntime": {
+            "additionalProperties": false,
+            "properties": {
+              "type": {
+                "enum": [
+                  "stdio",
+                  "http"
+                ],
+                "title": "Type",
+                "type": "string"
+              },
+              "command": {
+                "anyOf": [
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Command"
+              },
+              "url": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Url"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "title": "PluginRuntime",
+            "type": "object"
+          },
+          "PluginTool": {
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "title": "Name",
+                "type": "string"
+              },
+              "category": {
+                "title": "Category",
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "category"
+            ],
+            "title": "PluginTool",
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "version": {
+            "title": "Version",
+            "type": "string"
+          },
+          "kind": {
+            "items": {
+              "enum": [
+                "source",
+                "capability",
+                "channel"
+              ],
+              "type": "string"
+            },
+            "title": "Kind",
+            "type": "array"
+          },
+          "runtime": {
+            "$ref": "#/components/schemas/PluginRuntime"
+          },
+          "permissions": {
+            "$ref": "#/components/schemas/PluginPermissions"
+          },
+          "tools": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/PluginTool"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Tools"
+          },
+          "config_schema": {
+            "additionalProperties": true,
+            "title": "Config Schema",
+            "type": "object"
+          },
+          "retention_days": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Retention Days"
+          },
+          "homepage": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Homepage"
+          },
+          "sha256": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Sha256"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "version",
+          "runtime",
+          "permissions"
+        ],
+        "title": "PluginManifest",
+        "type": "object"
+      },
+      "PluginGrant": {
+        "additionalProperties": false,
+        "properties": {
+          "plugin_id": {
+            "title": "Plugin Id",
+            "type": "string"
+          },
+          "manifest_sha256": {
+            "title": "Manifest Sha256",
+            "type": "string"
+          },
+          "granted": {
+            "additionalProperties": true,
+            "title": "Granted",
+            "type": "object"
+          },
+          "granted_at": {
+            "title": "Granted At",
+            "type": "string"
+          },
+          "revoked_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Revoked At"
+          }
+        },
+        "required": [
+          "plugin_id",
+          "manifest_sha256",
+          "granted_at"
+        ],
+        "title": "PluginGrant",
+        "type": "object"
+      },
+      "Event": {
+        "additionalProperties": false,
+        "properties": {
+          "event_id": {
+            "title": "Event Id",
+            "type": "string"
+          },
+          "type": {
+            "enum": [
+              "candidate.created",
+              "candidate.resolved",
+              "approval.requested",
+              "approval.resolved",
+              "reminder.fired",
+              "surface.created",
+              "task.updated",
+              "subtask.updated",
+              "task.report",
+              "profile.proposed",
+              "plugin.health",
+              "memory.changed"
+            ],
+            "title": "Type",
+            "type": "string"
+          },
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "payload": {
+            "additionalProperties": true,
+            "title": "Payload",
+            "type": "object"
+          },
+          "sensitive": {
+            "default": false,
+            "title": "Sensitive",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "event_id",
+          "type",
+          "created_at"
+        ],
+        "title": "Event",
+        "type": "object"
+      },
+      "APIError": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "retryable": {
+            "default": false,
+            "title": "Retryable",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "code",
+          "message"
+        ],
+        "title": "APIError",
+        "type": "object"
+      }
+    }
+  }
+}

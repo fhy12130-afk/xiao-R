@@ -1,0 +1,231 @@
+"""内核：所有通道（CLI、Web、以后的微信）都只调用这里。
+
+一句话进来的固定流程：读回 Obsidian 里的修改 → 命令 → 确认卡片的回复
+→ 抽取（可能多条；明确要求的直接记，其余出确认卡片）→ 没抽到且是提问就从记忆里回答
+→ 关心决策（要不要顺带提起）→ 到点的提醒。
+所有入口都持有同一把锁：Web 的后台线程和请求线程不会同时改数据。
+"""
+from __future__ import annotations
+
+import threading
+from dataclasses import dataclass, field
+
+from . import answer, capabilities, commands, datatools, insights, pending, persona, render, vaultsync
+from .care import TASK_INTENT, decide, record_decision
+from .clock import Clock, to_iso
+from .config import Settings
+from .extractor import extract, is_chatter, is_question, merge
+from .llm import LLMClient
+from .interrupt import choose_presentation
+from .approvals import ApprovalService
+from core.router import route
+from .memory import MemoryService
+from .policy import Policy
+from .privacy import cloud_ok
+from .scheduler import Scheduler
+from .storage import Store
+from .vault import Vault
+
+try:  # M1 事件总线（开发源码下与已安装包都兼容）
+    from core.events import EventBus
+    from core.models.config import ModelConfig
+    from core.models.gateway import ModelGateway, Usage, UsageLedger
+    from core.observability import Metrics
+except Exception:  # pragma: no cover - 极简安装只包含 src/abs_lab 时的回退
+    EventBus = ModelConfig = ModelGateway = Usage = UsageLedger = Metrics = None
+
+
+@dataclass
+class Turn:
+    reply: str
+    proposed: list[dict] = field(default_factory=list)
+    saved: list[dict] = field(default_factory=list)
+    suggestions: list[dict] = field(default_factory=list)
+    sources: list[dict] = field(default_factory=list)
+    reminders: list[dict] = field(default_factory=list)
+
+
+class Core:
+    def __init__(self, settings: Settings | None = None, clock: Clock | None = None):
+        self.settings = settings or Settings()
+        self.settings.ensure_dirs()
+        self.clock = clock or Clock(self.settings.tz)
+        self.lock = threading.RLock()
+        self.store = Store(self.settings.db_path)
+        self.metrics = Metrics() if Metrics else None
+        self.events = EventBus(self.store.conn) if EventBus else None
+        self.model_config = ModelConfig.from_env() if ModelConfig else None
+        self.gateway = (ModelGateway(self.model_config, usage=UsageLedger(self.store.conn), audit=self._gateway_audit)
+                        if ModelGateway else None)
+        self.memory = MemoryService(self.store, Vault(self.settings.vault_dir, self.clock), self.clock)
+        self.approvals = ApprovalService(self.store, self.clock, self.events, self.memory)
+        self.scheduler = Scheduler(self.store, self.clock)
+        self.policy = Policy(self.store, self.clock, {
+            "memory.delete": self._delete_handler,
+            "calendar.export_ics": lambda p: capabilities.export_ics(self.store, self.clock, self.settings.export_dir),
+            "message.draft": capabilities.draft_message,
+            "data.export": lambda p: datatools.export_all(self),
+            "data.delete_all": lambda p: datatools.delete_all(self),
+        })
+        s = self.settings
+        self.llm = (LLMClient(s.llm_base_url, s.llm_api_key, s.llm_model, s.llm_timeout, on_call=self._llm_audit)
+                    if s.llm_enabled else None)
+
+    def _llm_audit(self, op: str, outcome: str, ms: int) -> None:
+        """每次调用模型记一条审计：操作、结果、耗时。不记内容。"""
+        self.store.audit(to_iso(self.clock.now()), "llm.call", None, op=op, outcome=outcome, ms=ms)
+        if self.metrics:
+            self.metrics.count("model.calls")
+            self.metrics.observe("model.call_ms", ms / 1000)
+        # v0.2 的兼容客户端还没有 token usage 字段，至少把调用次数纳入
+        # M1 用量表；新代码通过 ModelGateway 会记录精确 token 和费用。
+        if self.gateway and Usage and self.model_config:
+            cfg = self.model_config.role("fast")
+            self.gateway.usage.record("fast", Usage(), cfg)
+
+    def _gateway_audit(self, row: dict) -> None:
+        self.store.audit(to_iso(self.clock.now()), "gateway.call", None,
+                         role=row.get("role"), outcome=row.get("outcome"), ms=row.get("ms"),
+                         tokens=row.get("tokens", 0))
+        if self.metrics:
+            self.metrics.count("model.calls")
+            self.metrics.observe("model.call_ms", float(row.get("ms", 0)) / 1000)
+
+    def candidates(self, text: str) -> list:
+        """抽取候选：允许发给云端时先用模型，再用规则补上模型漏掉的；模型失败就只用规则。"""
+        now = self.clock.now()
+        rule = extract(text, now)
+        if not self.llm or is_question(text) or not cloud_ok(text, self.share_sensitive):
+            return rule
+        got = self.llm.extract(text, now)
+        return rule if got is None else merge(got, rule)
+
+    proactivity = property(lambda self: self.store.get_setting("proactivity"))
+    private = property(lambda self: self.store.get_setting("channel_private") == "true")
+    share_sensitive = property(lambda self: self.store.get_setting("llm_share_sensitive") == "true")
+    persona = property(lambda self: persona.load(self.store.get_setting("persona")))
+
+    def say(self, key: str, **values: str) -> str:
+        return persona.say(self.persona, key, **values)
+
+    def _delete_handler(self, params: dict) -> dict:
+        mem = self.memory.get(params.get("memory_id"))
+        if not mem:
+            raise ValueError("记忆不存在")
+        return self.memory.delete(mem)
+
+    def sync_vault(self) -> list[str]:
+        with self.lock:
+            return vaultsync.sync_from_files(self)
+
+    def handle_message(self, text: str) -> Turn:
+        with self.lock:
+            text = (text or "").strip()
+            notes = self.sync_vault()
+            if not text:
+                return Turn("\n".join(notes) or self.say("fallback"))
+            reply = commands.dispatch(self, text)
+            if reply is None:
+                reply = pending.resolve(self, text)
+            turn = Turn(reply) if reply is not None else self._process(text)
+            if notes:
+                turn.reply = "\n".join(notes + [turn.reply])
+            turn.reminders = self.tick(sync=False)
+            return turn
+
+    def _process(self, text: str) -> Turn:
+        intents = route(text, source_type="chat", trusted=True)
+        cands = self.candidates(text)
+        if not cands and is_chatter(text):  # 先判断闲聊：「在吗」不是提问
+            return Turn(self.say("fallback"))
+        if not cands and is_question(text):
+            return answer.answer(self, text)
+        cid = self.memory.log_context(text)
+        turn, lines, cards = Turn(""), [], []
+        for c in cands:
+            mem = self.memory.add(c, cid, active=c.explicit)
+            if self.events:
+                self.events.publish("candidate.created", {"memory_id": mem["id"], "status": mem["status"]},
+                                    sensitive=mem.get("sensitivity") == "sensitive", source_id=cid)
+            if c.explicit:
+                note = render.reminder_note(self.scheduler.plan(mem), self.clock)
+                lines.append(self.say("saved", title=mem["title"], handle=str(mem["handle"]), extra=note))
+                turn.saved.append(self.memory.get(mem["id"]))
+            else:
+                risk = "high" if c.sensitivity == "sensitive" or c.category in {"allergy", "diet"} else "medium"
+                presentation = choose_presentation(proactivity=self.proactivity, risk=risk, category=c.category,
+                                                   source="chat", used=0, evidence_ids=[cid])
+                intent = next((item for item in intents if item.text in c.content or c.content in item.text), None)
+                reason = f"来自主动消息：{c.content[:120]}" if intent is None else intent.reason
+                approval = self.approvals.create(
+                    kind="save", title=mem["title"], detail=mem["content"], risk=risk,
+                    reason=reason, evidence_ids=[cid],
+                    reversible=True, payload_ref=mem["id"], presentation=presentation.surface,
+                    idempotency_key=f"memory:{mem['id']}")
+                mem = dict(mem)
+                mem["approval_id"] = approval["id"]
+                mem["presentation"] = presentation.surface
+                mem["reason"] = presentation.reason
+                mem["evidence_ids"] = [cid]
+                cards.append(render.card(mem, self.clock))
+                turn.proposed.append(mem)
+        if cards:
+            lines.append(self.say("propose") + "\n" + "\n".join(cards) + "\n" + render.card_hint(len(cards)))
+        care_lines, turn.suggestions = self._care(text, cid, {m["id"] for m in turn.saved + turn.proposed})
+        if not cands and TASK_INTENT.search(text):
+            lines.append(self._task_reply(text, care_lines))
+        else:
+            lines += [self.say("suggest_prefix") + line for line in care_lines]
+        if not cands and not turn.suggestions:
+            self.store.execute("DELETE FROM context_items WHERE id = ?", (cid,))  # 没用上的原话不保存
+        turn.reply = "\n".join(lines) or self.say("fallback")
+        return turn
+
+    def _care(self, text: str, cid: str, exclude: set[str]) -> tuple[list[str], list[dict]]:
+        said, suppressed = decide(text, self.memory.list(), self.proactivity, self.private, exclude, self.clock.now())
+        lines, out = [], []
+        for s in said:
+            did = record_decision(self.store, self.clock, "message", "suggest", [s.memory["id"]], s.reason, cid)
+            lines.append(f"{s.reason}（#{s.memory['handle']}）。")
+            out.append({"memory_id": s.memory["id"], "handle": s.memory["handle"], "reason": s.reason,
+                        "kind": s.kind, "decision_id": did})
+        for mem, why in suppressed:
+            record_decision(self.store, self.clock, "message", "silent", [mem["id"]], why, cid)
+        return lines, out
+
+    def _task_reply(self, text: str, care_lines: list[str]) -> str:
+        if not self.llm or not cloud_ok(text, self.share_sensitive):
+            return (self.say("task_offline") + " ".join(care_lines)) if care_lines else self.say("fallback")
+        prefs = [m["content"] for m in self.memory.list() if m["kind"] in ("preference", "fact")
+                 and m["category"] != "note" and (m["sensitivity"] == "normal" or self.share_sensitive)]
+        reply = self.llm.chat(self.persona["style_prompt"] + "简短回答，不编造事实。已知偏好：" + "；".join(prefs), text)
+        tail = [self.say("suggest_prefix") + line for line in care_lines]  # 敏感约束在本地补上，不经过模型
+        return "\n".join([reply or self.say("fallback")] + tail)
+
+    def tick(self, sync: bool = True) -> list[dict]:
+        """到点的提醒。Web 后台线程定时调用；CLI 每轮调用；每条消息处理完也会调用。"""
+        with self.lock:
+            out = [{"reminder_id": None, "memory_id": None, "handle": None, "text": n, "sensitive": False}
+                   for n in (vaultsync.sync_from_files(self) if sync else [])]
+            self.memory.expire_pending()
+            for r in self.scheduler.tick(self.proactivity):
+                mem = r["memory"]
+                hidden = mem["sensitivity"] == "sensitive" and not self.private
+                body = "有一条敏感提醒，请到私密通道查看" if hidden else r["reason"]
+                self.memory.mirror(self.memory.get(mem["id"]))  # 重复的事排了下一次，文件跟着更新
+                out.append({"reminder_id": r["id"], "memory_id": mem["id"], "handle": mem["handle"],
+                            "sensitive": mem["sensitivity"] == "sensitive", "decision_id": r["decision_id"],
+                            "text": f"{self.say('fired_prefix')}{body}\n回复「完成 #{mem['handle']}」"
+                                    f"「推迟 #{mem['handle']}」或「不用了 #{mem['handle']}」。"})
+                if self.events:
+                    self.events.publish("reminder.fired", {"reminder_id": r["id"], "memory_id": mem["id"],
+                                                            "handle": mem["handle"]},
+                                        sensitive=mem["sensitivity"] == "sensitive", source_id=mem["id"])
+            now = self.clock.now()
+            if self.proactivity == "active" and (now.hour, now.minute) >= (8, 30) and \
+                    self.store.get_setting("last_brief") != now.date().isoformat():
+                self.store.set_setting("last_brief", now.date().isoformat())
+                record_decision(self.store, self.clock, "brief", "remind", [], "积极模式的每日简报")
+                out.append({"reminder_id": None, "memory_id": None, "handle": None, "sensitive": False,
+                            "text": insights.brief_text(self)})
+            return out

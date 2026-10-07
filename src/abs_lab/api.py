@@ -1,0 +1,173 @@
+"""Web 通道（FastAPI）。所有接口在 /api/v1 下，响应外壳沿用 M0：{ok, data, error, request_id}。
+
+安全：
+- 默认只监听 127.0.0.1。要监听其他地址必须设置 ABS_API_TOKEN，请求带 Authorization: Bearer <token>。
+- 所有写操作（非 GET）必须带请求头 X-ABS-Client。跨站网页无法在不触发 CORS 预检的情况下带这个头，
+  而本服务不开放 CORS，所以别的网站不能借你的浏览器偷偷调用本机接口。
+并发：每个接口都在内核的锁里执行；后台线程每 ABS_TICK_SECONDS 秒检查一次提醒，放进 outbox，
+网页轮询 /surface 取走。
+"""
+from __future__ import annotations
+
+import functools
+import os
+import threading
+import uuid
+import asyncio
+import json
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, Request
+from fastapi import WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+
+from . import routes_memory, routes_system
+from .core import Core
+
+WEB = Path(__file__).parent / "web"
+_STATIC = {"app.js": "text/javascript", "api.js": "text/javascript", "chat.js": "text/javascript",
+           "panels.js": "text/javascript", "style.css": "text/css"}
+
+
+def ok(data: Any) -> dict:
+    return {"ok": True, "data": data, "error": None, "request_id": f"req_{uuid.uuid4().hex[:12]}"}
+
+
+def err(code: str, message: str, status: int = 400) -> JSONResponse:
+    body = {"ok": False, "data": None, "request_id": f"req_{uuid.uuid4().hex[:12]}",
+            "error": {"code": code, "message": message, "retryable": False}}
+    return JSONResponse(body, status_code=status)
+
+
+class Outbox:
+    """后台线程发出的提醒先放这里，网页轮询时取走。"""
+
+    def __init__(self):
+        self._items: list[dict] = []
+        self._lock = threading.Lock()
+
+    def put(self, items: list[dict]) -> None:
+        with self._lock:
+            self._items.extend(items)
+
+    def drain(self) -> list[dict]:
+        with self._lock:
+            items, self._items = self._items, []
+        return items
+
+
+def create_app(core: Core | None = None, background: bool = True) -> FastAPI:
+    core = core or Core()
+    outbox, stop = Outbox(), threading.Event()
+    token = os.environ.get("ABS_API_TOKEN", "")
+
+    def loop() -> None:
+        while not stop.wait(core.settings.tick_seconds):
+            try:
+                outbox.put(core.tick())
+            except Exception as exc:  # 后台线程不能因为一次异常就停掉
+                core.store.audit("", "scheduler.error", None, error=type(exc).__name__)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        thread = threading.Thread(target=loop, name="abs-scheduler", daemon=True) if background else None
+        if thread:
+            thread.start()
+        yield
+        stop.set()
+
+    app = FastAPI(title="abs-lab", version="0.2.1", lifespan=lifespan)
+
+    @app.websocket("/api/v1/events")
+    async def events_socket(websocket: WebSocket):
+        """事件实时通道：先补发 since 之后的事件，再推送新事件和心跳。"""
+        if token and websocket.headers.get("authorization") != f"Bearer {token}":
+            await websocket.close(code=4401)
+            return
+        if not websocket.headers.get("x-abs-client"):
+            await websocket.close(code=4403)
+            return
+        await websocket.accept()
+        bus = getattr(core, "events", None)
+        if bus is None:
+            await websocket.close(code=1011)
+            return
+        private = core.private
+        since = websocket.query_params.get("since")
+        for event in bus.replay(since, private=private):
+            await websocket.send_json(event)
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue = asyncio.Queue()
+        def on_event(event: dict):
+            loop.call_soon_threadsafe(queue.put_nowait, event)
+        unsubscribe = bus.subscribe(on_event, private=private)
+        try:
+            while True:
+                try:
+                    event = await asyncio.wait_for(queue.get(), timeout=20)
+                    await websocket.send_json(event)
+                except asyncio.TimeoutError:
+                    await websocket.send_json({"type": "heartbeat", "created_at": __import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat()})
+        except WebSocketDisconnect:
+            pass
+        finally:
+            unsubscribe()
+
+    def locked(fn):
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            with core.lock:
+                return fn(*args, **kwargs)
+        return wrapper
+
+    @app.post("/api/v1/message/stream")
+    async def message_stream(request: Request):
+        """主动聊天闭环的 SSE：先返回完整 turn，再以 done 结束。
+
+        Core 仍是同步单写入者；这里在创建响应前完成一次处理，避免并发修改 SQLite。
+        """
+        try:
+            body = await request.json()
+            text = str(body.get("text") or body.get("message") or "").strip()
+        except Exception:
+            return err("INVALID_JSON", "请求体必须是 JSON。", 400)
+        if not text:
+            return err("EMPTY_MESSAGE", "消息不能为空。", 400)
+        try:
+            with core.lock:
+                turn = core.handle_message(text)
+        except Exception as exc:
+            return err("MESSAGE_FAILED", str(exc), 500)
+        payload = {"reply": turn.reply, "proposed": turn.proposed, "saved": turn.saved,
+                   "suggestions": turn.suggestions, "reminders": turn.reminders}
+        async def stream():
+            yield "event: message\ndata: " + json.dumps(ok(payload), ensure_ascii=False) + "\n\n"
+            yield "event: done\ndata: {}\n\n"
+        return StreamingResponse(stream(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+    @app.middleware("http")
+    async def guard(request: Request, call_next):
+        if request.url.path.startswith("/api/"):
+            if token and request.headers.get("authorization") != f"Bearer {token}":
+                return err("UNAUTHORIZED", "缺少或错误的令牌。", 401)
+            if request.method != "GET" and not request.headers.get("x-abs-client"):
+                return err("MISSING_CLIENT_HEADER", "写操作需要请求头 X-ABS-Client。", 403)
+        return await call_next(request)
+
+    routes_memory.register(app, core, ok, err, locked)
+    routes_system.register(app, core, ok, err, locked, outbox)
+
+    @app.get("/")
+    def index():
+        return FileResponse(WEB / "index.html")
+
+    @app.get("/static/{name}")
+    def static(name: str):
+        if name not in _STATIC:  # 白名单，避免路径穿越
+            return err("NOT_FOUND", "没有这个文件。", 404)
+        return FileResponse(WEB / name, media_type=_STATIC[name])
+
+    return app

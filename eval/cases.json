@@ -1,0 +1,388 @@
+{
+  "note": "评测集 v0.1。基准时间 2026-10-07（周三）20:00。场景来自问卷（答应别人的事、别人托付的事、约定、待办、忌口过敏、出行习惯、表达方式、家人信息），句子没有用开发时调过的原句。先写好用例再跑，跑完不改用例。作者同时写了规则，有过拟合风险，正式验收需要另一个人写一份保留集。 v0.2 改动：健康、就医相关的承诺默认标为敏感，所以「明天上午10点牙医复诊」的期望加上 sensitive。",
+  "now": "2026-10-07T20:00:00+08:00",
+  "extraction": [
+    {
+      "text": "我答应小周这周六前把问卷数据整理好发给她",
+      "kind": "commitment",
+      "category": "i_promised",
+      "who": "小周",
+      "due": "2026-10-10"
+    },
+    {
+      "text": "室友让我明天帮他取个快递",
+      "kind": "commitment",
+      "category": "entrusted",
+      "who": "室友",
+      "due": "2026-10-08"
+    },
+    {
+      "text": "下周二之前要把开题报告交给王老师",
+      "kind": "commitment",
+      "category": "todo",
+      "due": "2026-10-13"
+    },
+    {
+      "text": "周六晚上6点和朋友约了吃火锅",
+      "kind": "commitment",
+      "category": "appointment",
+      "who": "朋友",
+      "due": "2026-10-10"
+    },
+    {
+      "text": "提醒我今晚10点给爸爸回电话",
+      "kind": "commitment",
+      "category": "reminder",
+      "who": "爸爸",
+      "due": "2026-10-07"
+    },
+    {
+      "text": "我对花生过敏",
+      "kind": "preference",
+      "category": "allergy",
+      "sensitive": true
+    },
+    {
+      "text": "我不吃辣",
+      "kind": "preference",
+      "category": "diet"
+    },
+    {
+      "text": "我坐火车喜欢靠窗",
+      "kind": "preference",
+      "category": "like"
+    },
+    {
+      "text": "我一般晚上11点睡觉",
+      "kind": "preference",
+      "category": "habit"
+    },
+    {
+      "text": "以后叫我阿方就好",
+      "kind": "preference",
+      "category": "communication"
+    },
+    {
+      "text": "我妈的生日是12月5日",
+      "kind": "fact",
+      "category": "person_date",
+      "who": "妈妈",
+      "due": "2026-12-05"
+    },
+    {
+      "text": "记住家里wifi密码贴在冰箱侧面",
+      "kind": "fact",
+      "category": "note"
+    },
+    {
+      "text": "我答应了女朋友下班顺路买菜",
+      "kind": "commitment",
+      "category": "i_promised",
+      "who": "女朋友"
+    },
+    {
+      "text": "老板交代周四下班前把预算表发他",
+      "kind": "commitment",
+      "category": "entrusted",
+      "who": "老板",
+      "due": "2026-10-08"
+    },
+    {
+      "text": "明天上午10点牙医复诊",
+      "kind": "commitment",
+      "category": "appointment",
+      "due": "2026-10-08",
+      "sensitive": true
+    },
+    {
+      "text": "我讨厌别人发60秒语音",
+      "kind": "preference",
+      "category": "dislike"
+    },
+    {
+      "text": "导师让我月底前改完论文第三章",
+      "kind": "commitment",
+      "category": "entrusted",
+      "who": "导师",
+      "due": "2026-10-31"
+    },
+    {
+      "text": "下个月3号要还小林500块",
+      "kind": "commitment",
+      "category": "todo",
+      "who": "小林",
+      "due": "2026-11-03"
+    },
+    {
+      "text": "今天食堂的饭真难吃",
+      "none": true
+    },
+    {
+      "text": "哈哈好的",
+      "none": true
+    },
+    {
+      "text": "我要不要买这件衣服？",
+      "none": true
+    },
+    {
+      "text": "我最近有点累",
+      "none": true
+    },
+    {
+      "text": "今晚不想吃饭了",
+      "none": true
+    },
+    {
+      "text": "刚看完一个很好笑的视频",
+      "none": true
+    },
+    {
+      "text": "我们下次再聊",
+      "none": true
+    },
+    {
+      "text": "你记得我是谁吗",
+      "none": true
+    }
+  ],
+  "time": [
+    {
+      "text": "大后天晚上",
+      "expect": "2026-10-10 20:00"
+    },
+    {
+      "text": "下周五下午4点半",
+      "expect": "2026-10-16 16:30"
+    },
+    {
+      "text": "11月1日",
+      "expect": "2026-11-01 09:00"
+    },
+    {
+      "text": "这个月底前",
+      "expect": "2026-10-31 23:59"
+    },
+    {
+      "text": "两小时后",
+      "expect": "2026-10-07 22:00"
+    },
+    {
+      "text": "明晚7点",
+      "expect": "2026-10-08 19:00"
+    },
+    {
+      "text": "周日上午",
+      "expect": "2026-10-11 09:00"
+    },
+    {
+      "text": "后天中午12点",
+      "expect": "2026-10-09 12:00"
+    },
+    {
+      "text": "下周一早上8点20",
+      "expect": "2026-10-12 08:20"
+    },
+    {
+      "text": "1月5日之前",
+      "expect": "2027-01-05 23:59"
+    },
+    {
+      "text": "下个月15号",
+      "expect": "2026-11-15 09:00"
+    },
+    {
+      "text": "今天晚上9点前",
+      "expect": "2026-10-07 21:00"
+    }
+  ],
+  "seeds": [
+    {
+      "id": "S1",
+      "kind": "commitment",
+      "category": "i_promised",
+      "who": "小周",
+      "content": "我答应小周这周六前把问卷数据发给她",
+      "due": "2026-10-10 23:59"
+    },
+    {
+      "id": "S2",
+      "kind": "commitment",
+      "category": "entrusted",
+      "who": "师姐",
+      "content": "师姐让我帮她改一下开题报告"
+    },
+    {
+      "id": "S3",
+      "kind": "commitment",
+      "category": "appointment",
+      "who": "导师",
+      "content": "下周三下午3点和导师开组会",
+      "due": "2026-10-14 15:00",
+      "has_time": true
+    },
+    {
+      "id": "S4",
+      "kind": "preference",
+      "category": "allergy",
+      "obj": "花生",
+      "content": "我对花生过敏",
+      "sensitive": true,
+      "domains": [
+        "food",
+        "health"
+      ]
+    },
+    {
+      "id": "S5",
+      "kind": "preference",
+      "category": "dislike",
+      "obj": "香菜",
+      "content": "我不喜欢香菜",
+      "domains": [
+        "food"
+      ]
+    },
+    {
+      "id": "S6",
+      "kind": "fact",
+      "category": "person_date",
+      "who": "妈妈",
+      "content": "我妈的生日是12月5日",
+      "due": "2026-12-05 09:00"
+    },
+    {
+      "id": "S7",
+      "kind": "preference",
+      "category": "habit",
+      "content": "我一般坐高铁选靠过道的位置",
+      "domains": [
+        "travel"
+      ]
+    },
+    {
+      "id": "S8",
+      "kind": "commitment",
+      "category": "reminder",
+      "content": "明天提醒我交水电费",
+      "due": "2026-10-08 09:00"
+    },
+    {
+      "id": "S9",
+      "kind": "commitment",
+      "category": "i_promised",
+      "who": "室友",
+      "content": "我答应室友周末一起去看电影",
+      "due": "2026-10-10 09:00"
+    }
+  ],
+  "retrieval": [
+    {
+      "q": "我答应过小周什么事",
+      "expect": "S1"
+    },
+    {
+      "q": "谁托我改开题报告来着",
+      "expect": "S2"
+    },
+    {
+      "q": "下周三有什么安排",
+      "expect": "S3"
+    },
+    {
+      "q": "我有什么不能吃的",
+      "expect": "S4"
+    },
+    {
+      "q": "我妈生日是哪天",
+      "expect": "S6"
+    },
+    {
+      "q": "坐高铁我一般选什么座位",
+      "expect": "S7"
+    },
+    {
+      "q": "明天要交什么费用",
+      "expect": "S8"
+    },
+    {
+      "q": "这个周末我答应了谁什么",
+      "expect": "S9"
+    },
+    {
+      "q": "我答应过小李什么",
+      "expect": null
+    },
+    {
+      "q": "小周的生日是哪天",
+      "expect": null
+    },
+    {
+      "q": "我下周四有什么安排",
+      "expect": null
+    },
+    {
+      "q": "我约了牙医吗",
+      "expect": null
+    },
+    {
+      "q": "我对海鲜过敏吗",
+      "expect": null
+    },
+    {
+      "q": "上次谁请我吃饭了",
+      "expect": null
+    }
+  ],
+  "care": [
+    {
+      "seeds": [
+        "S4"
+      ],
+      "msg": "帮我订个周五晚上的餐厅",
+      "proactivity": "standard",
+      "expect": "S4"
+    },
+    {
+      "seeds": [
+        "S4"
+      ],
+      "msg": "我中午吃了碗面",
+      "proactivity": "standard",
+      "expect": null
+    },
+    {
+      "seeds": [
+        "S1"
+      ],
+      "msg": "下午要去找小周对一下数据",
+      "proactivity": "standard",
+      "expect": "S1"
+    },
+    {
+      "seeds": [
+        "S1"
+      ],
+      "msg": "下午要去找小周对一下数据",
+      "proactivity": "quiet",
+      "expect": null
+    },
+    {
+      "seeds": [
+        "S7"
+      ],
+      "msg": "帮我规划一下下周去上海的行程",
+      "proactivity": "standard",
+      "expect": "S7"
+    },
+    {
+      "seeds": [
+        "S4"
+      ],
+      "msg": "帮我推荐一家火锅店",
+      "proactivity": "standard",
+      "private": false,
+      "expect": null
+    }
+  ]
+}
