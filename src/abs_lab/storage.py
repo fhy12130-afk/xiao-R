@@ -47,7 +47,7 @@ CREATE INDEX IF NOT EXISTS idx_mem_status ON memories(status);
 CREATE INDEX IF NOT EXISTS idx_rem_fire ON reminders(status, fire_at);
 """
 
-SCHEMA_VERSION = "2"
+SCHEMA_VERSION = "4"
 
 DEFAULT_SETTINGS = {
     "proactivity": "standard",  # quiet / standard / active，见 care.py

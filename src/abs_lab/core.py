@@ -31,8 +31,11 @@ try:  # M1 事件总线（开发源码下与已安装包都兼容）
     from core.models.config import ModelConfig
     from core.models.gateway import ModelGateway, Usage, UsageLedger
     from core.observability import Metrics
+    from core.ingest import IngestService
+    from core.plugins import GrantStore, PluginHost
 except Exception:  # pragma: no cover - 极简安装只包含 src/abs_lab 时的回退
     EventBus = ModelConfig = ModelGateway = Usage = UsageLedger = Metrics = None
+    IngestService = GrantStore = PluginHost = None
 
 
 @dataclass
@@ -59,6 +62,9 @@ class Core:
                         if ModelGateway else None)
         self.memory = MemoryService(self.store, Vault(self.settings.vault_dir, self.clock), self.clock)
         self.approvals = ApprovalService(self.store, self.clock, self.events, self.memory)
+        self.grants = GrantStore(self.store.conn, audit=self.store.audit) if GrantStore else None
+        self.plugin_host = PluginHost(self.grants) if PluginHost else None
+        self.ingest = IngestService(self) if IngestService else None
         self.scheduler = Scheduler(self.store, self.clock)
         self.policy = Policy(self.store, self.clock, {
             "memory.delete": self._delete_handler,
@@ -133,6 +139,24 @@ class Core:
             turn.reminders = self.tick(sync=False)
             return turn
 
+    def _candidate_approval(self, mem: dict, candidate, context_id: str, *,
+                            origin: str = "chat", plugin_id: str | None = None) -> dict:
+        """统一为主动和被动候选生成 Approval，并附上来源依据。"""
+        risk = "high" if candidate.sensitivity == "sensitive" or candidate.category in {"allergy", "diet"} else "medium"
+        source = "passive" if origin == "passive" else "chat"
+        presentation = choose_presentation(proactivity=self.proactivity, risk=risk, category=candidate.category,
+                                           source=source, used=0, evidence_ids=[context_id])
+        reason = f"来自{'被动来源' if origin == 'passive' else '主动消息'}：{candidate.content[:120]}"
+        approval = self.approvals.create(
+            kind="save", title=mem["title"], detail=mem["content"], risk=risk, reason=reason,
+            evidence_ids=[context_id], reversible=True, payload_ref=mem["id"],
+            presentation=presentation.surface, idempotency_key=f"memory:{mem['id']}")
+        out = dict(mem)
+        out.update({"approval_id": approval["id"], "presentation": presentation.surface,
+                    "reason": presentation.reason, "evidence_ids": [context_id],
+                    "origin": origin, "plugin_id": plugin_id})
+        return out
+
     def _process(self, text: str) -> Turn:
         intents = route(text, source_type="chat", trusted=True)
         cands = self.candidates(text)
@@ -152,21 +176,10 @@ class Core:
                 lines.append(self.say("saved", title=mem["title"], handle=str(mem["handle"]), extra=note))
                 turn.saved.append(self.memory.get(mem["id"]))
             else:
-                risk = "high" if c.sensitivity == "sensitive" or c.category in {"allergy", "diet"} else "medium"
-                presentation = choose_presentation(proactivity=self.proactivity, risk=risk, category=c.category,
-                                                   source="chat", used=0, evidence_ids=[cid])
+                mem = self._candidate_approval(mem, c, cid)
                 intent = next((item for item in intents if item.text in c.content or c.content in item.text), None)
-                reason = f"来自主动消息：{c.content[:120]}" if intent is None else intent.reason
-                approval = self.approvals.create(
-                    kind="save", title=mem["title"], detail=mem["content"], risk=risk,
-                    reason=reason, evidence_ids=[cid],
-                    reversible=True, payload_ref=mem["id"], presentation=presentation.surface,
-                    idempotency_key=f"memory:{mem['id']}")
-                mem = dict(mem)
-                mem["approval_id"] = approval["id"]
-                mem["presentation"] = presentation.surface
-                mem["reason"] = presentation.reason
-                mem["evidence_ids"] = [cid]
+                if intent is not None:
+                    mem["reason"] = intent.reason
                 cards.append(render.card(mem, self.clock))
                 turn.proposed.append(mem)
         if cards:

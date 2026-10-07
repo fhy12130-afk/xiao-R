@@ -1,0 +1,22 @@
+id = "home.assistant"
+name = "Home Assistant 设备"
+version = "0.1.0"
+kind = ["capability"]
+runtime = { type = "http", url = "http://homeassistant.local/api/mcp" }
+
+[permissions]
+data_read = ["devices.read"]
+data_write = ["devices.control"]
+network = ["homeassistant.local"]
+secrets = ["home_assistant.long_lived_token"]
+
+[[tools]]
+name = "entity.list"
+category = "info.read"
+
+[[tools]]
+name = "entity.action"
+category = "device.switch"
+
+[config_schema]
+url = { type = "string" }

@@ -84,6 +84,10 @@ def main(argv: list[str] | None = None) -> int:
     for name, desc in (("tick", "检查到点的提醒"), ("brief", "今日简报"), ("stats", "第一阶段验收统计"),
                        ("export", "导出全部数据到 JSON"), ("sync", "读回你在 Obsidian 里对 Markdown 的修改")):
         sub.add_parser(name, help=desc)
+    plugin_cmd = sub.add_parser("plugin", help="校验和管理插件")
+    plugin_sub = plugin_cmd.add_subparsers(dest="plugin_action", required=True)
+    plugin_validate = plugin_sub.add_parser("validate", help="校验 plugin.toml 清单")
+    plugin_validate.add_argument("path")
     llm_check = sub.add_parser("llm-check", help="按模型角色检查连接（只发虚构内容）")
     llm_check.add_argument("--role", choices=("planner", "worker", "fast", "local"))
     args = p.parse_args(argv)
@@ -97,6 +101,20 @@ def main(argv: list[str] | None = None) -> int:
         if args.offline:
             os.environ["ABS_OFFLINE"] = "1"
         return serve(args.host, args.port)
+    if args.cmd == "plugin":
+        if args.plugin_action == "validate":
+            from core.plugins.manifest import load_manifest
+            try:
+                manifest_path = Path(args.path)
+                if manifest_path.is_dir():
+                    manifest_path = manifest_path / "plugin.toml"
+                manifest = load_manifest(manifest_path)
+            except Exception as exc:
+                print(f"校验失败：{exc}", file=sys.stderr)
+                return 2
+            print(f"校验通过：{manifest.id} {manifest.version} sha256={manifest.digest}")
+            return 0
+
     if args.cmd == "secrets":
         from core.secrets import SecretStore
         store = SecretStore()

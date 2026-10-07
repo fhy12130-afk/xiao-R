@@ -81,4 +81,4 @@ def test_migrates_v01_database(tmp_path):
     store = Store(db)
     cols = {r["name"] for r in store.all("PRAGMA table_info(memories)")}
     assert "vault_hash" in cols and store.one("SELECT title FROM memories WHERE id = 'mem_old'")["title"] == "t"
-    assert store.get_setting("schema_version") == "2"
+    assert store.get_setting("schema_version") == "4"

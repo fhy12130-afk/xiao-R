@@ -1,0 +1,19 @@
+id = "calendar.ics"
+name = "只读日历"
+version = "0.1.0"
+kind = ["source"]
+runtime = { type = "http", url = "https://calendar.invalid" }
+retention_days = 90
+
+[permissions]
+data_read = ["calendar.read"]
+data_write = []
+network = []
+secrets = []
+
+[[tools]]
+name = "calendar.poll"
+category = "calendar.read"
+
+[config_schema]
+url = { type = "string" }

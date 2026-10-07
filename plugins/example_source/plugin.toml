@@ -1,0 +1,18 @@
+id = "example.source"
+name = "示例输入插件"
+version = "0.1.0"
+kind = ["source"]
+runtime = { type = "stdio", command = ["python", "-m", "example_source"] }
+
+[permissions]
+data_read = ["context.read"]
+data_write = ["context.create"]
+network = []
+secrets = []
+
+[[tools]]
+name = "source.poll"
+category = "info.read"
+
+[config_schema]
+interval_seconds = { type = "integer", minimum = 30 }

@@ -43,13 +43,13 @@ def test_migrate_legacy_database_preserves_rows_and_enables_wal(tmp_path: Path) 
     conn.commit()
     conn.close()
 
-    assert migrate(db_path) == 3
+    assert migrate(db_path) == 4
     report = integrity_check(db_path)
     assert report["ok"] is True
 
     conn = connect(db_path, readonly=True)
     try:
-        assert current_version(conn) == 3
+        assert current_version(conn) == 4
         assert conn.execute("SELECT value FROM settings WHERE key='legacy'").fetchone()[0] == "yes"
         assert conn.execute("SELECT content FROM memories WHERE id='m1'").fetchone()[0] == "body"
         assert conn.execute("SELECT vault_hash FROM memories WHERE id='m1'").fetchone()[0] is None

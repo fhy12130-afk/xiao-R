@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 from typing import Optional
+import os
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from pydantic import BaseModel, Field
 
 from . import commands, insights, persona
@@ -25,6 +26,14 @@ class ModelRolesPatch(BaseModel):
 class ApprovalDecision(BaseModel):
     decision: str
     fields: dict = Field(default_factory=dict)
+
+
+class PluginInstall(BaseModel):
+    path: str
+
+
+class PluginGrant(BaseModel):
+    granted: dict = Field(default_factory=dict)
 
 
 def register(app: FastAPI, core, ok, err, locked, outbox) -> None:
@@ -61,9 +70,52 @@ def register(app: FastAPI, core, ok, err, locked, outbox) -> None:
         if getattr(core, "model_config", None):
             model_roles = {name: {"model": cfg.model, "enabled": cfg.enabled} for name, cfg in core.model_config.roles.items()}
         return ok({"status": "ok", "version": "0.2.1", "llm": bool(core.llm), "proactivity": core.proactivity,
-                   "components": {"database": "ok", "events": "ok" if getattr(core, "events", None) else "disabled"},
-                   "models": model_roles, "plugins": {},
+                   "components": {"database": "ok", "events": "ok" if getattr(core, "events", None) else "disabled",
+                                   "ingest": "ok" if getattr(core, "ingest", None) else "disabled"},
+                   "models": model_roles,
+                   "plugins": {"items": core.plugin_host.list() if getattr(core, "plugin_host", None) else [],
+                               "health": core.ingest.health() if getattr(core, "ingest", None) else []},
                    "metrics": core.metrics.snapshot() if getattr(core, "metrics", None) else {}})
+
+    @app.get("/api/v1/plugins")
+    @locked
+    def plugins():
+        return ok({"items": core.plugin_host.list() if getattr(core, "plugin_host", None) else []})
+
+    @app.post("/api/v1/plugins/install")
+    @locked
+    def install_plugin(body: PluginInstall):
+        if not getattr(core, "plugin_host", None):
+            return err("PLUGINS_UNAVAILABLE", "插件宿主不可用。", 503)
+        try:
+            manifest = core.plugin_host.install(body.path)
+            return ok({"manifest": manifest.to_dict(), "digest": manifest.digest, "status": "installed"})
+        except Exception as exc:
+            return err("PLUGIN_INSTALL_FAILED", str(exc), 422)
+
+    @app.post("/api/v1/plugins/{plugin_id}/grant")
+    @locked
+    def grant_plugin(plugin_id: str, body: PluginGrant):
+        host = getattr(core, "plugin_host", None)
+        if not host or plugin_id not in {item["id"] for item in host.list()}:
+            return err("PLUGIN_NOT_FOUND", "插件不存在。", 404)
+        manifest = host._plugins[plugin_id].manifest
+        try:
+            grant = core.grants.grant(manifest, body.granted or None)
+            return ok({"grant": grant})
+        except Exception as exc:
+            return err("PLUGIN_GRANT_FAILED", str(exc), 422)
+
+    @app.post("/api/v1/plugins/{plugin_id}/disable")
+    @locked
+    def disable_plugin(plugin_id: str):
+        host = getattr(core, "plugin_host", None)
+        if not host or plugin_id not in {item["id"] for item in host.list()}:
+            return err("PLUGIN_NOT_FOUND", "插件不存在。", 404)
+        host.stop(plugin_id)
+        if core.grants:
+            core.grants.revoke(plugin_id)
+        return ok({"plugin_id": plugin_id, "status": "disabled"})
 
     @app.get("/api/v1/models")
     def models():
@@ -159,12 +211,37 @@ def register(app: FastAPI, core, ok, err, locked, outbox) -> None:
 
     @app.post("/api/v1/capture")
     @locked
-    def capture(items: list[ContextItem]):
-        """M0 /capture：adapter 上报原始上下文。只存原文，不自动生成记忆。"""
-        ids = [core.memory.log_context(i.content, i.source.type, i.source.name or "", i.structured_fields,
-                                       i.tags, i.timestamp, i.source_ref.model_dump() if i.source_ref else None)
-               for i in items]
-        return ok({"accepted": len(ids), "rejected": 0, "items": [{"id": i, "status": "accepted"} for i in ids]})
+    def capture(items: list[dict], request: Request):
+        """内置/插件推送统一进入 ingest；外部插件必须提供独立令牌。"""
+        payload_ids = {str(item.get("plugin_id") or "builtin.chat") for item in items}
+        if len(payload_ids) != 1:
+            return err("MIXED_PLUGIN_BATCH", "一批 capture 只能来自同一个插件。", 422)
+        header_plugin = request.headers.get("x-abs-plugin-id")
+        plugin_id = header_plugin or next(iter(payload_ids), "builtin.chat")
+        if header_plugin and payload_ids != {"builtin.chat"} and payload_ids != {header_plugin}:
+            return err("PLUGIN_ID_MISMATCH", "请求头插件身份与正文不一致。", 422)
+        if plugin_id not in {"builtin.chat", "builtin.paste"}:
+            if not header_plugin:
+                return err("PLUGIN_ID_REQUIRED", "外部插件必须通过 X-ABS-Plugin-ID 声明身份。", 401)
+            host = getattr(core, "plugin_host", None)
+            loaded = host._plugins.get(plugin_id) if host else None
+            if not loaded or not core.grants or not core.grants.valid(loaded.manifest):
+                return err("PLUGIN_UNAUTHORIZED", "插件未安装或尚未授权当前清单。", 401)
+            token = request.headers.get("x-abs-plugin-token")
+            auth = request.headers.get("authorization", "")
+            if not token and auth.lower().startswith("bearer "):
+                token = auth[7:]
+            safe = "".join(ch if ch.isalnum() else "_" for ch in plugin_id).upper()
+            expected = os.environ.get(f"ABS_PLUGIN_TOKEN_{safe}") or os.environ.get("ABS_PLUGIN_TOKEN")
+            if not expected or token != expected:
+                return err("PLUGIN_UNAUTHORIZED", "插件推送需要有效的插件令牌。", 401)
+        if not getattr(core, "ingest", None):
+            return err("INGEST_UNAVAILABLE", "摄取流水线不可用。", 503)
+        report = core.ingest.ingest(items, plugin_id=plugin_id, now=core.clock.now())
+        return ok({"accepted": report.accepted, "rejected": report.invalid, "duplicates": report.duplicates,
+                   "discarded_other": report.discarded_other, "candidates": report.candidates,
+                   "items": [{"id": context_id, "status": "accepted"} for context_id in report.context_ids],
+                   "errors": report.errors})
 
     @app.post("/api/v1/action")
     @locked

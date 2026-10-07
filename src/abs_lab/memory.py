@@ -28,15 +28,20 @@ class MemoryService:
 
     def log_context(self, content: str, source_type: str = "chat", source_name: str = "local",
                     structured: dict | None = None, tags: list | None = None,
-                    timestamp: str | None = None, source_ref: dict | None = None) -> str:
+                    timestamp: str | None = None, source_ref: dict | None = None,
+                    *, plugin_id: str = "builtin.chat", trust: str = "trusted",
+                    author: str = "self", retain_until: str | None = None,
+                    content_hash: str | None = None) -> str:
         cid, now = new_id("ctx"), self._now()
         self.store.execute(
             "INSERT INTO context_items(id, modality, source_type, source_name, timestamp, content, "
-            "structured_fields, source_ref, tags, confidence, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            "structured_fields, source_ref, tags, confidence, created_at, plugin_id, trust, author, "
+            "retain_until, content_hash) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (cid, "text", source_type, source_name, timestamp or now, content,
              json.dumps(structured or {}, ensure_ascii=False),
              json.dumps(source_ref, ensure_ascii=False) if source_ref else None,
-             json.dumps(tags or [], ensure_ascii=False), 1.0, now))
+             json.dumps(tags or [], ensure_ascii=False), 1.0, now, plugin_id, trust, author,
+             retain_until, content_hash))
         return cid
 
     def add(self, c: Candidate, context_id: str, active: bool) -> dict[str, Any]:

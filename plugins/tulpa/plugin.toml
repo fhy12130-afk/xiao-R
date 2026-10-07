@@ -1,0 +1,22 @@
+id = "tulpa.qq"
+name = "Tulpa QQ 只读输入"
+version = "0.1.0"
+kind = ["source"]
+runtime = { type = "http", url = "http://127.0.0.1:18777/mcp" }
+retention_days = 30
+
+[permissions]
+data_read = ["messages.read"]
+data_write = []
+network = ["127.0.0.1:18777"]
+secrets = ["tulpa.qq.bearer_token"]
+
+[[tools]]
+name = "abs_poll"
+category = "info.read"
+
+[config_schema]
+platform = { type = "string", enum = ["qq"] }
+conversation_ids = { type = "array", minItems = 1 }
+start_date = { type = "string" }
+poll_interval_seconds = { type = "integer", minimum = 60, default = 300 }

@@ -187,10 +187,49 @@ def _migration_3_m1_indexes(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migration_4_m3_plugin_ingest(conn: sqlite3.Connection) -> None:
+    """M3 source provenance, retention, dedupe and plugin grants."""
+    for table, column, definition in (
+        ("context_items", "plugin_id", "TEXT NOT NULL DEFAULT 'builtin.chat'"),
+        ("context_items", "trust", "TEXT NOT NULL DEFAULT 'trusted'"),
+        ("context_items", "author", "TEXT NOT NULL DEFAULT 'self'"),
+        ("context_items", "retain_until", "TEXT"),
+        ("context_items", "content_hash", "TEXT"),
+        ("memories", "origin", "TEXT NOT NULL DEFAULT 'chat'"),
+        ("memories", "plugin_id", "TEXT"),
+        ("memories", "reason", "TEXT NOT NULL DEFAULT ''"),
+        ("memories", "evidence_ids", "TEXT NOT NULL DEFAULT '[]'"),
+        ("memories", "dedupe_key", "TEXT NOT NULL DEFAULT ''"),
+        ("memories", "updates_memory_id", "TEXT"),
+        ("memories", "expires_at", "TEXT"),
+    ):
+        _ensure_column(conn, table, column, definition)
+    conn.executescript(
+        """
+        DROP INDEX IF EXISTS idx_context_content_ref;
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_context_content_ref ON context_items(plugin_id, content_hash, source_ref);
+        CREATE INDEX IF NOT EXISTS idx_context_retain ON context_items(retain_until);
+        CREATE INDEX IF NOT EXISTS idx_memory_dedupe ON memories(dedupe_key, created_at);
+        CREATE INDEX IF NOT EXISTS idx_memory_origin ON memories(origin, plugin_id);
+        CREATE TABLE IF NOT EXISTS plugin_grants (
+          plugin_id TEXT PRIMARY KEY, manifest_sha256 TEXT NOT NULL, granted TEXT NOT NULL,
+          granted_at TEXT NOT NULL, revoked_at TEXT
+        );
+        CREATE TABLE IF NOT EXISTS plugin_cursors (
+          plugin_id TEXT PRIMARY KEY, cursor TEXT, updated_at TEXT NOT NULL, invalid_count INTEGER NOT NULL DEFAULT 0,
+          duplicate_count INTEGER NOT NULL DEFAULT 0
+        );
+        """
+    )
+    conn.execute("INSERT INTO settings(key, value) VALUES ('schema_version', ?) "
+                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value", ("4",))
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, "base_schema", _migration_1_base_schema),
     Migration(2, "legacy_columns", _migration_2_legacy_columns),
     Migration(3, "m1_indexes", _migration_3_m1_indexes),
+    Migration(4, "m3_plugin_ingest", _migration_4_m3_plugin_ingest),
 )
 
 
