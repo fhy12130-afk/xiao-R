@@ -80,6 +80,7 @@ def delete_all(core, params: dict | None = None) -> dict:
     tables = _user_tables(core)
     preserved = {"audit_log", "schema_migrations"}
     counts: dict[str, int] = {}
+    schema_version = core.store.get_setting("schema_version") or "4"
     with core.store.lock:
         core.store.conn.execute("PRAGMA foreign_keys=OFF")
         for table in tables:
@@ -102,7 +103,7 @@ def delete_all(core, params: dict | None = None) -> dict:
             from .storage import DEFAULT_SETTINGS
             for key, value in DEFAULT_SETTINGS.items():
                 core.store.conn.execute("INSERT INTO settings(key,value) VALUES(?,?)", (key, value))
-            core.store.conn.execute("INSERT INTO settings(key,value) VALUES('schema_version',?)", ("4",))
+            core.store.conn.execute("INSERT INTO settings(key,value) VALUES('schema_version',?)", (schema_version,))
         if "sqlite_sequence" in tables:
             core.store.conn.execute("DELETE FROM sqlite_sequence WHERE name != 'audit_log'")
         core.store.conn.commit()
