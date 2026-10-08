@@ -219,6 +219,25 @@ def _migration_4_m3_plugin_ingest(conn: sqlite3.Connection) -> None:
           plugin_id TEXT PRIMARY KEY, cursor TEXT, updated_at TEXT NOT NULL, invalid_count INTEGER NOT NULL DEFAULT 0,
           duplicate_count INTEGER NOT NULL DEFAULT 0
         );
+        -- M4 task execution tables are additive to the M3 migration so a
+        -- freshly opened Core database is ready before TaskStore is created.
+        CREATE TABLE IF NOT EXISTS tasks (
+          id TEXT PRIMARY KEY, request TEXT NOT NULL, context_id TEXT NOT NULL,
+          complexity TEXT NOT NULL, status TEXT NOT NULL, plan TEXT, report TEXT,
+          budget TEXT NOT NULL, spent TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS subtasks (
+          id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+          payload TEXT NOT NULL, status TEXT NOT NULL, updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS task_tool_calls (
+          id TEXT PRIMARY KEY, task_id TEXT NOT NULL, subtask_id TEXT NOT NULL,
+          tool TEXT NOT NULL, args_digest TEXT NOT NULL, risk TEXT NOT NULL,
+          approval_id TEXT, idempotency_key TEXT UNIQUE NOT NULL, outcome TEXT NOT NULL,
+          ms REAL NOT NULL, created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
+        CREATE INDEX IF NOT EXISTS idx_subtasks_task ON subtasks(task_id);
         """
     )
     conn.execute("INSERT INTO settings(key, value) VALUES ('schema_version', ?) "
