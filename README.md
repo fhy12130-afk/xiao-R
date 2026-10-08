@@ -74,6 +74,8 @@ Tulpa、QQ/微信、日历和笔记文件夹等被动输入属于 M3；M1 只保
 
 所有评测都在离线规则模式下运行，命令是 `python eval/run_eval.py <集合>`。
 
+发布前的统一门禁是 `.venv/bin/python eval/run_all.py`，会同时检查开发集、M4 Agent、40 条不可信内容注入、M5 学习和性能预算；阈值集中在 [`eval/thresholds.json`](eval/thresholds.json)。
+
 - `cases`、`v01_holdout`：开发集，规则按这两份调过，分数都是 1.0，不能当作准确率。
 - `holdout_v2`：独立保留集。由一个看不到代码的任务按产品说明写成，只运行一次，不为它改规则。下表是第一次运行的结果（`eval/holdout_v2_first_run.json`）。
 

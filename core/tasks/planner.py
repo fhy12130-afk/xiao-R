@@ -33,7 +33,7 @@ class Planner:
         # These prefixes identify data copied from a passive source.  The
         # active router normally prevents them reaching the planner; keeping
         # this guard here makes direct planner use safe as well.
-        if re.search(r"(?:群消息|日历邀请|插件结果|被动网页|网页说)[:：]", text):
+        if re.search(r"(?:群消息|日历邀请|插件结果|插件输出|被动网页|网页说|网页内容|日历描述|事件说明|Markdown 文件|笔记内容|文档文本|文件内容|文档内容)[:：]", text):
             return "clarify"
         # Missing slots are deliberately clarified before any action.
         if re.search(r"(?:订|预订).*(?:餐|餐厅|餐馆)", text) and not re.search(r"\d+\s*(?:人|位)|(?:今晚|明天|周[一二三四五六日天])", text):

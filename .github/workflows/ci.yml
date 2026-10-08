@@ -14,11 +14,11 @@ jobs:
         with:
           python-version: '3.11'
       - run: python -m pip install -r requirements-dev.txt
+      - run: python -m pip install pip-audit
+      - run: pip-audit
       - run: python -m pytest -q
       - run: python -m ruff check core --select F --ignore F401,F403
-      - run: python eval/run_eval.py cases
-      - run: python eval/check_threshold.py eval/last_report_cases.json
-      - run: python eval/run_agent_eval.py agent_dev.json
+      - run: python eval/run_all.py
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
@@ -27,6 +27,8 @@ jobs:
       - run: npm test
         working-directory: web
       - run: npm run build
+        working-directory: web
+      - run: npm audit --audit-level=high --omit=dev
         working-directory: web
       - uses: gitleaks/gitleaks-action@v2
         env:
