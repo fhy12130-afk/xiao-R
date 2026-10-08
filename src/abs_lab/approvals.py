@@ -14,8 +14,11 @@ _DECISIONS = {"approve", "reject", "edit"}
 
 
 class ApprovalService:
-    def __init__(self, store: Store, clock: Clock, events=None, memory=None):
+    def __init__(self, store: Store, clock: Clock, events=None, memory=None, on_resolved: Callable[[dict, str, dict], None] | None = None):
         self.store, self.clock, self.events, self.memory = store, clock, events, memory
+        # M4 task execution subscribes to plan approvals.  Keep the callback
+        # optional so the M2 memory approval flow remains unchanged.
+        self.on_resolved = on_resolved
         self.store.execute("""
         CREATE TABLE IF NOT EXISTS approvals (
           id TEXT PRIMARY KEY, idempotency_key TEXT UNIQUE, kind TEXT NOT NULL,
@@ -129,6 +132,16 @@ class ApprovalService:
         if self.events:
             self.events.publish("approval.resolved", {"approval_id": approval_id, "decision": decision,
                                                        "status": status}, source_id=approval_id)
+        if self.on_resolved:
+            # The callback runs after the row has been committed and receives
+            # the public row.  A task engine may use this to start an approved
+            # plan; callback errors must not turn an already resolved click
+            # into a 500 response.
+            try:
+                self.on_resolved(row, decision, fields)
+            except Exception as exc:  # pragma: no cover - defensive boundary
+                self.store.audit(now, "approval.callback_failed", approval_id,
+                                 error=type(exc).__name__)
         return row
 
 

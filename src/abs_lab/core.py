@@ -33,9 +33,10 @@ try:  # M1 事件总线（开发源码下与已安装包都兼容）
     from core.observability import Metrics
     from core.ingest import IngestService
     from core.plugins import GrantStore, PluginHost
+    from core.tasks import TaskEngine, TaskStore
 except Exception:  # pragma: no cover - 极简安装只包含 src/abs_lab 时的回退
     EventBus = ModelConfig = ModelGateway = Usage = UsageLedger = Metrics = None
-    IngestService = GrantStore = PluginHost = None
+    IngestService = GrantStore = PluginHost = TaskEngine = TaskStore = None
 
 
 @dataclass
@@ -65,6 +66,10 @@ class Core:
         self.grants = GrantStore(self.store.conn, audit=self.store.audit) if GrantStore else None
         self.plugin_host = PluginHost(self.grants) if PluginHost else None
         self.ingest = IngestService(self) if IngestService else None
+        self.task_store = TaskStore(self.store.conn) if TaskStore else None
+        self.tasks = TaskEngine(self.task_store, event_bus=self.events) if TaskEngine and self.task_store else None
+        if self.tasks:
+            self.approvals.on_resolved = self._task_approval_resolved
         self.scheduler = Scheduler(self.store, self.clock)
         self.policy = Policy(self.store, self.clock, {
             "memory.delete": self._delete_handler,
@@ -76,6 +81,36 @@ class Core:
         s = self.settings
         self.llm = (LLMClient(s.llm_base_url, s.llm_api_key, s.llm_model, s.llm_timeout, on_call=self._llm_audit)
                     if s.llm_enabled else None)
+
+    def _task_approval_resolved(self, approval: dict, decision: str, _fields: dict) -> None:
+        """Start or cancel an M4 task after its plan approval is resolved."""
+        if not self.tasks or approval.get("kind") != "plan":
+            return
+        task_id = approval.get("payload_ref")
+        if not task_id:
+            return
+        if decision == "approve":
+            self.tasks.approve(task_id)
+        elif decision == "reject":
+            self.tasks.cancel(task_id)
+
+    def create_task(self, request: str, *, context_id: str = "ctx_unknown"):
+        """Create a planned task and persist the single plan approval card."""
+        if not self.tasks:
+            raise RuntimeError("任务执行引擎不可用")
+        task = self.tasks.create(request, context_id=context_id, require_approval=True)
+        if task.status == "awaiting_approval" and task.plan:
+            # Keep the plan approval idempotent across retries.  The task
+            # remains awaiting_approval until the user resolves this card.
+            risk = task.plan.risk_ceiling if task.plan.risk_ceiling in {"low", "medium", "high"} else "medium"
+            self.approvals.create(kind="plan", title="确认执行任务计划", detail=task.plan.summary,
+                                  risk=risk, reason="任务执行前需要确认计划与风险范围",
+                                  evidence_ids=[task.context_id] if task.context_id != "ctx_unknown" else [],
+                                  reversible=True, payload_ref=task.id,
+                                  idempotency_key=f"task-plan:{task.id}")
+        return task
+
+    handle_task_message = create_task
 
     def _llm_audit(self, op: str, outcome: str, ms: int) -> None:
         """每次调用模型记一条审计：操作、结果、耗时。不记内容。"""

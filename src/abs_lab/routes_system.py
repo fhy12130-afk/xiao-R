@@ -36,6 +36,44 @@ class PluginGrant(BaseModel):
     granted: dict = Field(default_factory=dict)
 
 
+class TaskCreate(BaseModel):
+    """Request a trusted, user-created M4 task through the HTTP surface."""
+
+    request: str = Field(min_length=1, max_length=4000)
+    context_id: Optional[str] = None
+
+
+def _task_engine(core):
+    """Return the optional M4 task engine without making M2 a hard dependency."""
+    return getattr(core, "tasks", None) or getattr(core, "task_engine", None)
+
+
+def _public(value):
+    """Convert contract/dataclass task objects to the JSON response shape."""
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, dict):
+        return {key: _public(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_public(item) for item in value]
+    dump = getattr(value, "model_dump", None)
+    if dump:
+        return _public(dump())
+    from dataclasses import asdict, is_dataclass
+    if is_dataclass(value):
+        return _public(asdict(value))
+    return value
+
+
+def _engine_call(engine, names: tuple[str, ...], *args, **kwargs):
+    """Call the first supported method; lets minor engine naming evolve safely."""
+    for name in names:
+        method = getattr(engine, name, None)
+        if callable(method):
+            return method(*args, **kwargs)
+    raise AttributeError(f"任务引擎缺少方法：{' / '.join(names)}")
+
+
 def register(app: FastAPI, core, ok, err, locked, outbox) -> None:
     @app.get("/api/v1/approvals")
     @locked
@@ -54,6 +92,71 @@ def register(app: FastAPI, core, ok, err, locked, outbox) -> None:
             return err("APPROVAL_NOT_FOUND", str(exc), 404)
         except ValueError as exc:
             return err("INVALID_DECISION", str(exc), 422)
+
+    # M4 task surface.  The engine is optional so installations that only
+    # contain M0-M3 continue to expose the previous API unchanged.
+    @app.get("/api/v1/tasks")
+    @locked
+    def tasks(status: Optional[str] = None):
+        engine = _task_engine(core)
+        if not engine:
+            return err("TASKS_UNAVAILABLE", "任务执行引擎不可用。", 503)
+        try:
+            rows = _engine_call(engine, ("list", "list_tasks"), status=status) if status else \
+                   _engine_call(engine, ("list", "list_tasks"))
+            return ok({"items": _public(rows)})
+        except (AttributeError, ValueError) as exc:
+            return err("TASK_LIST_FAILED", str(exc), 422)
+
+    @app.post("/api/v1/tasks")
+    @locked
+    def create_task(body: TaskCreate):
+        engine = _task_engine(core)
+        if not engine:
+            return err("TASKS_UNAVAILABLE", "任务执行引擎不可用。", 503)
+        try:
+            creator = getattr(core, "create_task", None)
+            task = creator(body.request, context_id=body.context_id or "ctx_unknown") if callable(creator) else \
+                   _engine_call(engine, ("submit", "create", "create_task"), body.request,
+                                context_id=body.context_id or "ctx_unknown")
+            payload = {"task": _public(task)}
+            approvals = getattr(core, "approvals", None)
+            if approvals and isinstance(payload["task"], dict):
+                payload["approval"] = next((a for a in approvals.list("pending")
+                                             if a.get("payload_ref") == payload["task"].get("id")), None)
+            return ok(payload)
+        except (AttributeError, ValueError) as exc:
+            return err("TASK_CREATE_FAILED", str(exc), 422)
+
+    @app.get("/api/v1/tasks/{task_id}")
+    @locked
+    def task(task_id: str):
+        engine = _task_engine(core)
+        if not engine:
+            return err("TASKS_UNAVAILABLE", "任务执行引擎不可用。", 503)
+        try:
+            row = _engine_call(engine, ("get", "get_task"), task_id)
+            if row is None:
+                return err("TASK_NOT_FOUND", "任务不存在。", 404)
+            return ok({"task": _public(row)})
+        except KeyError as exc:
+            return err("TASK_NOT_FOUND", str(exc), 404)
+        except (AttributeError, ValueError) as exc:
+            return err("TASK_GET_FAILED", str(exc), 422)
+
+    @app.post("/api/v1/tasks/{task_id}/cancel")
+    @locked
+    def cancel_task(task_id: str):
+        engine = _task_engine(core)
+        if not engine:
+            return err("TASKS_UNAVAILABLE", "任务执行引擎不可用。", 503)
+        try:
+            row = _engine_call(engine, ("cancel", "cancel_task"), task_id)
+            return ok({"task": _public(row)})
+        except KeyError as exc:
+            return err("TASK_NOT_FOUND", str(exc), 404)
+        except (AttributeError, ValueError) as exc:
+            return err("TASK_CANCEL_FAILED", str(exc), 422)
 
     @app.get("/api/v1/inbox")
     @locked

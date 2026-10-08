@@ -25,6 +25,10 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
 from . import routes_memory, routes_system
 from .core import Core
+try:
+    from core.router import route
+except ImportError:  # pragma: no cover - minimal v0.2 installation
+    route = None
 
 WEB = Path(__file__).parent / "web"
 _STATIC = {"app.js": "text/javascript", "api.js": "text/javascript", "chat.js": "text/javascript",
@@ -137,11 +141,37 @@ def create_app(core: Core | None = None, background: bool = True) -> FastAPI:
             return err("EMPTY_MESSAGE", "消息不能为空。", 400)
         try:
             with core.lock:
-                turn = core.handle_message(text)
+                # M4 task requests are planned by the task engine.  Routing is
+                # deliberately checked here as well as inside the engine so a
+                # passive/plugin source can never reach this active endpoint
+                # by smuggling task words into data.  Existing memory/chat
+                # messages continue through the M2 Core path unchanged.
+                engine = getattr(core, "tasks", None) or getattr(core, "task_engine", None)
+                intents = route(text, source_type="web", trusted=True) if route else []
+                task = None
+                if engine and any(item.can_execute_task for item in intents):
+                    handler = getattr(core, "handle_task_message", None) or getattr(engine, "handle_message", None)
+                    if callable(handler):
+                        task = handler(text)
+                if task is not None:
+                    task_data = routes_system._public(task)
+                    status = task_data.get("status", "planning") if isinstance(task_data, dict) else "planning"
+                    reply = {"planning": "已拆解任务，等待计划确认。",
+                             "awaiting_approval": "任务计划已生成，等待确认后执行。",
+                             "running": "任务已开始执行。"}.get(status, "任务已接收。")
+                    payload = {"reply": reply, "proposed": [], "saved": [], "suggestions": [],
+                               "sources": [], "reminders": [], "task": task_data}
+                    approvals = getattr(core, "approvals", None)
+                    if approvals and isinstance(task_data, dict):
+                        payload["approval"] = next((item for item in approvals.list("pending")
+                                                    if item.get("payload_ref") == task_data.get("id")), None)
+                else:
+                    turn = core.handle_message(text)
+                    payload = {"reply": turn.reply, "proposed": turn.proposed, "saved": turn.saved,
+                               "suggestions": turn.suggestions, "reminders": turn.reminders,
+                               "sources": turn.sources}
         except Exception as exc:
             return err("MESSAGE_FAILED", str(exc), 500)
-        payload = {"reply": turn.reply, "proposed": turn.proposed, "saved": turn.saved,
-                   "suggestions": turn.suggestions, "reminders": turn.reminders}
         async def stream():
             yield "event: message\ndata: " + json.dumps(ok(payload), ensure_ascii=False) + "\n\n"
             yield "event: done\ndata: {}\n\n"
