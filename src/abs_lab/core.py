@@ -96,6 +96,8 @@ class Core:
         s = self.settings
         self.llm = (LLMClient(s.llm_base_url, s.llm_api_key, s.llm_model, s.llm_timeout, on_call=self._llm_audit)
                     if s.llm_enabled else None)
+        if self.learning:
+            self.learning.attach_llm(self.llm)
 
     def _approval_resolved(self, approval: dict, decision: str, fields: dict) -> None:
         """Apply the side effect for a resolved plan, profile, or candidate approval."""
@@ -313,6 +315,7 @@ class Core:
                                         sensitive=mem["sensitivity"] == "sensitive", source_id=mem["id"])
             now = self.clock.now()
             if self.learning:
+                self.learning.maintain(now=now, reflect=sync)
                 self.learning.signals.prune(now=to_iso(now))
                 # Proposal cards are quiet inbox items; they never activate a trait.
                 self.learning.materialize_proposals(self.approvals, now=to_iso(now))

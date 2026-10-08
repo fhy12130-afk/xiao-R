@@ -106,3 +106,15 @@ Tulpa、QQ/微信、日历和笔记文件夹等被动输入属于 M3；M1 只保
 ## M2 主动交互切片
 
 当前仓库包含主动对话的路由、关心决策、统一 Approval、消息 SSE 和收件箱卡片。实现说明见 [`docs/M2-主动交互切片.md`](docs/M2-主动交互切片.md)。被动输入（Tulpa、QQ/微信、日历和笔记拉取）按计划留到后续里程碑。
+
+## M5 学习与画像
+
+M5 已实现结构化信号、画像审批和运行时应用。被动插件来源默认不参与学习；画像提议必须在收件箱里确认。可用 `GET/POST/PATCH/DELETE /api/v1/profile/traits` 管理画像，`POST /api/v1/profile/pause` 暂停新学习，`/api/v1/profile/export` 导出画像与信号。四周模拟评测和提醒时间闭环见 [`docs/M5-验收记录.md`](docs/M5-验收记录.md)。
+
+性能基准命令：`.venv/bin/python eval/run_performance.py --batch 1000`；发布前合规检查见 [`docs/合规清单.md`](docs/合规清单.md)。
+
+## M6 内测与发布准备
+
+仓库现在包含 Tauri 2 桌面壳配置（`desktop/`）、浏览器/桌面敏感提醒桥、无障碍基础检查、四周内测计划和开源协作材料。桌面壳的跨平台构建需要在对应系统安装 Rust/Tauri 后执行；`desktop/scripts/verify.mjs --allow-missing` 可在没有 Rust 的环境检查源文件。
+
+发布前必须完成真实的 5–8 人、四周内测，填入 [`docs/内测最终报告模板.md`](docs/内测最终报告模板.md) 的四项实际指标；模板和模拟评测不会替代真实用户证据。法律合规清单是工程自检，不是法律意见，公开发布前需咨询专业人士。

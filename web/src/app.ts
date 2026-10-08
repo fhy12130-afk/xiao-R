@@ -2,6 +2,7 @@ import { api } from "./api/client";
 import { renderInbox } from "./features/approvals";
 import { renderTasks } from "./features/tasks";
 import { renderProfile } from "./features/profile";
+import { notifyReminder, requestNotificationPermission } from "./notifications";
 
 /** M2 主动对话最小壳：聊天与统一收件箱共享同一 API 缓存入口。 */
 export function mountM2App(root: HTMLElement): void {
@@ -38,9 +39,14 @@ export function mountM2App(root: HTMLElement): void {
       const reply = document.createElement("p");
       reply.textContent = `秘书：${turn.reply}`;
       log.append(reply);
+      for (const reminder of turn.reminders) window.dispatchEvent(new CustomEvent("abs:reminder", { detail: reminder }));
     });
     await renderInbox(content);
   };
   content.append(log, form);
   root.replaceChildren(nav, content);
+  void requestNotificationPermission();
+  window.addEventListener("abs:reminder", (event) => {
+    notifyReminder((event as CustomEvent).detail as { text?: string; sensitive?: boolean });
+  });
 }

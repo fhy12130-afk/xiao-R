@@ -41,7 +41,7 @@ def relay_core(tmp_path, clock):
     threading.Thread(target=server.serve_forever, daemon=True).start()
     Relay.seen = []
     s = Settings(data_dir=tmp_path, llm_base_url=f"http://127.0.0.1:{server.server_port}",
-                 llm_api_key="sk-test-secret-123456", llm_model="fake")
+                 llm_api_key="test-token", llm_model="fake")
     yield Core(s, clock)
     server.shutdown()
 

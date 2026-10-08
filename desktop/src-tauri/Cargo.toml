@@ -1,0 +1,15 @@
+[package]
+name = "abs-desktop"
+version = "0.3.0"
+description = "AI 后台秘书 desktop shell"
+authors = ["abs-lab contributors"]
+edition = "2021"
+license = "MIT"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-notification = "2"
+tauri-plugin-shell = "2"

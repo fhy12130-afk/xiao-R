@@ -72,7 +72,7 @@ class Planner:
             requested.append("device.switch" if "开关" in text else "device.light")
         if any(k in text for k in ("拟", "草稿", "消息")):
             requested.append("message.draft")
-        if any(k in text for k in ("偏好", "画像")):
+        if any(k in text for k in ("偏好", "画像", "靠过道", "高铁", "火车", "机票", "旅行", "订票")):
             requested.append("profile.read")
         if "memory.propose" in available and any(k in text for k in ("记忆候选", "候选")):
             requested.append("memory.propose")

@@ -39,8 +39,13 @@ def build_builtin_tools(core) -> dict[str, ToolSpec]:
         return {"summary": "已生成记忆候选，等待确认后保存。", "sources": []}
 
     def profile_read(**kwargs):
-        rows = core.store.all("SELECT id, domain, key, statement FROM profile_traits WHERE status = 'active' ORDER BY id") if _table_exists(core, "profile_traits") else []
-        return {"summary": f"读取 {len(rows)} 条已确认画像。", "sources": [str(row["id"]) for row in rows]}
+        query = _text(kwargs.get("query") or kwargs.get("request"))
+        learning = getattr(core, "learning", None)
+        if learning and hasattr(learning, "profile_context"):
+            rows = learning.profile_context(query, include_sensitive=False)
+        else:
+            rows = core.store.all("SELECT id, domain, key, statement FROM profile_traits WHERE status = 'active' AND sensitive = 0 ORDER BY id") if _table_exists(core, "profile_traits") else []
+        return {"summary": f"读取 {len(rows)} 条非敏感已确认画像。", "sources": [str(row["id"]) for row in rows]}
 
     def calendar_read(**kwargs):
         rows = core.store.all("SELECT id, due_at FROM memories WHERE status IN ('active','done') AND due_at IS NOT NULL ORDER BY due_at")

@@ -7,11 +7,13 @@ traits can only narrow the user's configured proactivity.
 """
 from __future__ import annotations
 
+import json
 import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from .profile import ProfileStore
+from .reflect import ReflectionService
 from .rules import RuleEngine
 from .signals import SignalService
 
@@ -27,6 +29,7 @@ class LearningService:
         self.signals = SignalService(store)
         self.profile = ProfileStore(store)
         self.rules = RuleEngine(self.signals, self.profile)
+        self.reflection = ReflectionService(self.profile, self.signals, store=store, clock=clock)
 
     # ProfileStore compatibility surface used by API clients.
     def list(self, **kwargs): return self.profile.list(**kwargs)
@@ -53,6 +56,100 @@ class LearningService:
 
     def propose(self, *, now: str | datetime | None = None) -> list[dict]:
         return self.rules.propose(now=now)
+
+    def conflict_proposals(self, *, now: str | datetime | None = None) -> list[dict]:
+        """Turn contradictory structured evidence into an approval proposal."""
+        if isinstance(now, datetime):
+            anchor = now
+        elif isinstance(now, str):
+            anchor = datetime.fromisoformat(now.replace("Z", "+00:00"))
+        else:
+            anchor = self.clock.now() if self.clock else datetime.now(timezone.utc)
+        if anchor.tzinfo is None: anchor = anchor.replace(tzinfo=timezone.utc)
+        since = (anchor - timedelta(days=14)).isoformat()
+        out = []
+        for trait in self.profile.list(status="active"):
+            rows = self.signals.list(since=since, limit=5000)
+            evidence = []
+            value = None
+            if trait.get("key") == "response_length":
+                for row in rows:
+                    if row["type"] != "reply_style": continue
+                    try:
+                        decoded = json.loads(row.get("value", ""))
+                    except (TypeError, json.JSONDecodeError):
+                        decoded = row.get("value", "")
+                    decoded = json.dumps(decoded, ensure_ascii=False).lower()
+                    if "long" in decoded or "detailed" in decoded or "完整" in decoded:
+                        evidence.append(row["id"]); value = "long"
+            if trait.get("key") == "min_reminder_time":
+                for row in rows:
+                    if row["type"] != "reminder_reaction": continue
+                    try:
+                        decoded = json.loads(row.get("value", ""))
+                    except (TypeError, json.JSONDecodeError):
+                        decoded = {}
+                    if isinstance(decoded, dict) and decoded.get("preferred_hour") is not None:
+                        evidence.append(row["id"])
+                        value = f"{int(decoded['preferred_hour']):02d}:00"
+            if evidence and value is not None and str(value) != str(trait.get("value")):
+                out.append({"id": f"conflict_{trait['id']}_{evidence[-1]}", "rule_id": "profile_conflict",
+                            "domain": trait["domain"], "key": trait["key"], "value": str(value),
+                            "statement": f"新的依据与“{trait['statement']}”不一致，是否更新？",
+                            "origin": "inferred", "status": "proposed", "confidence": .7,
+                            "evidence_ids": evidence, "applies_to": trait.get("applies_to", []),
+                            "sensitive": bool(trait.get("sensitive")), "first_seen": rows[0]["ts"],
+                            "last_seen": rows[-1]["ts"], "half_life_days": 30.0})
+        return out
+
+    def attach_llm(self, llm) -> None:
+        self.reflection.llm = llm
+
+    def reflect(self, *, now: str | datetime | None = None) -> dict:
+        return self.reflection.run(now=now)
+
+    def maintain(self, *, now: str | datetime | None = None, reflect: bool = True) -> dict:
+        if isinstance(now, datetime):
+            anchor = now
+        elif isinstance(now, str):
+            anchor = datetime.fromisoformat(now.replace("Z", "+00:00"))
+        else:
+            anchor = self.clock.now() if self.clock else datetime.now(timezone.utc)
+        day = anchor.date().isoformat()
+        maintenance_ran = self.store.get_setting("learning_maintenance:last_run") == day
+        if maintenance_ran:
+            decayed = []
+        else:
+            self.store.set_setting("learning_maintenance:last_run", day)
+            decayed = self.profile.decay(now=anchor.isoformat())
+        # Message turns call ``tick(sync=False)`` for low latency.  Reflection
+        # is reserved for the background maintenance tick (or an explicit
+        # caller) so a normal chat message never consumes an extra model call.
+        reflection = self.reflection.run(now=anchor) if reflect else {"status": "deferred", "proposals": []}
+        return {"status": "already_run" if maintenance_ran and reflection.get("status") in {"deferred", "already_run"} else "done",
+                "decayed": decayed, "reflection": reflection}
+
+    def profile_context(self, query: str = "", *, include_sensitive: bool = False) -> list[dict]:
+        text = str(query).lower()
+        terms = [part for part in re.findall(r"[a-z0-9_]+|[\u4e00-\u9fff]{2,}", text) if part]
+        # Chinese requests often have no whitespace (for example “帮我订高铁
+        # 票”).  Keep the matching local and conservative by mapping common
+        # task nouns to the profile domain they can affect.
+        domain_hints = {
+            "高铁": "travel", "火车": "travel", "机票": "travel", "旅行": "travel", "订票": "travel",
+            "提醒": "reminder", "日程": "schedule", "回复": "communication", "简短": "communication",
+            "灯": "device", "设备": "device", "餐": "food", "吃": "food", "购物": "shopping",
+        }
+        out = []
+        for trait in self.profile.list(status="active"):
+            if trait.get("sensitive") and not include_sensitive:
+                continue
+            haystack = " ".join(str(trait.get(key, "")) for key in ("domain", "key", "value", "statement")).lower()
+            hinted_domain = next((domain for hint, domain in domain_hints.items() if hint in text), None)
+            if (not terms or any(term in haystack for term in terms) or
+                    hinted_domain == str(trait.get("domain", "")).lower()):
+                out.append({"id": trait["id"], "domain": trait["domain"], "key": trait["key"], "statement": trait["statement"]})
+        return out
 
     def effective_proactivity(self, configured: str) -> str:
         """Apply a profile as a ceiling; a profile never makes the assistant
@@ -123,7 +220,11 @@ class LearningService:
             anchor = self.clock.now() if self.clock else datetime.now(timezone.utc)
         if anchor.tzinfo is None:
             anchor = anchor.replace(tzinfo=timezone.utc)
-        for proposal in self.propose(now=now):
+        proposals = self.propose(now=now) + self.conflict_proposals(now=now)
+        seen = set()
+        for proposal in proposals:
+            if proposal["id"] in seen: continue
+            seen.add(proposal["id"])
             existing = self.profile.get(proposal["id"])
             if existing and existing.get("status") == "rejected":
                 # A rejection suppresses the same proposal for 30 days.

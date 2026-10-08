@@ -122,7 +122,9 @@ class ProfileStore:
         for key, value in fields.items():
             sets.append(f"{key}=?")
             params.append(json.dumps(value, ensure_ascii=False) if key in {"evidence_ids", "applies_to"} else int(value) if key == "sensitive" else value)
-        sets.append("last_seen=?"); params.append(_now()); params.append(trait_id)
+        if "last_seen" not in fields:
+            sets.append("last_seen=?"); params.append(_now())
+        params.append(trait_id)
         self._execute(f"UPDATE profile_traits SET {','.join(sets)} WHERE id=?", tuple(params))
         return self.get(trait_id)
 
@@ -165,6 +167,31 @@ class ProfileStore:
         try: row = self._one("SELECT value FROM settings WHERE key=?", (f"learning_source:{plugin_id}",))
         except sqlite3.OperationalError: return False
         return bool(row and row.get("value") == "true")
+
+    def decay(self, *, now: str | None = None, threshold: float = 0.3) -> list[dict]:
+        """Apply half-life decay to inferred traits and mark weak ones review."""
+        anchor = datetime.fromisoformat((now or _now()).replace("Z", "+00:00"))
+        if anchor.tzinfo is None: anchor = anchor.replace(tzinfo=timezone.utc)
+        changed = []
+        for row in self.list():
+            if row["origin"] != "inferred" or row["status"] not in {"active", "proposed"}: continue
+            last = datetime.fromisoformat(row["last_seen"].replace("Z", "+00:00"))
+            if last.tzinfo is None: last = last.replace(tzinfo=timezone.utc)
+            age = max(0.0, (anchor - last).total_seconds() / 86400)
+            half = max(0.1, float(row.get("half_life_days") or 30.0))
+            confidence = float(row["confidence"]) * (0.5 ** (age / half))
+            status = "review" if confidence < threshold else row["status"]
+            if abs(confidence - float(row["confidence"])) > 1e-9 or status != row["status"]:
+                # Decay observes evidence; it must not refresh ``last_seen``
+                # or an old trait would become young again on every tick.
+                changed.append(self.update(row["id"], confidence=confidence, status=status,
+                                           last_seen=row["last_seen"]))
+        return changed
+
+    def monthly_review(self, *, now: str | None = None) -> list[dict]:
+        """Run the monthly confidence check and return entries needing review."""
+        self.decay(now=now)
+        return self.list(status="review")
 
     def migrate_preferences(self) -> int:
         """Convert active v0.2 preference memories into explicit traits once."""

@@ -11,5 +11,6 @@ from .signals import (
 )
 
 from .service import LearningService
+from .reflect import ReflectionService
 
-__all__ = ["RETENTION_DAYS", "SIGNAL_TYPES", "LearningService", "ProfileService", "ProfileStore", "RuleEngine", "SignalCollector", "SignalService", "SignalStore", "decode_value", "proposals"]
+__all__ = ["RETENTION_DAYS", "SIGNAL_TYPES", "LearningService", "ReflectionService", "ProfileService", "ProfileStore", "RuleEngine", "SignalCollector", "SignalService", "SignalStore", "decode_value", "proposals"]
