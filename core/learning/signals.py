@@ -186,6 +186,10 @@ class SignalService:
         return [{"type": typ, "value": json.loads(val) if val.startswith("{") else val, "count": count}
                 for (typ, val), count in sorted(counts.items())]
 
+    # Adapter-friendly names used by input modules.
+    emit = record
+    collect = record
+
 # Compatibility names make the component convenient for source adapters.
 SignalStore = SignalService
 SignalCollector = SignalService
