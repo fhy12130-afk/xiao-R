@@ -21,6 +21,20 @@ export async function renderProfile(root: HTMLElement): Promise<void> {
   toggle.append(checkbox, document.createTextNode("暂停学习"));
   root.append(toggle);
 
+  const exportButton = document.createElement("button");
+  exportButton.type = "button";
+  exportButton.textContent = "导出画像";
+  exportButton.onclick = async () => {
+    const exported = await api.profileExport();
+    const blob = new Blob([JSON.stringify(exported, null, 2)], { type: "application/json" });
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(blob);
+    link.download = "abs-profile.json";
+    link.click();
+    URL.revokeObjectURL(link.href);
+  };
+  root.append(exportButton);
+
   const groups = new Map<string, ProfileTrait[]>();
   for (const trait of data.items) groups.set(trait.domain, [...(groups.get(trait.domain) || []), trait]);
   for (const [domain, traits] of groups) {
@@ -57,5 +71,26 @@ function renderTrait(trait: ProfileTrait, parent: HTMLElement): HTMLElement {
     pause.onclick = async () => { await api.pauseProfile(trait.id); await renderProfile(parent); };
     card.append(pause);
   }
+  const edit = document.createElement("button");
+  edit.type = "button";
+  edit.textContent = "编辑";
+  edit.onclick = async () => {
+    const statement = window.prompt("修改画像描述", trait.statement);
+    if (statement && statement.trim() !== trait.statement) {
+      await api.updateProfile(trait.id, { statement: statement.trim() });
+      await renderProfile(parent);
+    }
+  };
+  card.append(edit);
+  const remove = document.createElement("button");
+  remove.type = "button";
+  remove.textContent = "删除";
+  remove.onclick = async () => {
+    if (window.confirm("删除这条画像？")) {
+      await api.deleteProfile(trait.id);
+      await renderProfile(parent);
+    }
+  };
+  card.append(remove);
   return card;
 }
