@@ -5,8 +5,8 @@
 """
 from __future__ import annotations
 
-import json
 import base64
+import json
 import sqlite3
 from collections import OrderedDict
 from pathlib import Path
@@ -30,7 +30,7 @@ def search(core, query: str, limit: int = 30) -> list[dict]:
 
 
 def people(core) -> list[dict]:
-    groups: "OrderedDict[str, list[dict]]" = OrderedDict()
+    groups: OrderedDict[str, list[dict]] = OrderedDict()
     for mem in core.memory.list(("active", "paused")):
         if mem.get("counterpart"):
             groups.setdefault(mem["counterpart"], []).append(mem)

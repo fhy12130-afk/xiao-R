@@ -35,7 +35,8 @@ def test_export_all_contains_data_map_and_vault(core):
     mirror.write_text("private mirror", encoding="utf-8")
 
     result = export_all(core)
-    payload = json.loads(open(result["path"], encoding="utf-8").read())
+    with open(result["path"], encoding="utf-8") as exported:
+        payload = json.load(exported)
     for name in ("memories", "context_items", "profile_traits", "signals", "vector_index",
                  "plugin_private_data", "tasks", "task_tool_calls", "event_log", "vault"):
         assert name in payload
