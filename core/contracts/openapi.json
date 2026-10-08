@@ -2157,7 +2157,8 @@
               "proposed",
               "active",
               "paused",
-              "rejected"
+              "rejected",
+              "review"
             ],
             "title": "Status",
             "type": "string"

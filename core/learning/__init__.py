@@ -10,4 +10,6 @@ from .signals import (
     decode_value,
 )
 
-__all__ = ["RETENTION_DAYS", "SIGNAL_TYPES", "ProfileService", "ProfileStore", "RuleEngine", "SignalCollector", "SignalService", "SignalStore", "decode_value", "proposals"]
+from .service import LearningService
+
+__all__ = ["RETENTION_DAYS", "SIGNAL_TYPES", "LearningService", "ProfileService", "ProfileStore", "RuleEngine", "SignalCollector", "SignalService", "SignalStore", "decode_value", "proposals"]

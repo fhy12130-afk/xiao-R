@@ -212,7 +212,7 @@ export interface ProfileTrait {
   value: string;
   statement: string;
   origin: "explicit" | "inferred";
-  status: "proposed" | "active" | "paused" | "rejected";
+  status: "proposed" | "active" | "paused" | "rejected" | "review";
   confidence: number;
   evidence_ids: string[];
   applies_to: Array<"reminder_timing" | "care" | "style" | "planner" | "retrieval">;

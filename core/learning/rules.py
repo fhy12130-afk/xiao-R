@@ -94,9 +94,23 @@ class RuleEngine:
             if len(vals) < MIN_EVIDENCE: continue
             selected = [r for r, _ in vals]
             typical = round(median([m for _, m in vals]))
-            out.append(_proposal("reminder_timing", domain="reminder", key=f"snooze:{category}", value=str(typical),
-                                 statement=f"{category} 类提醒经常推迟约 {typical} 分钟，建议调整默认提醒时间。",
-                                 rows=selected, applies_to=["reminder_timing"], confidence=min(0.95, .55 + .1 * len(vals))))
+            hours = []
+            for row, _ in vals:
+                fields = _fields(row)
+                try:
+                    hour = int(fields.get("preferred_hour", fields.get("hour", "-1")))
+                    if 0 <= hour <= 23: hours.append(hour)
+                except ValueError: pass
+            if len(hours) >= MIN_EVIDENCE:
+                hour = int(round(median(hours)))
+                out.append(_proposal("reminder_timing", domain="reminder", key="min_reminder_time",
+                                     value=f"{hour:02d}:00",
+                                     statement=f"你经常把提醒推迟到 {hour}:00，建议早于这个时间不要提醒。",
+                                     rows=selected, applies_to=["reminder_timing"], confidence=min(0.95, .55 + .1 * len(vals))))
+            else:
+                out.append(_proposal("reminder_timing", domain="reminder", key=f"snooze:{category}", value=str(typical),
+                                     statement=f"{category} 类提醒经常推迟约 {typical} 分钟，建议调整默认提醒时间。",
+                                     rows=selected, applies_to=["reminder_timing"], confidence=min(0.95, .55 + .1 * len(vals))))
         return out
 
     def _active_time(self, rows: list[dict]) -> list[dict]:

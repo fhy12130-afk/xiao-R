@@ -38,6 +38,11 @@ except Exception:  # pragma: no cover - 极简安装只包含 src/abs_lab 时的
     EventBus = ModelConfig = ModelGateway = Usage = UsageLedger = Metrics = None
     IngestService = GrantStore = PluginHost = TaskEngine = TaskStore = build_builtin_tools = None
 
+try:
+    from core.learning import LearningService
+except Exception:  # pragma: no cover - M0-M4 installations
+    LearningService = None
+
 
 @dataclass
 class Turn:
@@ -67,7 +72,9 @@ class Core:
         self.gateway = (ModelGateway(self.model_config, usage=UsageLedger(self.store.conn), audit=self._gateway_audit)
                         if ModelGateway else None)
         self.memory = MemoryService(self.store, Vault(self.settings.vault_dir, self.clock), self.clock)
-        self.approvals = ApprovalService(self.store, self.clock, self.events, self.memory)
+        self.learning = LearningService(self.store, self.clock) if LearningService else None
+        self.approvals = ApprovalService(self.store, self.clock, self.events, self.memory,
+                                          on_resolved=self._approval_resolved)
         self.grants = GrantStore(self.store.conn, audit=self.store.audit) if GrantStore else None
         self.plugin_host = PluginHost(self.grants) if PluginHost else None
         self.ingest = IngestService(self) if IngestService else None
@@ -77,9 +84,8 @@ class Core:
         self.task_store = TaskStore(self.settings.db_path) if TaskStore else None
         tools = build_builtin_tools(self) if build_builtin_tools else None
         self.tasks = TaskEngine(self.task_store, tools=tools, event_bus=self.events) if TaskEngine and self.task_store else None
-        if self.tasks:
-            self.approvals.on_resolved = self._task_approval_resolved
-        self.scheduler = Scheduler(self.store, self.clock)
+        self.scheduler = Scheduler(self.store, self.clock,
+                                   profile_time_getter=(self.learning.reminder_not_before if self.learning else None))
         self.policy = Policy(self.store, self.clock, {
             "memory.delete": self._delete_handler,
             "calendar.export_ics": lambda p: capabilities.export_ics(self.store, self.clock, self.settings.export_dir),
@@ -91,9 +97,23 @@ class Core:
         self.llm = (LLMClient(s.llm_base_url, s.llm_api_key, s.llm_model, s.llm_timeout, on_call=self._llm_audit)
                     if s.llm_enabled else None)
 
-    def _task_approval_resolved(self, approval: dict, decision: str, _fields: dict) -> None:
-        """Start or cancel an M4 task after its plan approval is resolved."""
-        if not self.tasks or approval.get("kind") != "plan":
+    def _approval_resolved(self, approval: dict, decision: str, fields: dict) -> None:
+        """Apply the side effect for a resolved plan, profile, or candidate approval."""
+        kind = approval.get("kind")
+        if self.learning and kind == "save":
+            # Store only the decision and field names, never candidate text.
+            self.learning.record("candidate_decision", {"decision": decision},
+                                 subject_id=approval.get("payload_ref"), plugin_id="builtin.chat",
+                                 ts=to_iso(self.clock.now()))
+            if decision == "edit":
+                self.learning.record("edit", {"fields": sorted(fields)},
+                                     subject_id=approval.get("payload_ref"), plugin_id="builtin.chat",
+                                     ts=to_iso(self.clock.now()))
+            return
+        if kind == "profile" and self.learning:
+            self.learning.resolve_proposal(approval, decision, fields)
+            return
+        if not self.tasks or kind != "plan":
             return
         task_id = approval.get("payload_ref")
         if not task_id:
@@ -102,6 +122,9 @@ class Core:
             self.tasks.approve(task_id)
         elif decision == "reject":
             self.tasks.cancel(task_id)
+
+    # Kept for embedders that used the M4 callback name.
+    _task_approval_resolved = _approval_resolved
 
     def create_task(self, request: str, *, context_id: str = "ctx_unknown"):
         """Create a planned task and persist the single plan approval card."""
@@ -171,6 +194,9 @@ class Core:
     def handle_message(self, text: str) -> Turn:
         with self.lock:
             text = (text or "").strip()
+            if text and self.learning:
+                self.learning.record("active_time", {"hour": self.clock.local(self.clock.now()).hour, "active": 1},
+                                     plugin_id="builtin.chat", ts=to_iso(self.clock.now()))
             notes = self.sync_vault()
             if not text:
                 return Turn("\n".join(notes) or self.say("fallback"))
@@ -188,7 +214,8 @@ class Core:
         """统一为主动和被动候选生成 Approval，并附上来源依据。"""
         risk = "high" if candidate.sensitivity == "sensitive" or candidate.category in {"allergy", "diet"} else "medium"
         source = "passive" if origin == "passive" else "chat"
-        presentation = choose_presentation(proactivity=self.proactivity, risk=risk, category=candidate.category,
+        effective = self.learning.effective_proactivity(self.proactivity) if self.learning else self.proactivity
+        presentation = choose_presentation(proactivity=effective, risk=risk, category=candidate.category,
                                            source=source, used=0, evidence_ids=[context_id])
         reason = f"来自{'被动来源' if origin == 'passive' else '主动消息'}：{candidate.content[:120]}"
         approval = self.approvals.create(
@@ -239,7 +266,8 @@ class Core:
         return turn
 
     def _care(self, text: str, cid: str, exclude: set[str]) -> tuple[list[str], list[dict]]:
-        said, suppressed = decide(text, self.memory.list(), self.proactivity, self.private, exclude, self.clock.now())
+        effective = self.learning.effective_proactivity(self.proactivity) if self.learning else self.proactivity
+        said, suppressed = decide(text, self.memory.list(), effective, self.private, exclude, self.clock.now())
         lines, out = [], []
         for s in said:
             did = record_decision(self.store, self.clock, "message", "suggest", [s.memory["id"]], s.reason, cid)
@@ -255,7 +283,8 @@ class Core:
             return (self.say("task_offline") + " ".join(care_lines)) if care_lines else self.say("fallback")
         prefs = [m["content"] for m in self.memory.list() if m["kind"] in ("preference", "fact")
                  and m["category"] != "note" and (m["sensitivity"] == "normal" or self.share_sensitive)]
-        reply = self.llm.chat(self.persona["style_prompt"] + "简短回答，不编造事实。已知偏好：" + "；".join(prefs), text)
+        learned_style = self.learning.style_prompt() if self.learning else ""
+        reply = self.llm.chat(self.persona["style_prompt"] + learned_style + "简短回答，不编造事实。已知偏好：" + "；".join(prefs), text)
         tail = [self.say("suggest_prefix") + line for line in care_lines]  # 敏感约束在本地补上，不经过模型
         return "\n".join([reply or self.say("fallback")] + tail)
 
@@ -274,12 +303,20 @@ class Core:
                             "sensitive": mem["sensitivity"] == "sensitive", "decision_id": r["decision_id"],
                             "text": f"{self.say('fired_prefix')}{body}\n回复「完成 #{mem['handle']}」"
                                     f"「推迟 #{mem['handle']}」或「不用了 #{mem['handle']}」。"})
+                if self.learning and r.get("kind") == "overdue":
+                    self.learning.record("reminder_reaction", {"reaction": "no_response",
+                                         "category": mem.get("category", "")},
+                                         subject_id=mem["id"], plugin_id="builtin.chat", ts=to_iso(self.clock.now()))
                 if self.events:
                     self.events.publish("reminder.fired", {"reminder_id": r["id"], "memory_id": mem["id"],
                                                             "handle": mem["handle"]},
                                         sensitive=mem["sensitivity"] == "sensitive", source_id=mem["id"])
             now = self.clock.now()
-            if self.proactivity == "active" and (now.hour, now.minute) >= (8, 30) and \
+            if self.learning:
+                self.learning.signals.prune(now=to_iso(now))
+                # Proposal cards are quiet inbox items; they never activate a trait.
+                self.learning.materialize_proposals(self.approvals, now=to_iso(now))
+            if (self.learning.effective_proactivity(self.proactivity) if self.learning else self.proactivity) == "active" and (now.hour, now.minute) >= (8, 30) and \
                     self.store.get_setting("last_brief") != now.date().isoformat():
                 self.store.set_setting("last_brief", now.date().isoformat())
                 record_decision(self.store, self.clock, "brief", "remind", [], "积极模式的每日简报")

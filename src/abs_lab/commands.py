@@ -18,6 +18,18 @@ _HANDLE_REPLY = re.compile(r"^#(\d+)\s*(好|记住|确认|可以|是的|不用|�
 _DURATION = re.compile(r"(\d+|半)\s*(小时|分钟|天)")
 
 
+def _learn(core, signal_type: str, value: dict, *, subject_id: str | None = None) -> None:
+    learning = getattr(core, "learning", None)
+    if not learning:
+        return
+    try:
+        learning.record(signal_type, value, subject_id=subject_id, plugin_id="builtin.chat",
+                        ts=to_iso(core.clock.now()))
+    except (TypeError, ValueError):
+        # Learning is advisory and must never break an ordinary command.
+        return
+
+
 def dispatch(core, text: str) -> str | None:
     t = text.strip()
     if t.startswith("/"):
@@ -61,6 +73,7 @@ def dispatch(core, text: str) -> str | None:
 def complete(core, mem: dict) -> str:
     """重复的事：完成的是这一次（提醒发出时已经排好下一次；提前完成就跳到下一次）。其他的：标记完成。"""
     record_reaction(core.store, mem["id"], "done")
+    _learn(core, "reminder_reaction", {"reaction": "done", "category": mem.get("category", "")}, subject_id=mem["id"])
     core.scheduler.close(mem["id"], "done")
     if mem.get("recurrence") and mem.get("due_at"):
         fired = core.store.one("SELECT 1 AS x FROM reminders WHERE memory_id = ? AND status = 'done'", (mem["id"],))
@@ -80,6 +93,7 @@ def snooze(core, mem: dict, rest: str) -> str:
         n = 0.5 if m.group(1) == "半" else int(m.group(1))
         minutes = int(n * {"小时": 60, "分钟": 1, "天": 1440}[m.group(2)])
     record_reaction(core.store, mem["id"], "snoozed")
+    _learn(core, "reminder_reaction", {"reaction": "snooze", "minutes": minutes, "category": mem.get("category", "")}, subject_id=mem["id"])
     reminder = core.scheduler.snooze(mem, minutes)
     return core.say("snoozed", title=mem["title"], when=fmt_local(reminder["fire_at"], core.clock))
 
@@ -87,6 +101,7 @@ def snooze(core, mem: dict, rest: str) -> str:
 def dismiss(core, mem: dict) -> str:
     """不用了：这件事不再提醒（重复的事整个停掉，说「恢复 #编号」可以恢复）。"""
     record_reaction(core.store, mem["id"], "dismissed")
+    _learn(core, "reminder_reaction", {"reaction": "dismiss", "category": mem.get("category", "")}, subject_id=mem["id"])
     core.scheduler.close(mem["id"], "dismissed")
     core.scheduler.cancel(mem["id"])
     if mem["kind"] == "commitment" or mem.get("recurrence"):

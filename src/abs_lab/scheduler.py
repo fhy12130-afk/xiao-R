@@ -42,8 +42,9 @@ def explain(mem: dict, clock: Clock) -> str:
 
 
 class Scheduler:
-    def __init__(self, store: Store, clock: Clock):
+    def __init__(self, store: Store, clock: Clock, profile_time_getter=None):
         self.store, self.clock = store, clock
+        self.profile_time_getter = profile_time_getter
 
     def cancel(self, memory_id: str, kinds: tuple[str, ...] = ("due", "followup", "snooze", "overdue")) -> None:
         marks = ",".join("?" * len(kinds))
@@ -73,14 +74,50 @@ class Scheduler:
     def _fire_time(self, mem: dict, d):
         cat = mem["category"]
         if cat == "reminder":
-            return d
+            fire = d
+            if self.profile_time_getter:
+                try:
+                    earliest = self.profile_time_getter()
+                    if earliest:
+                        candidate = d.replace(hour=earliest[0], minute=earliest[1], second=0, microsecond=0)
+                        if fire < candidate: fire = candidate
+                except Exception:
+                    pass
+            return fire
         if cat == "person_date":
-            return d.replace(hour=9, minute=0) - timedelta(days=1)
+            fire = d.replace(hour=9, minute=0) - timedelta(days=1)
+            return self._clamp_time(fire, fire)
         if cat == "appointment" and mem["due_has_time"]:
-            return d - timedelta(minutes=30)
+            fire = d - timedelta(minutes=30)
+            return self._clamp_time(fire, d)
         if mem["due_has_time"]:
-            return d - timedelta(hours=2)
-        return d.replace(hour=9, minute=0)
+            fire = d - timedelta(hours=2)
+        else:
+            fire = d.replace(hour=9, minute=0)
+        # A confirmed reminder-timing profile may postpone a reminder, but can
+        # never make it earlier than the user's normal schedule.
+        if self.profile_time_getter:
+            try:
+                earliest = self.profile_time_getter()
+                if earliest:
+                    candidate = d.replace(hour=earliest[0], minute=earliest[1], second=0, microsecond=0)
+                    if fire < candidate:
+                        fire = candidate
+            except Exception:
+                pass
+        return fire
+
+    def _clamp_time(self, fire, anchor):
+        if not self.profile_time_getter:
+            return fire
+        try:
+            earliest = self.profile_time_getter()
+            if earliest:
+                candidate = anchor.replace(hour=earliest[0], minute=earliest[1], second=0, microsecond=0)
+                if fire < candidate: return candidate
+        except Exception:
+            pass
+        return fire
 
     def close(self, memory_id: str, status: str) -> None:
         """用户对提醒做出反应：已发出的标记为该状态，排着的跟进、推迟、逾期询问取消。"""
