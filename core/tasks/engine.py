@@ -2,7 +2,8 @@
 from __future__ import annotations
 from typing import Any, Mapping, Callable
 
-from core.contracts.models import Budget, Task
+from core.contracts.models import Budget, SubTaskResult, Spent, Task
+import time
 from core.events import EventBus
 from .model import make_task, replace_task
 from .store import TaskStore
@@ -31,8 +32,12 @@ class TaskEngine:
             task = replace_task(task, status="failed", plan=plan, report=build_report("计划校验失败：" + "; ".join(checked.errors), []))
             self.store.save(task); self._task_event(task); return task
         task = replace_task(task, plan=plan)
-        if (complexity in {"S2", "S3", "clarify"}
-                or require_approval and checked.requires_approval):
+        if complexity == "clarify":
+            # A clarify plan is a question, not an approval card and must not
+            # enter the worker loop with an empty DAG.
+            task = replace_task(task)
+        elif (complexity in {"S2", "S3"}
+              or require_approval and checked.requires_approval):
             # Multi-step plans are shown to the user before any worker starts,
             # even when every individual tool is low risk.
             task = replace_task(task, status="awaiting_approval")
@@ -53,6 +58,13 @@ class TaskEngine:
         if task.status in {"done", "failed", "cancelled"}: return task
         self.scheduler.cancel(); task = self.store.transition(task.id, "cancelled"); self._task_event(task); return task
 
+    def retry(self, task_id: str) -> Task:
+        """Create a fresh attempt while preserving the failed task as history."""
+        task = self.get(task_id)
+        if task.status != "failed":
+            return task
+        return self.create(task.request, context_id=task.context_id, require_approval=True)
+
     def approve(self, task_id: str) -> Task:
         task = self.get(task_id)
         if task.status == "awaiting_approval":
@@ -63,12 +75,38 @@ class TaskEngine:
 
     def _run(self, task: Task, *, confirmed: bool = False) -> Task:
         assert task.plan is not None
-        results = self.scheduler.run(task.plan.subtasks, lambda st: self.executor.execute(task, st, confirmed=confirmed))
+        started = time.perf_counter()
+        results = self.scheduler.run(
+            task.plan.subtasks,
+            lambda st: self.executor.execute(
+                task, st, confirmed=confirmed,
+                args={"request": task.request, "goal": st.goal},
+            ),
+        )
         task = self.store.transition(task.id, "verifying")
         checks = self.verifier.all(results, {st.id: st for st in task.plan.subtasks})
         ok = all(check.ok for check in checks.values())
-        report = build_report(task.plan.summary, results, usd=task.spent.usd, seconds=task.spent.seconds)
-        task = replace_task(task, report=report)
+        by_id = {item.subtask.id: item for item in results}
+        subtasks = []
+        for subtask in task.plan.subtasks:
+            item = by_id.get(subtask.id)
+            if item is None:
+                subtasks.append(subtask)
+                continue
+            result = item.result
+            status = "done" if result and result.status == "ok" else ("skipped" if item.error == "cancelled" else "failed")
+            subtasks.append(subtask.model_copy(update={
+                "status": status,
+                "result": SubTaskResult(
+                    summary=result.summary if result else (item.error or "未完成"),
+                    sources=list(result.sources) if result else [],
+                ),
+            }))
+        elapsed = max(0.0, time.perf_counter() - started)
+        plan = task.plan.model_copy(update={"subtasks": subtasks})
+        spent = task.spent.model_copy(update={"seconds": task.spent.seconds + elapsed})
+        report = build_report(plan.summary, results, usd=spent.usd, seconds=spent.seconds)
+        task = replace_task(task, plan=plan, spent=spent, report=report)
         task = self.store.save(task)
         task = self.store.transition(task.id, "done" if ok else "failed")
         self._task_event(task)

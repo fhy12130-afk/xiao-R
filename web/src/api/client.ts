@@ -1,4 +1,4 @@
-import type { Approval, Candidate } from "./types.gen";
+import type { Approval, Candidate, Task } from "./types.gen";
 
 export type ApiEnvelope<T> = { ok: boolean; data: T; error: { code: string; message: string } | null; request_id: string };
 export type MessageTurn = { reply: string; proposed: Candidate[]; saved: Candidate[]; suggestions: unknown[]; reminders: unknown[] };
@@ -19,6 +19,10 @@ export const api = {
     request<{ approval: Approval }>(`/approvals/${encodeURIComponent(id)}`, {
       method: "POST", body: JSON.stringify({ decision, fields }),
     }),
+  tasks: (status?: Task["status"]) => request<{ items: Task[] }>(`/tasks${status ? `?status=${encodeURIComponent(status)}` : ""}`),
+  task: (id: string) => request<{ task: Task }>(`/tasks/${encodeURIComponent(id)}`),
+  cancelTask: (id: string) => request<{ task: Task }>(`/tasks/${encodeURIComponent(id)}/cancel`, { method: "POST" }),
+  retryTask: (id: string) => request<{ task: Task }>(`/tasks/${encodeURIComponent(id)}/retry`, { method: "POST" }),
   async messageStream(text: string, onMessage: (turn: MessageTurn) => void): Promise<void> {
     const response = await fetch("/api/v1/message/stream", { method: "POST", headers, body: JSON.stringify({ text }) });
     if (!response.ok || !response.body) throw new Error(`消息流失败 (${response.status})`);

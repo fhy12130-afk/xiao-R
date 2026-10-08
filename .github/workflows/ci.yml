@@ -18,6 +18,7 @@ jobs:
       - run: python -m ruff check core --select F --ignore F401,F403
       - run: python eval/run_eval.py cases
       - run: python eval/check_threshold.py eval/last_report_cases.json
+      - run: python eval/run_agent_eval.py agent_dev.json
       - uses: actions/setup-node@v4
         with:
           node-version: '20'

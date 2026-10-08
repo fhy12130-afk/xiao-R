@@ -156,7 +156,7 @@ def create_app(core: Core | None = None, background: bool = True) -> FastAPI:
                 if task is not None:
                     task_data = routes_system._public(task)
                     status = task_data.get("status", "planning") if isinstance(task_data, dict) else "planning"
-                    reply = {"planning": "已拆解任务，等待计划确认。",
+                    reply = {"planning": ("需要补充信息：" + "；".join((task_data.get("plan") or {}).get("questions") or [])) if status == "planning" and task_data.get("complexity") == "clarify" else "已拆解任务，等待计划确认。",
                              "awaiting_approval": "任务计划已生成，等待确认后执行。",
                              "running": "任务已开始执行。"}.get(status, "任务已接收。")
                     payload = {"reply": reply, "proposed": [], "saved": [], "suggestions": [],

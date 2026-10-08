@@ -33,10 +33,10 @@ try:  # M1 事件总线（开发源码下与已安装包都兼容）
     from core.observability import Metrics
     from core.ingest import IngestService
     from core.plugins import GrantStore, PluginHost
-    from core.tasks import TaskEngine, TaskStore
+    from core.tasks import TaskEngine, TaskStore, build_builtin_tools
 except Exception:  # pragma: no cover - 极简安装只包含 src/abs_lab 时的回退
     EventBus = ModelConfig = ModelGateway = Usage = UsageLedger = Metrics = None
-    IngestService = GrantStore = PluginHost = TaskEngine = TaskStore = None
+    IngestService = GrantStore = PluginHost = TaskEngine = TaskStore = build_builtin_tools = None
 
 
 @dataclass
@@ -58,6 +58,11 @@ class Core:
         self.store = Store(self.settings.db_path)
         self.metrics = Metrics() if Metrics else None
         self.events = EventBus(self.store.conn) if EventBus else None
+        # EventBus and Store intentionally share the Core connection.  Make
+        # their transaction locks identical so worker threads cannot commit
+        # a built-in tool while an event is being persisted.
+        if self.events:
+            self.events.lock = self.store.lock
         self.model_config = ModelConfig.from_env() if ModelConfig else None
         self.gateway = (ModelGateway(self.model_config, usage=UsageLedger(self.store.conn), audit=self._gateway_audit)
                         if ModelGateway else None)
@@ -66,8 +71,12 @@ class Core:
         self.grants = GrantStore(self.store.conn, audit=self.store.audit) if GrantStore else None
         self.plugin_host = PluginHost(self.grants) if PluginHost else None
         self.ingest = IngestService(self) if IngestService else None
-        self.task_store = TaskStore(self.store.conn) if TaskStore else None
-        self.tasks = TaskEngine(self.task_store, event_bus=self.events) if TaskEngine and self.task_store else None
+        # Agent workers run in a bounded thread pool.  Give the task store its
+        # own WAL connection so a worker commit cannot interrupt the legacy
+        # Core connection while a built-in tool is reading or writing it.
+        self.task_store = TaskStore(self.settings.db_path) if TaskStore else None
+        tools = build_builtin_tools(self) if build_builtin_tools else None
+        self.tasks = TaskEngine(self.task_store, tools=tools, event_bus=self.events) if TaskEngine and self.task_store else None
         if self.tasks:
             self.approvals.on_resolved = self._task_approval_resolved
         self.scheduler = Scheduler(self.store, self.clock)

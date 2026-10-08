@@ -7,4 +7,5 @@ await access(resolve(here, "../src/api/types.gen.ts"));
 await access(resolve(here, "../src/api/events.ts"));
 await access(resolve(here, "../src/api/client.ts"));
 await access(resolve(here, "../src/app.ts"));
+await access(resolve(here, "../src/features/tasks.ts"));
 console.log("web contract type smoke test passed");

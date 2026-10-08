@@ -158,6 +158,25 @@ def register(app: FastAPI, core, ok, err, locked, outbox) -> None:
         except (AttributeError, ValueError) as exc:
             return err("TASK_CANCEL_FAILED", str(exc), 422)
 
+    @app.post("/api/v1/tasks/{task_id}/retry")
+    @locked
+    def retry_task(task_id: str):
+        engine = _task_engine(core)
+        if not engine:
+            return err("TASKS_UNAVAILABLE", "任务执行引擎不可用。", 503)
+        try:
+            row = _engine_call(engine, ("retry", "retry_task"), task_id)
+            payload = {"task": _public(row)}
+            approvals = getattr(core, "approvals", None)
+            if approvals and isinstance(payload["task"], dict):
+                payload["approval"] = next((a for a in approvals.list("pending")
+                                             if a.get("payload_ref") == payload["task"].get("id")), None)
+            return ok(payload)
+        except KeyError as exc:
+            return err("TASK_NOT_FOUND", str(exc), 404)
+        except (AttributeError, ValueError) as exc:
+            return err("TASK_RETRY_FAILED", str(exc), 422)
+
     @app.get("/api/v1/inbox")
     @locked
     def inbox(status: Optional[str] = "pending", source: Optional[str] = None):

@@ -1,14 +1,18 @@
 import { api } from "./api/client";
 import { renderInbox } from "./features/approvals";
+import { renderTasks } from "./features/tasks";
 
 /** M2 主动对话最小壳：聊天与统一收件箱共享同一 API 缓存入口。 */
 export function mountM2App(root: HTMLElement): void {
   const nav = document.createElement("nav");
-  for (const label of ["对话", "收件箱", "记忆", "人物", "提醒", "设置"]) {
+  for (const label of ["对话", "任务", "收件箱", "记忆", "人物", "提醒", "设置"]) {
     const item = document.createElement("button");
     item.type = "button";
     item.textContent = label;
-    item.onclick = () => { if (label === "收件箱") void renderInbox(content); };
+    item.onclick = () => {
+      if (label === "收件箱") void renderInbox(content);
+      if (label === "任务") void renderTasks(content);
+    };
     nav.append(item);
   }
   const content = document.createElement("main");

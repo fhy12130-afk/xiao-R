@@ -9,7 +9,7 @@ from collections.abc import Mapping
 from typing import Any, Callable
 
 from core.contracts.models import SubTask, ToolCall, Task
-from core.policy import authorize
+from core.policy import AgentPolicy, RateLimiter
 from .model import ExecutionResult, ToolSpec, new_id
 from .store import TaskStore
 
@@ -17,13 +17,15 @@ class ToolDenied(PermissionError): pass
 
 class TaskExecutor:
     def __init__(self, tools: Mapping[str, ToolSpec | Callable[..., Any]] | None = None,
-                 *, store: TaskStore | None = None) -> None:
+                 *, store: TaskStore | None = None, policy: AgentPolicy | None = None,
+                 rate_limits: Mapping[str, int] | None = None) -> None:
         self.tools: dict[str, ToolSpec] = {}
         for name, value in (tools or {}).items():
             if isinstance(value, ToolSpec): self.tools[name] = value
             else:
                 self.tools[name] = ToolSpec(name=name, category=name, handler=value)
         self.store = store
+        self.policy = policy or AgentPolicy(limiter=RateLimiter(dict(rate_limits or {})))
 
     def execute(self, task: Task, subtask: SubTask, *, args: Mapping[str, Any] | None = None,
                 confirmed: bool = False, idempotency_key: str | None = None) -> ExecutionResult:
@@ -40,7 +42,7 @@ class TaskExecutor:
             spec = self.tools.get(name)
             if not spec or not spec.available:
                 return self._record(task, subtask, name, key, "denied", "工具不在白名单或不可用", None)
-            try: decision = authorize(spec.category, requested_by="agent", tainted=subtask.tainted)
+            try: decision = self.policy.authorize(spec.category, requested_by="agent", tainted=subtask.tainted, consume=False)
             except ValueError:
                 return self._record(task, subtask, name, key, "denied", "未知风险类别，已拒绝", None)
             if not decision.allowed:
@@ -48,6 +50,11 @@ class TaskExecutor:
             last_risk = decision.risk
             if decision.requires_confirmation and not confirmed:
                 return self._record(task, subtask, name, key, "denied", "需要用户确认", decision.risk, approval_id=f"approval_{key[:12]}")
+            # Consume the category slot only for an actual execution.  A
+            # confirmation preview must not spend the worker's rate budget.
+            decision = self.policy.authorize(spec.category, requested_by="agent", tainted=subtask.tainted, consume=True)
+            if not decision.allowed:
+                return self._record(task, subtask, name, key, "denied", decision.reason, decision.risk)
             started = time.perf_counter()
             try:
                 value = spec.handler(**arguments)
@@ -80,8 +87,18 @@ class TaskExecutor:
         # A confirmation gate is a preview, not an executed action. Do not
         # consume the idempotency key so the same call can be retried after the
         # user approves it.
-        if self.store and not (outcome == "denied" and approval_id):
-            call = self.store.record_tool_call(call, task_id=task.id)
+        if self.store:
+            # A confirmation preview is itself an auditable tool attempt.  It
+            # uses a separate key so approving the action can still use the
+            # original idempotency key exactly once.
+            audit_call = call
+            if outcome == "denied" and approval_id:
+                audit_call = ToolCall(
+                    id=call.id, subtask_id=call.subtask_id, tool=call.tool,
+                    args_digest=call.args_digest, risk=call.risk, approval_id=call.approval_id,
+                    idempotency_key=f"{key}:approval-preview", outcome=call.outcome, ms=call.ms,
+                )
+            call = self.store.record_tool_call(audit_call, task_id=task.id)
         return ExecutionResult(outcome, summary, tuple(sources or ()), approval_id, key, call)
 
 __all__ = ["TaskExecutor", "ToolDenied"]

@@ -1,10 +1,16 @@
 """M4 task HTTP surface stays available while the engine remains injectable."""
 
 from fastapi.testclient import TestClient
+import json
 
 from abs_lab.api import create_app
 
 H = {"X-ABS-Client": "m4-test"}
+
+
+def _event_payload(body: str):
+    line = next(line for line in body.splitlines() if line.startswith("data: ") and line != "data: {}")
+    return json.loads(line[6:])
 
 
 class FakeTasks:
@@ -49,3 +55,14 @@ def test_task_endpoints_are_graceful_before_m4_engine(core):
     core.tasks = None
     with TestClient(create_app(core, background=False)) as client:
         assert client.get("/api/v1/tasks").status_code == 503
+
+
+def test_clarify_task_returns_questions_without_plan_approval(core):
+    with TestClient(create_app(core, background=False)) as client:
+        response = client.post("/api/v1/message/stream", json={"text": "帮我订个餐厅"}, headers=H)
+        assert response.status_code == 200
+        payload = _event_payload(response.text)
+        task = payload["data"]["task"]
+        assert task["complexity"] == "clarify" and task["status"] == "planning"
+        assert "补充" in payload["data"]["reply"]
+        assert payload["data"]["approval"] is None

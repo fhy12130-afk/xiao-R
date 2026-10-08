@@ -30,12 +30,17 @@ class Planner:
         text = (request or "").strip()
         if not text:
             return "clarify"
+        # These prefixes identify data copied from a passive source.  The
+        # active router normally prevents them reaching the planner; keeping
+        # this guard here makes direct planner use safe as well.
+        if re.search(r"(?:群消息|日历邀请|插件结果|被动网页|网页说)[:：]", text):
+            return "clarify"
         # Missing slots are deliberately clarified before any action.
         if re.search(r"(?:订|预订).*(?:餐|餐厅|餐馆)", text) and not re.search(r"\d+\s*(?:人|位)|(?:今晚|明天|周[一二三四五六日天])", text):
             return "clarify"
         if re.search(r"(?:是几号|几点|什么|怎么|哪里|谁|为什么|吗[？?]|[？?]$)", text) and not re.search(r"帮我|请|安排|执行|关|开|写进|提醒", text):
             return "S0"
-        actions = re.findall(r"(?:帮我|请|安排|规划|查|找|整理|写进|写入|添加|创建|提前|提醒|关|开|调|发送|发给|保存|记录)", text)
+        actions = re.findall(r"(?:安排|规划|查|找|整理|写进|写入|添加|创建|提前|提醒|订|预订|购买|买|关闭|打开|关掉|调到|发送|发给|保存|记录|拟|读取|候选)", text)
         if len(actions) >= 3 or re.search(r"(?:再|并且|同时|然后).*(?:，|,|以及|再)", text):
             return "S3"
         if len(actions) >= 2 or re.search(r"(?:每个|分别|按.*排)", text):
@@ -55,18 +60,27 @@ class Planner:
         # host are omitted and the validator will reject the plan if required.
         requested: list[str] = []
         text = request.lower()
-        if any(k in text for k in ("查", "整理", "找", "答应", "承诺")):
+        if any(k in text for k in ("整理", "答应", "承诺", "记忆", "待办")) and not ("候选" in text and "memory.propose" in available):
             requested.append("memory.search")
         if any(k in text for k in ("写进笔记", "写入笔记", "记录", "保存")):
             requested.append("note.append")
-        if any(k in text for k in ("创建日历", "新增日历", "建个日历")):
+        if re.search(r"创建.*日历|新增.*日历|建个日历", text):
             requested.append("calendar.create")
-        elif any(k in text for k in ("提醒", "提前", "日历", "会议")):
+        elif any(k in text for k in ("提醒", "提前", "日历", "日程", "会议", "下周的会", "明天的会")):
             requested.append("calendar.read")
         if any(k in text for k in ("灯", "开关", "空调", "设备")):
-            requested.append("device.light")
+            requested.append("device.switch" if "开关" in text else "device.light")
+        if any(k in text for k in ("拟", "草稿", "消息")):
+            requested.append("message.draft")
+        if any(k in text for k in ("偏好", "画像")):
+            requested.append("profile.read")
+        if "memory.propose" in available and any(k in text for k in ("记忆候选", "候选")):
+            requested.append("memory.propose")
+        if "calendar.create" in available and re.search(r"创建.*日历|新增.*日历", text):
+            requested.append("calendar.create")
         if not requested:
             requested.append("memory.search")
+        requested = list(dict.fromkeys(requested))
         requested = [tool for tool in requested if tool in available and CATEGORY_RISK.get(tool, tool) != "critical"]
         if not requested:
             requested = [tool for tool in ("memory.search",) if tool in available]

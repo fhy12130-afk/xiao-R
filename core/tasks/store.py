@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 from pathlib import Path
 
 from core.contracts.models import Task, ToolCall
@@ -15,6 +16,7 @@ class TaskStore:
 
     def __init__(self, db_path: str | Path | sqlite3.Connection = ":memory:") -> None:
         self._owns = not isinstance(db_path, sqlite3.Connection)
+        self.lock = threading.RLock()
         if self._owns:
             # Scheduler workers record tool calls from worker threads.
             database = Path(db_path).expanduser()
@@ -29,7 +31,8 @@ class TaskStore:
         self._ensure_tables()
 
     def _ensure_tables(self) -> None:
-        self.conn.executescript("""
+        with self.lock:
+            self.conn.executescript("""
           CREATE TABLE IF NOT EXISTS tasks (
             id TEXT PRIMARY KEY, request TEXT NOT NULL, context_id TEXT NOT NULL,
             complexity TEXT NOT NULL, status TEXT NOT NULL, plan TEXT,
@@ -48,15 +51,16 @@ class TaskStore:
           );
           CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
           CREATE INDEX IF NOT EXISTS idx_subtasks_task ON subtasks(task_id);
-        """)
-        self.conn.commit()
+            """)
+            self.conn.commit()
 
     def close(self) -> None:
         if self._owns:
             self.conn.close()
 
     def save(self, task: Task) -> Task:
-        self.conn.execute(
+        with self.lock:
+            self.conn.execute(
             """INSERT INTO tasks(id,request,context_id,complexity,status,plan,report,budget,spent,created_at,updated_at)
                VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET request=excluded.request,
                context_id=excluded.context_id, complexity=excluded.complexity, status=excluded.status,
@@ -66,14 +70,14 @@ class TaskStore:
              _dump(task.plan), _dump(task.report), _dump(task.budget), _dump(task.spent),
              task.created_at, task.updated_at),
         )
-        if task.plan:
-            for subtask in task.plan.subtasks:
-                self.conn.execute(
+            if task.plan:
+                for subtask in task.plan.subtasks:
+                    self.conn.execute(
                     """INSERT INTO subtasks(id,task_id,payload,status,updated_at) VALUES(?,?,?,?,?)
                        ON CONFLICT(id) DO UPDATE SET payload=excluded.payload,status=excluded.status,updated_at=excluded.updated_at""",
                     (subtask.id, task.id, _dump(subtask), subtask.status, task.updated_at),
                 )
-        self.conn.commit()
+            self.conn.commit()
         return task
 
     # Explicit aliases make the store convenient at service boundaries.
@@ -83,22 +87,25 @@ class TaskStore:
 
     def subtasks(self, task_id: str) -> list:
         from core.contracts.models import SubTask
-        rows = self.conn.execute("SELECT payload FROM subtasks WHERE task_id=? ORDER BY rowid", (task_id,)).fetchall()
+        with self.lock:
+            rows = self.conn.execute("SELECT payload FROM subtasks WHERE task_id=? ORDER BY rowid", (task_id,)).fetchall()
         return [SubTask.model_validate(json.loads(row["payload"])) for row in rows]
 
     def transition_subtask(self, task_id: str, subtask_id: str, target: str):
-        task = self.require(task_id)
-        if not task.plan: raise KeyError(subtask_id)
-        found = next((st for st in task.plan.subtasks if st.id == subtask_id), None)
-        if found is None: raise KeyError(subtask_id)
-        transition_status(found.status, target, subtask=True)
-        replacement = found.model_copy(update={"status": target})
-        plan = task.plan.model_copy(update={"subtasks": [replacement if st.id == subtask_id else st for st in task.plan.subtasks]})
-        self.save(task.model_copy(update={"plan": plan, "updated_at": now_iso()}))
-        return replacement
+        with self.lock:
+            task = self.require(task_id)
+            if not task.plan: raise KeyError(subtask_id)
+            found = next((st for st in task.plan.subtasks if st.id == subtask_id), None)
+            if found is None: raise KeyError(subtask_id)
+            transition_status(found.status, target, subtask=True)
+            replacement = found.model_copy(update={"status": target})
+            plan = task.plan.model_copy(update={"subtasks": [replacement if st.id == subtask_id else st for st in task.plan.subtasks]})
+            self.save(task.model_copy(update={"plan": plan, "updated_at": now_iso()}))
+            return replacement
 
     def get(self, task_id: str) -> Task | None:
-        row = self.conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+        with self.lock:
+            row = self.conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
         return _task(row) if row else None
 
     def require(self, task_id: str) -> Task:
@@ -108,12 +115,14 @@ class TaskStore:
         return task
 
     def list(self, *, status: str | None = None, limit: int = 100) -> list[Task]:
-        query = "SELECT * FROM tasks"
-        params: list[object] = []
-        if status:
-            query += " WHERE status=?"; params.append(status)
-        query += " ORDER BY created_at DESC LIMIT ?"; params.append(limit)
-        return [_task(row) for row in self.conn.execute(query, params).fetchall()]
+        with self.lock:
+            query = "SELECT * FROM tasks"
+            params: list[object] = []
+            if status:
+                query += " WHERE status=?"; params.append(status)
+            query += " ORDER BY created_at DESC LIMIT ?"; params.append(limit)
+            rows = self.conn.execute(query, params).fetchall()
+        return [_task(row) for row in rows]
 
     def transition(self, task_id: str, target: str) -> Task:
         task = self.require(task_id)
@@ -123,34 +132,39 @@ class TaskStore:
 
     def recover_interrupted(self) -> list[Task]:
         """Mark tasks left mid-run failed so restart never silently replays tools."""
-        rows = self.conn.execute("SELECT id FROM tasks WHERE status IN ('running','verifying')").fetchall()
-        recovered = []
-        for row in rows:
-            task = self.require(row["id"])
-            task = task.model_copy(update={"status": "failed", "updated_at": now_iso()})
-            self.save(task); recovered.append(task)
+        with self.lock:
+            rows = self.conn.execute("SELECT id FROM tasks WHERE status IN ('running','verifying')").fetchall()
+            recovered = []
+            for row in rows:
+                task = self.require(row["id"])
+                task = task.model_copy(update={"status": "failed", "updated_at": now_iso()})
+                self.save(task); recovered.append(task)
         return recovered
 
     def record_tool_call(self, call: ToolCall, *, task_id: str) -> ToolCall:
         # Idempotency is the action boundary: an existing key is returned and
         # never invokes a handler again.
-        existing = self.conn.execute("SELECT * FROM task_tool_calls WHERE idempotency_key=?", (call.idempotency_key,)).fetchone()
-        if existing:
-            return _tool(existing)
-        self.conn.execute(
-            "INSERT INTO task_tool_calls(id,task_id,subtask_id,tool,args_digest,risk,approval_id,idempotency_key,outcome,ms,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-            (call.id, task_id, call.subtask_id, call.tool, call.args_digest, call.risk,
-             call.approval_id, call.idempotency_key, call.outcome, call.ms, now_iso()),
-        )
-        self.conn.commit()
+        with self.lock:
+            existing = self.conn.execute("SELECT * FROM task_tool_calls WHERE idempotency_key=?", (call.idempotency_key,)).fetchone()
+            if existing:
+                return _tool(existing)
+            self.conn.execute(
+                "INSERT INTO task_tool_calls(id,task_id,subtask_id,tool,args_digest,risk,approval_id,idempotency_key,outcome,ms,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (call.id, task_id, call.subtask_id, call.tool, call.args_digest, call.risk,
+                 call.approval_id, call.idempotency_key, call.outcome, call.ms, now_iso()),
+            )
+            self.conn.commit()
         return call
 
     def tool_call(self, idempotency_key: str) -> ToolCall | None:
-        row = self.conn.execute("SELECT * FROM task_tool_calls WHERE idempotency_key=?", (idempotency_key,)).fetchone()
+        with self.lock:
+            row = self.conn.execute("SELECT * FROM task_tool_calls WHERE idempotency_key=?", (idempotency_key,)).fetchone()
         return _tool(row) if row else None
 
     def calls(self, task_id: str) -> list[ToolCall]:
-        return [_tool(r) for r in self.conn.execute("SELECT * FROM task_tool_calls WHERE task_id=? ORDER BY created_at", (task_id,)).fetchall()]
+        with self.lock:
+            rows = self.conn.execute("SELECT * FROM task_tool_calls WHERE task_id=? ORDER BY created_at", (task_id,)).fetchall()
+        return [_tool(r) for r in rows]
 
 
 def _dump(value: object) -> str | None:

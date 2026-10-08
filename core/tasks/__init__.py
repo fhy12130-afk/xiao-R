@@ -11,10 +11,11 @@ from .store import TaskStore
 from .validator import PlanValidator, ValidationResult
 from .verify import Verification, Verifier
 from .worker import TaskExecutor, ToolDenied
+from .tools import build_builtin_tools
 
 __all__ = [
     "Budget", "ExecutionResult", "InvalidTransition", "Plan", "PlanValidator", "Planner", "PlannerInput",
     "Reporter", "ScheduledResult", "Scheduler", "TaskEngine", "TaskExecutor", "TaskStore",
     "Spent", "SubTask", "Task", "TaskReport", "ToolCall", "ToolDenied", "ToolSpec", "ValidationResult", "Verification", "Verifier", "build_report",
-    "make_task", "replace_task",
+    "make_task", "replace_task", "build_builtin_tools",
 ]
