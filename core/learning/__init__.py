@@ -1,6 +1,13 @@
 """M5 structured learning and profile services."""
-from .profile import ProfileStore
+from .profile import ProfileService, ProfileStore
 from .rules import RuleEngine, proposals
-from .signals import RETENTION_DAYS, SIGNAL_TYPES, SignalService, decode_value
+from .signals import (
+    RETENTION_DAYS,
+    SIGNAL_TYPES,
+    SignalCollector,
+    SignalService,
+    SignalStore,
+    decode_value,
+)
 
-__all__ = ["RETENTION_DAYS", "SIGNAL_TYPES", "ProfileStore", "RuleEngine", "SignalService", "decode_value", "proposals"]
+__all__ = ["RETENTION_DAYS", "SIGNAL_TYPES", "ProfileService", "ProfileStore", "RuleEngine", "SignalCollector", "SignalService", "SignalStore", "decode_value", "proposals"]

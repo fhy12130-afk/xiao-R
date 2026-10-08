@@ -186,5 +186,8 @@ class SignalService:
         return [{"type": typ, "value": json.loads(val) if val.startswith("{") else val, "count": count}
                 for (typ, val), count in sorted(counts.items())]
 
+# Compatibility names make the component convenient for source adapters.
+SignalStore = SignalService
+SignalCollector = SignalService
 
-__all__ = ["RETENTION_DAYS", "SIGNAL_TYPES", "SignalService", "decode_value"]
+__all__ = ["RETENTION_DAYS", "SIGNAL_TYPES", "SignalCollector", "SignalService", "SignalStore", "decode_value"]

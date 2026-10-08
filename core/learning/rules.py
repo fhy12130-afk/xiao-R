@@ -26,6 +26,18 @@ def _fields(row: dict) -> dict[str, str]:
     return {"value": str(value)}
 
 
+def _device_fields(fields: dict[str, str]) -> tuple[str | None, str | None]:
+    device, action = fields.get("device"), fields.get("action")
+    if device and action:
+        return device, action
+    raw = fields.get("value", "")
+    for separator in (":", "|", "/"):
+        if separator in raw:
+            device, action = raw.split(separator, 1)
+            return device.strip(), action.strip()
+    return device, action
+
+
 def _proposal(rule_id: str, *, domain: str, key: str, value: str, statement: str,
               rows: list[dict], applies_to: list[str], confidence: float = 0.7) -> dict:
     evidence = [row["id"] for row in rows]
@@ -93,7 +105,7 @@ class RuleEngine:
         for row in rows:
             if row["type"] != "active_time": continue
             f = _fields(row)
-            try: hour = int(f.get("hour", "-1"))
+            try: hour = int(f.get("hour", f.get("value", "-1")))
             except ValueError: continue
             if not 0 <= hour <= 23: continue
             is_active = f.get("active", f.get("value", "1")).lower() in {"1", "true", "yes", "active"}
@@ -150,7 +162,7 @@ class RuleEngine:
         groups: dict[tuple[str, str], list[dict]] = defaultdict(list)
         for row in rows:
             if row["type"] != "device_event": continue
-            f = _fields(row); device, action = f.get("device"), f.get("action")
+            f = _fields(row); device, action = _device_fields(f)
             if device and action: groups[(device, action)].append(row)
         out = []
         for (device, action), items in groups.items():
@@ -165,7 +177,7 @@ class RuleEngine:
         for row in rows:
             if row["type"] != "reply_style": continue
             f = _fields(row)
-            if f.get("preference", f.get("request", f.get("length"))) in {"short", "brief", "简短", "shorter"}:
+            if f.get("preference", f.get("request", f.get("length", f.get("value")))) in {"short", "brief", "简短", "shorter"}:
                 items.append(row)
         if len(items) < MIN_EVIDENCE: return []
         return [_proposal("reply_style", domain="communication", key="response_length", value="short",
@@ -177,4 +189,6 @@ def proposals(signals: SignalService, *, now: str | datetime | None = None, prof
     return RuleEngine(signals, profile=profile).propose(now=now)
 
 
-__all__ = ["MIN_EVIDENCE", "WINDOW_DAYS", "RuleEngine", "proposals"]
+StatisticalRules = RuleEngine
+
+__all__ = ["MIN_EVIDENCE", "WINDOW_DAYS", "RuleEngine", "StatisticalRules", "proposals"]

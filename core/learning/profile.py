@@ -180,5 +180,6 @@ class ProfileStore:
             count += 1
         return count
 
+ProfileService = ProfileStore
 
-__all__ = ["FORBIDDEN_INFERENCE_DOMAINS", "PROFILE_DOMAINS", "PROFILE_STATUSES", "ProfileStore"]
+__all__ = ["FORBIDDEN_INFERENCE_DOMAINS", "PROFILE_DOMAINS", "PROFILE_STATUSES", "ProfileService", "ProfileStore"]
