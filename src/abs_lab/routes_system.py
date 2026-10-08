@@ -131,6 +131,12 @@ def _learning_call(service, names: tuple[str, ...], *args, **kwargs):
             last = exc
             if kwargs:
                 try:
+                    # A minimal adapter may expose list()/export() without
+                    # keyword filters; let the API filter its result below.
+                    return method(*args)
+                except TypeError as exc2:
+                    last = exc2
+                try:
                     return method(*args, kwargs)
                 except TypeError as exc2:
                     last = exc2
