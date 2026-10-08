@@ -36,6 +36,40 @@ class PluginGrant(BaseModel):
     granted: dict = Field(default_factory=dict)
 
 
+class ProfileCreate(BaseModel):
+    """A user-authored profile trait (or a validated learning proposal)."""
+
+    domain: str
+    key: str
+    value: str = ""
+    statement: str
+    origin: str = "explicit"
+    status: str = "active"
+    confidence: float = Field(default=1.0, ge=0.0, le=1.0)
+    evidence_ids: list[str] = Field(default_factory=list)
+    applies_to: list[str] = Field(default_factory=list)
+    sensitive: bool = False
+    half_life_days: float = Field(default=30.0, ge=0.0)
+
+
+class ProfilePatch(BaseModel):
+    domain: Optional[str] = None
+    key: Optional[str] = None
+    value: Optional[str] = None
+    statement: Optional[str] = None
+    origin: Optional[str] = None
+    status: Optional[str] = None
+    confidence: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    evidence_ids: Optional[list[str]] = None
+    applies_to: Optional[list[str]] = None
+    sensitive: Optional[bool] = None
+    half_life_days: Optional[float] = Field(default=None, ge=0.0)
+
+
+class LearningPause(BaseModel):
+    paused: bool
+
+
 class TaskCreate(BaseModel):
     """Request a trusted, user-created M4 task through the HTTP surface."""
 
@@ -72,6 +106,37 @@ def _engine_call(engine, names: tuple[str, ...], *args, **kwargs):
         if callable(method):
             return method(*args, **kwargs)
     raise AttributeError(f"任务引擎缺少方法：{' / '.join(names)}")
+
+
+def _learning_service(core):
+    """Return the optional M5 learning/profile service.
+
+    M5 is loaded lazily so M0--M4 installations can still start.  The
+    learning worker exposes ``core.learning``; ``core.profile`` is retained
+    as a compatibility alias for embedders that wire ProfileStore directly.
+    """
+    return getattr(core, "learning", None) or getattr(core, "profile", None)
+
+
+def _learning_call(service, names: tuple[str, ...], *args, **kwargs):
+    """Call a learning service method while tolerating older adapters."""
+    last: Exception | None = None
+    for name in names:
+        method = getattr(service, name, None)
+        if not callable(method):
+            continue
+        try:
+            return method(*args, **kwargs)
+        except TypeError as exc:
+            last = exc
+            if kwargs:
+                try:
+                    return method(*args, kwargs)
+                except TypeError as exc2:
+                    last = exc2
+    if last:
+        raise last
+    raise AttributeError(f"学习服务缺少方法：{' / '.join(names)}")
 
 
 def register(app: FastAPI, core, ok, err, locked, outbox) -> None:
@@ -176,6 +241,139 @@ def register(app: FastAPI, core, ok, err, locked, outbox) -> None:
             return err("TASK_NOT_FOUND", str(exc), 404)
         except (AttributeError, ValueError) as exc:
             return err("TASK_RETRY_FAILED", str(exc), 422)
+
+    # M5 profile surface.  ProfileStore owns validation and persistence;
+    # these handlers only map the stable HTTP contract to its small API.
+    @app.get("/api/v1/profile/traits")
+    @app.get("/api/v1/profile")
+    @locked
+    def profile_traits(status: Optional[str] = None, domain: Optional[str] = None):
+        service = _learning_service(core)
+        if not service:
+            return err("LEARNING_UNAVAILABLE", "学习与用户画像服务不可用。", 503)
+        try:
+            rows = _learning_call(service, ("list", "list_traits"), status=status, domain=domain)
+            rows = _public(rows) or []
+            # Older stores only support list() and let the API filter.
+            if status or domain:
+                rows = [row for row in rows
+                        if (not status or row.get("status") == status)
+                        and (not domain or row.get("domain") == domain)]
+            return ok({"items": rows, "learning_paused": bool(_learning_paused(service, core))})
+        except (AttributeError, TypeError, ValueError) as exc:
+            return err("PROFILE_LIST_FAILED", str(exc), 422)
+
+    @app.post("/api/v1/profile/traits")
+    @app.post("/api/v1/profile")
+    @locked
+    def create_profile(body: ProfileCreate):
+        service = _learning_service(core)
+        if not service:
+            return err("LEARNING_UNAVAILABLE", "学习与用户画像服务不可用。", 503)
+        try:
+            payload = body.model_dump(exclude_none=True)
+            trait = _learning_call(service, ("create", "create_trait"), **payload)
+            return ok({"trait": _public(trait)})
+        except (AttributeError, TypeError, ValueError) as exc:
+            return err("PROFILE_CREATE_FAILED", str(exc), 422)
+
+    @app.patch("/api/v1/profile/traits/{trait_id}")
+    @app.patch("/api/v1/profile/{trait_id}")
+    @locked
+    def update_profile(trait_id: str, body: ProfilePatch):
+        service = _learning_service(core)
+        if not service:
+            return err("LEARNING_UNAVAILABLE", "学习与用户画像服务不可用。", 503)
+        fields = body.model_dump(exclude_none=True)
+        if not fields:
+            return err("EMPTY_PATCH", "至少需要修改一个字段。", 422)
+        try:
+            trait = _learning_call(service, ("update", "update_trait"), trait_id, **fields)
+            if trait is None:
+                return err("PROFILE_NOT_FOUND", "画像不存在。", 404)
+            return ok({"trait": _public(trait)})
+        except KeyError as exc:
+            return err("PROFILE_NOT_FOUND", str(exc), 404)
+        except (AttributeError, TypeError, ValueError) as exc:
+            return err("PROFILE_UPDATE_FAILED", str(exc), 422)
+
+    @app.post("/api/v1/profile/traits/{trait_id}/pause")
+    @app.post("/api/v1/profile/{trait_id}/pause")
+    @locked
+    def pause_profile(trait_id: str):
+        service = _learning_service(core)
+        if not service:
+            return err("LEARNING_UNAVAILABLE", "学习与用户画像服务不可用。", 503)
+        try:
+            trait = _learning_call(service, ("pause", "pause_trait"), trait_id)
+            if trait is None:
+                return err("PROFILE_NOT_FOUND", "画像不存在。", 404)
+            return ok({"trait": _public(trait)})
+        except KeyError as exc:
+            return err("PROFILE_NOT_FOUND", str(exc), 404)
+        except (AttributeError, TypeError, ValueError) as exc:
+            return err("PROFILE_PAUSE_FAILED", str(exc), 422)
+
+    @app.delete("/api/v1/profile/traits/{trait_id}")
+    @app.delete("/api/v1/profile/{trait_id}")
+    @locked
+    def delete_profile(trait_id: str):
+        service = _learning_service(core)
+        if not service:
+            return err("LEARNING_UNAVAILABLE", "学习与用户画像服务不可用。", 503)
+        try:
+            result = _learning_call(service, ("delete", "delete_trait", "remove"), trait_id)
+            if result is None or result is False:
+                return err("PROFILE_NOT_FOUND", "画像不存在。", 404)
+            return ok({"deleted": True, "trait": _public(result)})
+        except KeyError as exc:
+            return err("PROFILE_NOT_FOUND", str(exc), 404)
+        except (AttributeError, TypeError, ValueError) as exc:
+            return err("PROFILE_DELETE_FAILED", str(exc), 422)
+
+    @app.get("/api/v1/profile/export")
+    @locked
+    def export_profile():
+        service = _learning_service(core)
+        if not service:
+            return err("LEARNING_UNAVAILABLE", "学习与用户画像服务不可用。", 503)
+        try:
+            exported = _learning_call(service, ("export", "export_traits", "export_profile"))
+            return ok(_public(exported))
+        except (AttributeError, TypeError, ValueError) as exc:
+            return err("PROFILE_EXPORT_FAILED", str(exc), 422)
+
+    def _learning_paused(service, core) -> bool:
+        checker = getattr(service, "is_learning_paused", None)
+        if callable(checker):
+            return bool(checker())
+        value = getattr(service, "learning_paused", None)
+        if value is not None:
+            return bool(value)
+        return core.store.get_setting("learning_paused") == "true"
+
+    @app.get("/api/v1/profile/pause")
+    @locked
+    def learning_pause_state():
+        service = _learning_service(core)
+        if not service:
+            return err("LEARNING_UNAVAILABLE", "学习与用户画像服务不可用。", 503)
+        try:
+            return ok({"paused": _learning_paused(service, core)})
+        except (AttributeError, TypeError, ValueError) as exc:
+            return err("LEARNING_PAUSE_FAILED", str(exc), 422)
+
+    @app.post("/api/v1/profile/pause")
+    @locked
+    def learning_pause(body: LearningPause):
+        service = _learning_service(core)
+        if not service:
+            return err("LEARNING_UNAVAILABLE", "学习与用户画像服务不可用。", 503)
+        try:
+            _learning_call(service, ("set_learning_paused", "pause_learning", "set_paused"), body.paused)
+            return ok({"paused": _learning_paused(service, core)})
+        except (AttributeError, TypeError, ValueError) as exc:
+            return err("LEARNING_PAUSE_FAILED", str(exc), 422)
 
     @app.get("/api/v1/inbox")
     @locked

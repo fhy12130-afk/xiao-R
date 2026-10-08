@@ -1,8 +1,6 @@
 """E5.3.3 end-to-end coverage for the data map export and clear operation."""
 
 import json
-import sqlite3
-
 from abs_lab.datatools import delete_all, export_all
 
 
@@ -10,12 +8,12 @@ def _seed_future_tables(core):
     """Simulate M5 profile/signal/vector/plugin tables on an M4 database."""
     core.store.conn.executescript(
         """
-        CREATE TABLE profile_traits (id TEXT PRIMARY KEY, statement TEXT);
-        CREATE TABLE signals (id TEXT PRIMARY KEY, kind TEXT, payload TEXT);
-        CREATE TABLE vector_index (id TEXT PRIMARY KEY, embedding TEXT);
-        CREATE TABLE plugin_private_data (id TEXT PRIMARY KEY, value TEXT);
-        INSERT INTO profile_traits VALUES ('p1', '我喜欢清静');
-        INSERT INTO signals VALUES ('s1', 'approval', '明天有提醒');
+        INSERT INTO profile_traits(id,domain,key,value,statement,origin,status,confidence,evidence_ids,applies_to,sensitive,first_seen,last_seen,half_life_days)
+          VALUES ('p1','personal','quiet','true','我喜欢清静','test','active',1.0,'[]','[]',0,'2026-10-07T12:00:00Z','2026-10-07T12:00:00Z',30);
+        INSERT INTO signals(id,type,subject_id,value,ts,plugin_id)
+          VALUES ('s1','approval','task1','明天有提醒','2026-10-07T12:00:00Z','builtin.chat');
+        CREATE TABLE IF NOT EXISTS vector_index (id TEXT PRIMARY KEY, embedding TEXT);
+        CREATE TABLE IF NOT EXISTS plugin_private_data (id TEXT PRIMARY KEY, value TEXT);
         INSERT INTO vector_index VALUES ('v1', 'private vector');
         INSERT INTO plugin_private_data VALUES ('x1', 'plugin secret');
         """
@@ -71,4 +69,3 @@ def test_delete_all_removes_every_personal_store_but_keeps_audit(core):
     assert core.store.get_setting("proactivity") == "standard"
     assert list(core.settings.vault_dir.rglob("*")) == []
     assert list(core.settings.export_dir.rglob("*")) == []
-

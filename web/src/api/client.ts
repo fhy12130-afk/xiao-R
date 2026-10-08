@@ -1,4 +1,4 @@
-import type { Approval, Candidate, Task } from "./types.gen";
+import type { Approval, Candidate, ProfileTrait, Task } from "./types.gen";
 
 export type ApiEnvelope<T> = { ok: boolean; data: T; error: { code: string; message: string } | null; request_id: string };
 export type MessageTurn = { reply: string; proposed: Candidate[]; saved: Candidate[]; suggestions: unknown[]; reminders: unknown[] };
@@ -23,6 +23,17 @@ export const api = {
   task: (id: string) => request<{ task: Task }>(`/tasks/${encodeURIComponent(id)}`),
   cancelTask: (id: string) => request<{ task: Task }>(`/tasks/${encodeURIComponent(id)}/cancel`, { method: "POST" }),
   retryTask: (id: string) => request<{ task: Task }>(`/tasks/${encodeURIComponent(id)}/retry`, { method: "POST" }),
+  profiles: (status?: ProfileTrait["status"]) => request<{ items: ProfileTrait[]; learning_paused: boolean }>(`/profile/traits${status ? `?status=${encodeURIComponent(status)}` : ""}`),
+  createProfile: (trait: Partial<ProfileTrait> & Pick<ProfileTrait, "domain" | "key" | "statement">) =>
+    request<{ trait: ProfileTrait }>("/profile/traits", { method: "POST", body: JSON.stringify(trait) }),
+  updateProfile: (id: string, fields: Partial<ProfileTrait>) =>
+    request<{ trait: ProfileTrait }>(`/profile/traits/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(fields) }),
+  pauseProfile: (id: string) => request<{ trait: ProfileTrait }>(`/profile/traits/${encodeURIComponent(id)}/pause`, { method: "POST" }),
+  deleteProfile: (id: string) => request<{ deleted: boolean }>(`/profile/traits/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  profileExport: () => request<Record<string, unknown>>("/profile/export"),
+  learningPause: (paused?: boolean) => paused === undefined
+    ? request<{ paused: boolean }>("/profile/pause")
+    : request<{ paused: boolean }>("/profile/pause", { method: "POST", body: JSON.stringify({ paused }) }),
   async messageStream(text: string, onMessage: (turn: MessageTurn) => void): Promise<void> {
     const response = await fetch("/api/v1/message/stream", { method: "POST", headers, body: JSON.stringify({ text }) });
     if (!response.ok || !response.body) throw new Error(`消息流失败 (${response.status})`);
