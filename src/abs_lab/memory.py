@@ -121,6 +121,30 @@ class MemoryService:
     def delete(self, mem: dict) -> dict[str, Any]:
         mid = mem["id"]
         reminders = self.store.execute("DELETE FROM reminders WHERE memory_id = ?", (mid,)).rowcount
+        # M5 evidence is deliberately linked by identifier only.  Deleting a
+        # memory removes its signal rows and moves any now unsupported active
+        # profile trait to review; no source text is copied into the learning
+        # tables.  The tables are optional for old databases, so upgrades can
+        # still delete memories before the learning migration has run.
+        signals_deleted = 0
+        traits_reviewed = 0
+        try:
+            signals_deleted = self.store.execute("DELETE FROM signals WHERE subject_id = ?", (mid,)).rowcount
+            traits = self.store.all("SELECT id,evidence_ids,status FROM profile_traits")
+            for trait in traits:
+                evidence = json.loads(trait.get("evidence_ids") or "[]")
+                if mid not in evidence:
+                    continue
+                evidence = [item for item in evidence if item != mid]
+                status = "review" if not evidence and trait["status"] == "active" else trait["status"]
+                self.store.execute("UPDATE profile_traits SET evidence_ids=?, status=?, last_seen=? WHERE id=?",
+                                   (json.dumps(evidence, ensure_ascii=False), status, self._now(), trait["id"]))
+                traits_reviewed += 1
+        except Exception as exc:
+            # ``no such table`` is expected while opening a legacy database;
+            # do not make deletion fail solely because learning is unavailable.
+            if "no such table" not in str(exc).lower():
+                raise
         decisions = self.store.execute(
             "UPDATE care_decisions SET reason = ? WHERE memory_ids LIKE ?", (REDACTED, f'%"{mid}"%')).rowcount
         self.store.execute("UPDATE context_items SET content = ?, structured_fields = '{}' WHERE id = ?",
@@ -128,7 +152,8 @@ class MemoryService:
         had_file = self.vault.path_for(mem).exists()
         self.vault.remove(mem)
         self.store.execute("DELETE FROM memories WHERE id = ?", (mid,))
-        summary = {"memory": 1, "reminders": reminders, "decisions_redacted": decisions,
+        summary = {"memory": 1, "reminders": reminders, "signals_deleted": signals_deleted,
+                   "traits_reviewed": traits_reviewed, "decisions_redacted": decisions,
                    "vault_file": had_file, "source_message_redacted": True}
         self.store.audit(self._now(), "memory.deleted", mid, **summary)
         return summary

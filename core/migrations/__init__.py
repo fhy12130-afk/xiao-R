@@ -211,6 +211,23 @@ def _migration_4_m3_plugin_ingest(conn: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_context_retain ON context_items(retain_until);
         CREATE INDEX IF NOT EXISTS idx_memory_dedupe ON memories(dedupe_key, created_at);
         CREATE INDEX IF NOT EXISTS idx_memory_origin ON memories(origin, plugin_id);
+        CREATE TABLE IF NOT EXISTS signals (
+          id TEXT PRIMARY KEY, type TEXT NOT NULL, subject_id TEXT,
+          value TEXT NOT NULL, ts TEXT NOT NULL, plugin_id TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_signals_ts ON signals(ts);
+        CREATE INDEX IF NOT EXISTS idx_signals_subject ON signals(subject_id);
+        CREATE INDEX IF NOT EXISTS idx_signals_type_ts ON signals(type, ts);
+        CREATE TABLE IF NOT EXISTS profile_traits (
+          id TEXT PRIMARY KEY, domain TEXT NOT NULL, key TEXT NOT NULL,
+          value TEXT NOT NULL, statement TEXT NOT NULL, origin TEXT NOT NULL,
+          status TEXT NOT NULL, confidence REAL NOT NULL,
+          evidence_ids TEXT NOT NULL DEFAULT '[]', applies_to TEXT NOT NULL DEFAULT '[]',
+          sensitive INTEGER NOT NULL DEFAULT 0, first_seen TEXT NOT NULL,
+          last_seen TEXT NOT NULL, half_life_days REAL NOT NULL DEFAULT 30
+        );
+        CREATE INDEX IF NOT EXISTS idx_profile_status ON profile_traits(status);
+        CREATE INDEX IF NOT EXISTS idx_profile_domain ON profile_traits(domain,key);
         CREATE TABLE IF NOT EXISTS plugin_grants (
           plugin_id TEXT PRIMARY KEY, manifest_sha256 TEXT NOT NULL, granted TEXT NOT NULL,
           granted_at TEXT NOT NULL, revoked_at TEXT

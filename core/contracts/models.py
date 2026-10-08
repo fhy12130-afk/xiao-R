@@ -310,7 +310,7 @@ ProfileDomain = Literal[
     "people", "device", "shopping", "other",
 ]
 ProfileOrigin = Literal["explicit", "inferred"]
-ProfileStatus = Literal["proposed", "active", "paused", "rejected"]
+ProfileStatus = Literal["proposed", "active", "paused", "rejected", "review"]
 ProfileTarget = Literal["reminder_timing", "care", "style", "planner", "retrieval"]
 SignalType = Literal[
     "reminder_reaction", "candidate_decision", "edit", "task_feedback",
