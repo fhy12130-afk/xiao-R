@@ -48,6 +48,8 @@ cd desktop
 
 如果只想构建 Core sidecar，macOS/Linux 运行 `npm run build:sidecar`，Windows 运行 `npm run build:sidecar:windows`。`node scripts/verify.mjs --allow-missing` 检查配置；sidecar 已生成时再加 `--require-sidecar`。
 
+仓库还提供 `.github/workflows/desktop-build.yml`：手动触发 `desktop-build` 或推送 `v*` 标签，会在 GitHub 的 macOS/Windows runner 上分别上传 `.app/.dmg` 与 `.msi/.nsis` 构建产物。正式发布前仍需在组织的签名环境中补充代码签名和安装验收。
+
 ## 生命周期约定
 
 - 壳启动时先探测本机 Core 端口；服务已运行则复用它。
