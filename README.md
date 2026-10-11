@@ -111,10 +111,6 @@ Tulpa、QQ/微信、日历和笔记文件夹等被动输入属于 M3；M1 只保
 - **cxy 的通道**：微信 iLink 或企业微信的通道只需要调用 `Core.handle_message(text)`，然后把 `turn.reply` 发回去；`turn.reminders`，以及 Web 后台推送用的 `Core.tick()`，也照样发回去。如果是群聊这类非私密通道，要设置 `/私密通道 关`。
 - 契约改动先写变更记录，见 `docs/契约-v0.3-冻结记录.md`。
 
-## M0 兼容包
-
-仓库同时保留 `src/abs_core/` 作为 M0 契约与 mock server，旧的契约测试可以继续运行。新功能优先使用 `core/`、`src/abs_lab/` 和 `web/` 中的 M1 边界。
-
 ## M2 主动交互切片
 
 当前仓库包含主动对话的路由、关心决策、统一 Approval、消息 SSE 和收件箱卡片。实现说明见 [`docs/M2-主动交互切片.md`](docs/M2-主动交互切片.md)。被动输入（Tulpa、QQ/微信、日历和笔记拉取）按计划留到后续里程碑。
