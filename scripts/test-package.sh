@@ -218,8 +218,8 @@ serve_cmd() {
   local args=(run.py)
   [[ -n "$data_dir" ]] && args+=(--data-dir "$data_dir")
   args+=(serve --host "$host" --port "$port")
-  echo "启动本地服务：http://$host:$port（Ctrl-C 退出）"
-  "$PYTHON_BIN" "${args[@]}"
+  echo "启动本地服务：http://${host}:${port}（Ctrl-C 退出）"
+  exec "$PYTHON_BIN" "${args[@]}"
 }
 
 bundle_cmd() {
