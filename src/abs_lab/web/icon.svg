@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <rect x="7" y="7" width="50" height="50" rx="3" fill="#B5302A" transform="rotate(-4 32 32)"/>
+  <rect x="11.5" y="11.5" width="41" height="41" rx="1.5" fill="none" stroke="#FBFBF9" stroke-opacity=".55" stroke-width="1.5" transform="rotate(-4 32 32)"/>
+  <text x="32" y="44" text-anchor="middle" font-family="Songti SC, STSong, Noto Serif CJK SC, serif" font-weight="700" font-size="34" fill="#FBFBF9" transform="rotate(-4 32 32)">记</text>
+</svg>

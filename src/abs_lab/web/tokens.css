@@ -1,0 +1,71 @@
+/* 设计变量。说明见 docs/设计规范.md 第 2–3 节。印泥红（--seal）只用于印章。 */
+:root {
+  color-scheme: light dark;
+  --paper: #FBFBF9;
+  --desk: #F1F2EE;
+  --raised: #FFFFFF;
+  --ink: #1E2226;
+  --ink-2: #5C636B;
+  --ink-3: #6A7178;
+  --rule: #E2E4DF;
+  --rule-strong: #CDD1CB;
+  --accent: #2F4B6E;
+  --accent-bg: #2F4B6E;
+  --on-accent: #FFFFFF;
+  --accent-wash: #E9EEF4;
+  --hover: rgba(30, 34, 38, .05);
+  --seal: #B5302A;
+  --risk-low: #3E6B4E;
+  --risk-medium: #7A6316;
+  --risk-high: #8C4A12;
+  --overlay: rgba(20, 22, 24, .32);
+  --shadow-pop: 0 12px 32px rgba(20, 22, 24, .16), 0 2px 6px rgba(20, 22, 24, .08);
+
+  --font-ui: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei",
+    "Noto Sans CJK SC", "Noto Sans SC", sans-serif;
+  --font-doc: "Songti SC", "STSong", "Noto Serif CJK SC", "Noto Serif SC", "Source Han Serif SC", SimSun, serif;
+
+  --fs-note: 12px;
+  --fs-ui: 13px;
+  --fs-body: 15px;
+  --fs-doc: 16px;
+  --fs-h3: 17px;
+  --fs-h2: 20px;
+  --fs-h1: 26px;
+  --lh-ui: 1.45;
+  --lh-chat: 1.7;
+  --lh-doc: 1.85;
+
+  --r-control: 6px;
+  --r-slip: 8px;
+  --r-dialog: 12px;
+  --side-w: 224px;
+  --list-w: 340px;
+  --col-chat: 720px;
+  --col-doc: 680px;
+  --space: 8px;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --paper: #1B1D1F;
+    --desk: #141617;
+    --raised: #222528;
+    --ink: #E7E8E5;
+    --ink-2: #A9AEB3;
+    --ink-3: #8B9096;
+    --rule: #2C2F32;
+    --rule-strong: #3A3E42;
+    --accent: #9DB4D3;
+    --accent-bg: #3A5A82;
+    --on-accent: #FFFFFF;
+    --accent-wash: #243142;
+    --hover: rgba(231, 232, 229, .06);
+    --seal: #E0675F;
+    --risk-low: #8CC09D;
+    --risk-medium: #D4B85A;
+    --risk-high: #E09A5E;
+    --overlay: rgba(0, 0, 0, .5);
+    --shadow-pop: 0 12px 32px rgba(0, 0, 0, .5), 0 2px 6px rgba(0, 0, 0, .3);
+  }
+}

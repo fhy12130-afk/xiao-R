@@ -22,14 +22,16 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
-      - run: npm ci
-        working-directory: web
-      - run: npm test
-        working-directory: web
-      - run: npm run build
-        working-directory: web
-      - run: npm audit --audit-level=high --omit=dev
-        working-directory: web
+      - run: node scripts/web-check.mjs
+      - run: node desktop/scripts/build-frontend.mjs && node desktop/scripts/verify.mjs
+      - name: UI smoke in a real browser
+        run: |
+          python -m pip install playwright==1.55.0
+          python -m playwright install --with-deps chromium
+          export ABS_DATA_DIR="$(mktemp -d)" ABS_OFFLINE=1 ABS_CONFIG_FILE="$(mktemp -d)/none.env"
+          python run.py serve --port 8799 &
+          for i in $(seq 1 40); do curl -sf http://127.0.0.1:8799/api/v1/health && break; sleep 0.25; done
+          python scripts/ui-smoke.py --base http://127.0.0.1:8799
       - uses: gitleaks/gitleaks-action@v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

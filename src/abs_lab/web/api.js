@@ -1,47 +1,73 @@
-// 公共工具：请求、元素、格式化。所有用户内容都用 textContent 插入，不用 innerHTML。
-export const CAT = { i_promised: "答应别人的事", entrusted: "别人托付的事", appointment: "约定", todo: "待办",
-  reminder: "提醒", allergy: "过敏/禁忌", diet: "饮食偏好", like: "喜欢", dislike: "不喜欢", habit: "习惯",
-  communication: "沟通偏好", person_date: "重要日子", note: "备忘", person_pref: "别人的偏好", person_info: "人物信息" };
-export const REC = { daily: "每天", weekdays: "每个工作日", weekly: "每周", monthly: "每月", yearly: "每年" };
-const STATUS = { active: "", paused: "已暂停", done: "已完成", dismissed: "已取消", pending_confirm: "待确认" };
-const HEADERS = { "Content-Type": "application/json", "X-ABS-Client": "web" };
-export const API_ORIGIN = globalThis.__ABS_API_ORIGIN__ || "";
-export const $ = (s) => document.querySelector(s);
+// 和 Core 通信。桌面版通过 runtime.js 设置 __ABS_API_ORIGIN__；网页版同源。
+const ORIGIN = globalThis.__ABS_API_ORIGIN__ || "";
 
-export async function api(path, opts = {}) {
-  const res = await fetch(API_ORIGIN + "/api/v1" + path, { ...opts, headers: HEADERS });
-  const body = await res.json();
-  if (!body.ok) throw new Error(body.error?.message || "请求失败");
-  return body.data;
-}
-
-export function el(tag, attrs = {}, ...kids) {
-  const e = document.createElement(tag);
-  for (const [k, v] of Object.entries(attrs)) {
-    if (k === "onclick") e.addEventListener("click", v);
-    else if (k === "onsubmit") e.addEventListener("submit", v);
-    else if (k === "class") e.className = v;
-    else if (v !== false && v !== null && v !== undefined) e.setAttribute(k, v === true ? "" : v);
+export class ApiError extends Error {
+  constructor(message, { code = "", status = 0 } = {}) {
+    super(message);
+    this.code = code;
+    this.status = status;
   }
-  kids.flat().forEach((k) => k !== null && k !== undefined && k !== false && e.append(k));
-  return e;
 }
 
-export const btn = (label, fn, cls = "") => el("button", { type: "button", class: cls, onclick: fn }, label);
-
-export function fmt(iso, withTime = true) {
-  const opts = { month: "numeric", day: "numeric", weekday: "short" };
-  if (withTime) Object.assign(opts, { hour: "2-digit", minute: "2-digit" });
-  return new Date(iso).toLocaleString("zh-CN", opts);
+// Core 的错误有三种形状：{ok:false,error}、FastAPI 的 {detail}、纯文本。都转成一句中文。
+async function parse(res) {
+  const raw = await res.text();
+  let body = null;
+  try { body = raw ? JSON.parse(raw) : null; } catch { /* 纯文本错误 */ }
+  if (body && typeof body === "object" && "ok" in body) {
+    if (body.ok) return body.data;
+    throw new ApiError(body.error?.message || "请求没有成功。", { code: body.error?.code, status: res.status });
+  }
+  if (!res.ok) {
+    const detail = Array.isArray(body?.detail) ? body.detail.map((d) => d.msg).join("；") : body?.detail;
+    throw new ApiError(detail || raw || `请求没有成功（${res.status}）。`, { status: res.status });
+  }
+  return body;
 }
 
-export function meta(m) {
-  const parts = [CAT[m.category] || m.category];
-  if (m.counterpart) parts.push("涉及 " + m.counterpart);
-  if (m.due_at) parts.push((m.recurrence ? REC[m.recurrence] + "，下一次 " : "") + fmt(m.due_at, m.due_has_time));
-  parts.push(m.sensitivity === "sensitive" ? "敏感" : "一般");
-  if (STATUS[m.status]) parts.push(STATUS[m.status]);
-  if (m.kind === "commitment" && m.status === "active" && m.due_at && !m.recurrence && new Date(m.due_at) < new Date())
-    parts.push("已过期");
-  return parts.join(" · ");
+export async function api(path, { method = "GET", body } = {}) {
+  const headers = { "X-ABS-Client": "app" };
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  let res;
+  try {
+    res = await fetch(ORIGIN + "/api/v1" + path, {
+      method, headers, body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  } catch {
+    throw new ApiError("没连上秘书。", { code: "OFFLINE" });
+  }
+  return parse(res);
+}
+
+export const get = (path) => api(path);
+export const post = (path, body) => api(path, { method: "POST", body });
+export const patch = (path, body) => api(path, { method: "PATCH", body });
+export const del = (path) => api(path, { method: "DELETE" });
+
+// 对话：/message/stream 每轮只回一个 message 事件，读完整个响应再解析。
+export async function say(text) {
+  let res;
+  try {
+    res = await fetch(ORIGIN + "/api/v1/message/stream", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-ABS-Client": "app" },
+      body: JSON.stringify({ text }),
+    });
+  } catch {
+    throw new ApiError("没连上秘书。", { code: "OFFLINE" });
+  }
+  const type = res.headers.get("content-type") || "";
+  if (!type.includes("text/event-stream")) return parse(res);
+  const raw = await res.text();
+  const line = raw.split("\n").find((x) => x.startsWith("data: ") && x !== "data: {}");
+  if (!line) throw new ApiError("秘书没有回复。");
+  const envelope = JSON.parse(line.slice(6));
+  if (!envelope.ok) throw new ApiError(envelope.error?.message || "这句话没有处理成功。", { code: envelope.error?.code });
+  return envelope.data;
+}
+
+// 策略动作可能返回 200 但 status=failed，把失败原因取出来。
+export function actionError(result) {
+  if (result && result.status === "failed") return result.error?.message || "没有完成。";
+  return "";
 }

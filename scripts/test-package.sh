@@ -108,15 +108,6 @@ node_check() {
   echo "Node.js $(node --version)，npm $(npm --version)"
 }
 
-web_deps_ready() {
-  [[ -d "$ROOT_DIR/web/node_modules" ]] && return 0
-  # The current Web shell intentionally has zero npm dependencies.  npm ci
-  # therefore leaves no node_modules directory; the lockfile itself is the
-  # reproducible install proof in that case.
-  [[ -f "$ROOT_DIR/web/package-lock.json" ]] || return 1
-  node -e 'const p=require("./web/package-lock.json"); process.exit(Object.keys(p.packages || {}).length === 1 ? 0 : 1)' >/dev/null 2>&1
-}
-
 check_cmd() {
   local python_only="${1:-0}"
   find_python
@@ -128,12 +119,7 @@ check_cmd() {
     echo "Node/npm：已跳过（--python-only）"
   else
     node_check
-    if web_deps_ready; then
-      echo "Web 依赖：已安装"
-    else
-      warn "Web 依赖尚未安装；先运行 scripts/test-package.sh bootstrap"
-      return 1
-    fi
+    echo "界面：没有 npm 依赖"
   fi
 }
 
@@ -164,8 +150,7 @@ bootstrap_cmd() {
     return 0
   fi
   node_check
-  echo "安装 Web 依赖（npm ci）"
-  (cd web && npm ci)
+  echo "界面没有 npm 依赖，不需要安装"
 }
 
 smoke_cmd() {
@@ -182,9 +167,8 @@ smoke_cmd() {
     echo "Web/桌面 smoke：已跳过（--python-only）"
   else
     node_check
-    web_deps_ready || die "Web 依赖尚未安装；先运行 scripts/test-package.sh bootstrap"
-    echo "运行 Web smoke/build/a11y"
-    (cd web && npm test && npm run build && node scripts/a11y-smoke.mjs)
+    echo "检查界面代码（语法、导入、不写 HTML）"
+    node scripts/web-check.mjs
     echo "校验桌面壳"
     (cd desktop && node scripts/verify.mjs --allow-missing)
   fi
@@ -233,8 +217,7 @@ bundle_cmd() {
   find_python
   python_version_ok
   node_check
-  web_deps_ready || die "Web 依赖尚未安装；先运行 scripts/test-package.sh bootstrap"
-  (cd web && npm run build)
+  node scripts/web-check.mjs
   mkdir -p "$ROOT_DIR/dist"
   if [[ -z "$output" ]]; then
     output="$ROOT_DIR/dist/abs-lab-test-$(date +%Y%m%d-%H%M%S).tar.gz"

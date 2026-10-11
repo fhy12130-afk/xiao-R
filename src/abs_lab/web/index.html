@@ -3,46 +3,33 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>AI 后台秘书 v0.2</title>
-<link rel="stylesheet" href="/static/style.css">
+<meta name="color-scheme" content="light dark">
+<title>AI 后台秘书</title>
+<link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/static/tokens.css">
+<link rel="stylesheet" href="/static/base.css">
+<link rel="stylesheet" href="/static/layout.css">
+<link rel="stylesheet" href="/static/components.css">
+<link rel="stylesheet" href="/static/views.css">
+<!-- desktop-runtime -->
+<script type="module" src="/static/app.js"></script>
 </head>
 <body>
-<header>
-  <h1>AI 后台秘书 · v0.2</h1>
-  <span id="mode" class="badge">加载中</span>
-  <label>主动程度
-    <select id="proactivity">
-      <option value="quiet">安静：只回答被问到的事</option>
-      <option value="standard">标准：重要时提醒，任务中顺带提起</option>
-      <option value="active">积极：再加每日简报</option>
-    </select>
-  </label>
-  <label>人格 <select id="persona"></select></label>
-</header>
-<main>
-  <section id="chat" aria-label="对话">
-    <ul id="log" aria-live="polite" aria-label="对话记录"></ul>
-    <p class="hint">例如：「我答应小王周五前把报告发给他」「我对花生过敏，我妈不吃辣」「每周三下午3点组会」「我上周答应谁什么了？」</p>
-    <form id="form">
-      <label for="input" class="sr-only">输入消息</label>
-      <input id="input" type="text" autocomplete="off" placeholder="说一件要记住或要提醒的事">
-      <button class="primary" type="submit">发送</button>
-    </form>
-  </section>
-  <section id="side" aria-label="记忆与提醒">
-    <div role="tablist" aria-label="面板">
-      <button role="tab" id="tab-pending" data-tab="pending" aria-selected="true" aria-controls="panel">待确认</button>
-      <button role="tab" id="tab-memories" data-tab="memories" aria-selected="false" aria-controls="panel" tabindex="-1">记忆</button>
-      <button role="tab" id="tab-reminders" data-tab="reminders" aria-selected="false" aria-controls="panel" tabindex="-1">提醒</button>
-      <button role="tab" id="tab-people" data-tab="people" aria-selected="false" aria-controls="panel" tabindex="-1">人物</button>
-      <button role="tab" id="tab-brief" data-tab="brief" aria-selected="false" aria-controls="panel" tabindex="-1">简报</button>
-      <button role="tab" id="tab-audit" data-tab="audit" aria-selected="false" aria-controls="panel" tabindex="-1">统计与日志</button>
-      <button role="tab" id="tab-plugins" data-tab="plugins" aria-selected="false" aria-controls="panel" tabindex="-1">插件</button>
-      <button role="tab" id="tab-settings" data-tab="settings" aria-selected="false" aria-controls="panel" tabindex="-1">设置</button>
-    </div>
-    <div id="panel" role="tabpanel" aria-labelledby="tab-pending" tabindex="0"></div>
-  </section>
-</main>
-<script type="module" src="/static/app.js"></script>
+<div id="app" class="app">
+  <aside id="side" class="side" aria-label="导航"></aside>
+  <main class="main">
+    <div id="banner" class="banner" role="status" hidden>没连上秘书，正在重试。刚才的操作可能没有保存。</div>
+    <div id="view" class="view"></div>
+  </main>
+</div>
+<div id="toasts" class="toasts" aria-live="polite"></div>
+<div id="boot" class="boot" role="status">
+  <div class="boot-inner">
+    <span class="seal lg" aria-hidden="true">记</span>
+    <p class="boot-title">后台秘书</p>
+    <p id="boot-text" class="boot-detail">正在连接秘书……</p>
+  </div>
+</div>
+<noscript>需要开启 JavaScript 才能使用。</noscript>
 </body>
 </html>

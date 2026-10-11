@@ -1,102 +1,160 @@
-// 入口：标签页（支持方向键）、设置面板、提醒轮询和浏览器通知。
-import { $, api, btn, el } from "./api.js";
-import { onChange, post, say, showReminder } from "./chat.js";
-import * as P from "./panels.js";
+// 入口：等 Core 就绪 → 侧栏 → 路由 → 轮询提醒和待处理数量 → 快捷键。
+import { get } from "./api.js";
+import { deliver } from "./delivery.js";
+import { changed, emit, loadCounts, loadHealth, loadMemories, loadSettings, on, state } from "./store.js";
+import { add, btn, h, icon, seal } from "./ui.js";
+import * as chat from "./view-chat.js";
+import * as inbox from "./view-inbox.js";
+import * as reminders from "./view-reminders.js";
+import * as memories from "./view-memories.js";
+import * as people from "./view-people.js";
+import * as tasks from "./view-tasks.js";
+import * as profile from "./view-profile.js";
+import * as plugins from "./view-plugins.js";
+import * as settings from "./view-settings.js";
 
-let notify = false;
+const ROUTES = [
+  { key: "chat", label: "对话", icon: "chat", view: chat },
+  { key: "inbox", label: "收件箱", icon: "inbox", view: inbox, count: "inbox" },
+  { key: "reminders", label: "提醒", icon: "bell", view: reminders, count: "reminders" },
+  { key: "memories", label: "记忆", icon: "book", view: memories },
+  { key: "people", label: "人物", icon: "people", view: people },
+  { key: "tasks", label: "任务", icon: "tasks", view: tasks, group: 2 },
+  { key: "profile", label: "画像", icon: "profile", view: profile, group: 2 },
+  { key: "plugins", label: "插件", icon: "plug", view: plugins, group: 2 },
+  { key: "settings", label: "设置", icon: "settings", view: settings, group: 3 },
+];
+const POLL_MS = 15000;
+const viewRoot = () => document.getElementById("view");
+let current = { key: "", handle: null }, seq = 0;
 
-async function settings() {
-  const s = await api("/settings");
-  const toggle = (label, key, value, note) => el("div", {}, el("label", { class: "setting" },
-    el("input", { type: "checkbox", checked: value, onclick: (ev) => post("/settings", { [key]: ev.target.checked }, "PATCH") }),
-    label), note ? el("p", { class: "note" }, note) : null);
-  const clear = async () => {
-    const typed = prompt("这会删除全部记忆、提醒、原始记录和 Markdown 文件，不能恢复。建议先导出。\n确定要清空，请输入：确认清空所有数据");
-    if (typed !== "确认清空所有数据") { say("系统", "没有清空。", "bot"); return; }
-    const req = await post("/data/clear");
-    if (req && req.action_id) {
-      const done = await post(`/action/${req.action_id}/confirm`);
-      if (done && done.status === "completed") say("系统", "已清空全部数据。审计日志保留（只有编号和动作）。", "bot");
-    }
-  };
-  return el("div", {},
-    el("h2", {}, "隐私"),
-    toggle("这个窗口只有我自己能看到（私密通道）", "channel_private", s.channel_private,
-      "关掉后，敏感记忆的内容不会显示出来（比如投屏、和别人一起看屏幕时）。"),
-    toggle("允许把健康、过敏相关的内容发给云端模型", "llm_share_sensitive", s.llm_share_sensitive,
-      s.llm ? "默认关闭。密码、证件号无论如何都不会发。" : "当前没有配置模型，这个开关暂时不起作用。"),
-    el("h2", {}, "提醒通知"),
-    el("div", { class: "row" }, btn(notify ? "已开启浏览器通知" : "开启浏览器通知", async (ev) => {
-      if (!("Notification" in window)) return say("系统", "这个浏览器不支持通知。", "bot");
-      notify = (await Notification.requestPermission()) === "granted";
-      ev.target.textContent = notify ? "已开启浏览器通知" : "通知被拒绝，请在浏览器设置里允许";
-    })),
-    el("p", { class: "note" }, "页面在后台时用系统通知提醒你。敏感提醒的通知只显示「有一条敏感提醒」。"),
-    el("h2", {}, "Obsidian"),
-    el("p", { class: "note" }, `Markdown 镜像目录：${s.vault_dir}。可以在 Obsidian 里改标题、原话、due 时间，或勾选「完成」；`
-      + "删掉文件会发起删除请求。要放进你的 vault，启动前设置环境变量 ABS_VAULT_DIR。"),
-    el("div", { class: "row" }, btn("立即读回修改", () => post("/vault/sync").then((d) =>
-      d && say("系统", d.notes.length ? d.notes.join("\n") : "没有新的修改。", "bot")))),
-    el("h2", {}, "数据"),
-    el("p", { class: "note" }, `数据目录：${s.data_dir}`),
-    el("div", { class: "row" },
-      btn("导出全部数据（JSON）", () => post("/data/export").then((d) =>
-        d && d.result && say("系统", `已导出 ${d.result.memories} 条记忆到 ${d.result.path}。文件包含敏感内容，请妥善保管。`, "bot"))),
-      btn("清空全部数据", clear, "danger")),
-    el("h2", {}, "风险策略（只能改代码，不能在这里改）"),
-    el("table", {}, el("tbody", {}, Object.entries(s.risk_table).map(([k, v]) => el("tr", {}, el("td", {}, k), el("td", {}, v))))));
+function parseHash() {
+  const [key = "chat", ...rest] = location.hash.replace(/^#\/?/, "").split("/");
+  const route = ROUTES.find((r) => r.key === key) || ROUTES[0];
+  return { route, param: rest.map(decodeURIComponent).join("/") || "" };
 }
 
-const PANELS = { pending: P.pending, memories: P.memories, reminders: P.reminders, people: P.people,
-  brief: P.brief, audit: P.audit, plugins: P.plugins, settings };
-const tabs = [...document.querySelectorAll("[role=tab]")];
-let current = "pending";
-
-function select(tab) {
-  current = tab.dataset.tab;
-  tabs.forEach((t) => { t.setAttribute("aria-selected", String(t === tab)); t.tabIndex = t === tab ? 0 : -1; });
-  $("#panel").setAttribute("aria-labelledby", tab.id);
-  refresh();
+function link(route) {
+  const n = ROUTES.indexOf(route) + 1;
+  return h("a", { href: `#/${route.key}`, dataset: { route: route.key, label: route.label },
+    title: n <= 8 ? `${route.label}（⌘${n}）` : `${route.label}（⌘,）`, "aria-keyshortcuts": n <= 8 ? `Meta+${n}` : "Meta+," },
+  icon(route.icon), h("span", { text: route.label }),
+  route.count ? h("span", { class: "count", dataset: { count: route.count } }) : null);
 }
-tabs.forEach((t, i) => {
-  t.addEventListener("click", () => select(t));
-  t.addEventListener("keydown", (ev) => {
-    const step = { ArrowRight: 1, ArrowLeft: -1 }[ev.key];
-    if (step) { const next = tabs[(i + step + tabs.length) % tabs.length]; next.focus(); select(next); }
-  });
-});
 
-async function refresh() {
-  try { $("#panel").replaceChildren(await PANELS[current]()); }
-  catch (e) { $("#panel").replaceChildren(el("p", { class: "err" }, e.message)); }
+function sidebar() {
+  const side = document.getElementById("side");
+  side.replaceChildren(
+    h("div", { class: "brand" }, seal({ size: "sm" }), h("span", { class: "brand-name", text: "后台秘书" })),
+    h("nav", { class: "nav", "aria-label": "主要" }, ROUTES.filter((r) => !r.group).map(link)),
+    h("nav", { class: "nav", "aria-label": "更多" }, ROUTES.filter((r) => r.group === 2).map(link)),
+    h("div", { class: "side-foot" }, h("nav", { class: "nav", "aria-label": "设置" }, ROUTES.filter((r) => r.group === 3).map(link)),
+      h("div", { class: "side-status", id: "status" })));
+  updateCounts();
+  updateStatus();
 }
-onChange(() => current !== "settings" && refresh());
-$("#panel").addEventListener("refresh", refresh);
+
+function updateCounts() {
+  for (const badge of document.querySelectorAll("[data-count]")) {
+    const n = state.counts[badge.dataset.count] || 0;
+    badge.textContent = n ? String(n) : "";
+    const a = badge.closest("a");
+    a.setAttribute("aria-label", n ? `${a.dataset.label}，${n} 件待处理` : a.dataset.label);
+  }
+}
+
+function updateStatus() {
+  const el = document.getElementById("status");
+  if (!el) return;
+  const text = !state.online ? "没连上秘书" : state.settings?.llm ? "已连接模型" : "本机规则模式";
+  el.replaceChildren(h("span", { class: `dot ${state.online ? "" : "off"}` }), h("span", { text }));
+}
+
+export function setOnline(online) {
+  if (state.online === online) return;
+  state.online = online;
+  document.getElementById("banner").hidden = online;
+  updateStatus();
+}
+
+async function navigate() {
+  const { route, param } = parseHash();
+  for (const a of document.querySelectorAll(".nav a")) {
+    if (a.dataset.route === route.key) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
+  }
+  if (current.key === route.key && current.handle?.update) { current.handle.update(param); return; }
+  current.handle?.unmount?.();
+  const mine = ++seq, root = h("div", { class: "view" });
+  viewRoot().replaceChildren(root);
+  current = { key: route.key, handle: null };
+  try {
+    const handle = await route.view.mount(root, param);
+    if (mine !== seq) { handle?.unmount?.(); return; }
+    current.handle = handle;
+    (handle?.focus || (() => root.querySelector("h1")?.focus({ preventScroll: true })))();
+  } catch (error) {
+    if (mine !== seq) return;
+    root.replaceChildren(h("div", { class: "page-body" }, h("div", { class: "empty" },
+      h("h2", { text: "这一页没能打开" }), h("p", { text: error.message || "" }), btn("重试", navigate, { kind: "primary" }))));
+  }
+}
 
 async function poll() {
   try {
-    const d = await api("/surface");
-    d.items.forEach((r) => {
-      showReminder(r);
-      if (notify && document.hidden) new Notification("AI 后台秘书", { body: r.sensitive ? "有一条敏感提醒" : r.text.split("\n")[0] });
-    });
-    if (d.items.length) refresh();
-  } catch (e) { /* 服务暂时不可用时静默，下次再试 */ }
+    const { items } = await get("/surface");
+    setOnline(true);
+    items.forEach((item) => deliver(item, current.key === "chat"));
+    if (items.length) await changed(); else await loadCounts();
+  } catch { setOnline(false); }
 }
 
-async function init() {
-  const s = await api("/settings");
-  $("#mode").textContent = s.llm ? "已连接模型" : "离线规则模式";
-  $("#proactivity").value = s.proactivity;
-  s.personas.forEach((p) => $("#persona").append(el("option", { value: p }, p)));
-  $("#persona").value = s.persona;
-  $("#proactivity").addEventListener("change", (e) => post("/settings", { proactivity: e.target.value }, "PATCH")
-    .then((d) => d && d.messages.forEach((m) => say("系统", m, "bot"))));
-  $("#persona").addEventListener("change", (e) => post("/settings", { persona: e.target.value }, "PATCH")
-    .then((d) => d && d.messages.forEach((m) => say("秘书", m, "bot"))));
-  say("秘书", "你好。告诉我要记住的事、答应别人的事或要提醒的事。新识别出的内容会先等你确认，确认后才保存。", "bot");
-  refresh();
-  poll();
-  setInterval(poll, 15000);
+async function waitForCore() {
+  const text = document.getElementById("boot-text");
+  for (let i = 0; i < 60; i++) {
+    try { await loadSettings(); return true; } catch { /* Core 还在启动 */ }
+    if (i === 6) text.textContent = "第一次启动会慢一些，正在准备本机数据……";
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  return false;
 }
-init();
+
+function bootFailed() {
+  const box = document.querySelector(".boot-inner");
+  box.replaceChildren(seal({ size: "lg" }), h("p", { class: "boot-title", text: "没连上秘书" }),
+    add(h("p", { class: "boot-detail" }), ["后台服务没有启动。桌面版请退出后重新打开；日志在 ",
+      h("code", { text: "~/Library/Logs/com.abs-lab.desktop/core.log" }), "。网页版请先在终端运行 ",
+      h("code", { text: "python run.py serve" }), "。"]),
+    btn("重试", () => location.reload(), { kind: "primary" }));
+}
+
+function shortcuts(event) {
+  if (!(event.metaKey || event.ctrlKey) || event.altKey) return;
+  const n = Number(event.key);
+  if (n >= 1 && n <= 8) { event.preventDefault(); location.hash = `#/${ROUTES[n - 1].key}`; }
+  else if (event.key === ",") { event.preventDefault(); location.hash = "#/settings"; }
+  else if (event.key.toLowerCase() === "k") {
+    event.preventDefault();
+    if (current.key === "chat") chat.focusComposer(); else location.hash = "#/chat";
+  }
+}
+
+async function start() {
+  if (!(await waitForCore())) { bootFailed(); return; }
+  sidebar();
+  on("counts", updateCounts);
+  on("settings", updateStatus);
+  window.addEventListener("hashchange", navigate);
+  document.addEventListener("keydown", shortcuts);
+  await Promise.allSettled([loadMemories(), loadCounts(), loadHealth()]);
+  await navigate();
+  document.getElementById("boot").remove();
+  poll();
+  setInterval(poll, POLL_MS);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) poll(); });
+  if (globalThis.__ABS_DESKTOP__ && "Notification" in window && Notification.permission === "default") {
+    Notification.requestPermission().catch(() => {});
+  }
+  emit("ready");
+}
+
+start();
