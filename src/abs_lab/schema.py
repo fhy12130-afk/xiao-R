@@ -1,8 +1,8 @@
 """数据契约。
 
 ContextItem / ActionRequest / ActionResult 沿用 M0 v0.1 冻结版的字段。
-MemoryItem / Reminder / CareDecision 是 v0.2 提议新增的契约，
-说明见 docs/M0-v0.2-变更提议.md。
+MemoryItem / Reminder / CareDecision 是 v0.2 新增的契约，已并入 v0.3，
+见 docs/契约-v0.3-冻结记录.md 和 core/contracts/。
 """
 from __future__ import annotations
 
