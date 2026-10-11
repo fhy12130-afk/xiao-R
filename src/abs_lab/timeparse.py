@@ -20,6 +20,7 @@ _N = r"[0-9零〇一二两三四五六七八九十]{1,3}"
 _WEEK = {"一": 0, "二": 1, "三": 2, "四": 3, "五": 4, "六": 5, "日": 6, "天": 6}
 
 _REL = re.compile(rf"({_N}|半)个?(天|小时|钟头|分钟)(?:之?后|以后)")
+_REL_MIXED = re.compile(r"(一个半|一又半|半)个?(小时|钟头|分钟)(?:之?后|以后)")
 _YMD = re.compile(r"(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})日?")
 _MD = re.compile(rf"({_N})月({_N})[日号]")
 _NEXT_MD = re.compile(rf"下个?月({_N})[日号]")
@@ -71,15 +72,24 @@ def strip_past(text: str) -> str:
 
 
 def parse_time(text: str, now: datetime) -> ParsedTime | None:
-    text = strip_past(normalize(text))
+    original = normalize(text)
+    text = strip_past(original)
+    # A purely past expression such as 「昨天晚上去的那家店」 must not be
+    # reinterpreted as a future reminder after the past marker is stripped.
+    # A later explicit date/weekday/relative expression still wins, e.g.
+    # 「我昨天答应小王周五交报告」.
+    if text != original and not any(pattern.search(text) for pattern in
+                                    (_YMD, _NEXT_MD, _MD, _DAY_NUM, _WEEKDAY, _REL, _REL_MIXED)):
+        return None
     spans: list[str] = []
     date = None
     explicit_day = False
 
     bare_weekday = False
-    m = _REL.search(text)
+    m = _REL_MIXED.search(text) or _REL.search(text)
     if m:
-        n = 0.5 if m.group(1) == "半" else cn_num(m.group(1))
+        amount = m.group(1)
+        n = 1.5 if amount in {"一个半", "一又半"} else 0.5 if amount == "半" else cn_num(amount)
         unit = {"天": "days", "小时": "hours", "钟头": "hours", "分钟": "minutes"}[m.group(2)]
         if unit != "days":
             return ParsedTime(now + timedelta(**{unit: n}), True, False, [m.group(0)])

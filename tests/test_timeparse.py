@@ -17,6 +17,7 @@ NOW = datetime(2026, 10, 7, 20, 0, tzinfo=ZoneInfo("Asia/Shanghai"))  # 周三 2
     ("3天后交作业", "2026-10-10 09:00", False),
     ("3天后下午3点开会", "2026-10-10 15:00", False),
     ("半小时后提醒我关火", "2026-10-07 20:30", False),
+    ("一个半小时后提醒我收衣服", "2026-10-07 21:30", False),
     ("10月20日之前交材料", "2026-10-20 23:59", True),
     ("月底前交房租", "2026-10-31 23:59", True),
     ("周末回家", "2026-10-10 09:00", False),
@@ -39,3 +40,7 @@ def test_parse(text, expected, deadline):
 @pytest.mark.parametrize("text", ["快一点", "第2点建议", "我对芝麻过敏", "天气不错", "坐3号线去公司", "住在2号楼"])
 def test_not_time(text):
     assert parse_time(text, NOW) is None
+
+
+def test_past_period_is_not_reinterpreted_as_future():
+    assert parse_time("昨天晚上去的那家店", NOW) is None

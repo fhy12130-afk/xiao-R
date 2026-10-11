@@ -27,10 +27,15 @@ class Intent:
 
 
 _COMMAND = re.compile(r"^\s*(?:/|！|!)")
-_QUESTION = re.compile(r"(?:吗[？?]?$|[？?]$|什么|怎么|哪里|谁|为何|为什么|能不能|可以吗)")
+_QUESTION = re.compile(
+    r"(?:吗[？?。！!，, ]*$|[？?]$|什么|啥|怎么|哪里|哪儿|哪天|哪个|哪些|谁|为何|为什么|"
+    r"是不是|是否|有没有|来着|能不能|可以吗|要不要|该不该)"
+)
+_EXPLICIT_MEMORY = re.compile(r"(?:记住|记一下|记下|备忘|请记|帮我记)")
 _CHAT = re.compile(r"^\s*(?:在吗|你好|嗨|hi|hello|谢谢|收到|好的)[！!。.! ]*$", re.I)
 _REMEMBER = re.compile(r"(?:记住|记一下|我对|我喜欢|我不喜欢|我妈|我爸|过敏|不吃|不能吃|忌口|偏好)")
 _TASK = re.compile(r"(?:帮我|请帮|安排|计划|规划|订|预订|购买|买|发送|发给|提醒我|做个|执行|整理|写进|写入|提前|创建|添加)")
+_TASK_PREFIX = re.compile(r"^\s*(?:帮我|请帮|安排|计划|规划|订|预订|购买|买|发送|发给|提醒我|做个|执行|整理|写进|写入|提前|创建|添加)")
 _SPLIT = re.compile(r"(?<=[。！？!?；;])|(?<=，)|(?<=,)")
 
 
@@ -39,14 +44,23 @@ def _kind(text: str, trusted: bool) -> tuple[IntentKind, str]:
         return "command", "用户显式使用命令前缀"
     if _CHAT.match(text):
         return "chat", "短闲聊消息"
+    # Pull questions containing words such as 「过敏」/「不吃」 must not be
+    # turned into save candidates.  An explicit memory instruction wins over
+    # the question marker (for example, 「记住我对花生过敏，可以吗？」).
+    question = bool(_QUESTION.search(text))
+    explicit_memory = bool(_EXPLICIT_MEMORY.search(text))
+    # 「下周三有什么安排」 contains the task word 安排 as a noun; only a
+    # command-shaped prefix should win over a question marker.
+    if question and not explicit_memory and not _TASK_PREFIX.search(text):
+        return "ask", "消息包含提问形式"
     if _REMEMBER.search(text):
         return "remember", "消息包含偏好、事实或记忆触发词"
     if _TASK.search(text) and trusted:
         return "task", "可信主动消息包含任务触发词"
-    if _QUESTION.search(text):
-        return "ask", "消息包含提问形式"
     if _TASK.search(text) and not trusted:
         return "ask", "被动来源不可信，任务词降级为询问"
+    if question:
+        return "ask", "消息包含提问形式"
     return "chat", "未匹配到更具体的意图"
 
 

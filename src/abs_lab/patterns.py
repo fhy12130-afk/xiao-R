@@ -70,13 +70,24 @@ def find_counterpart(text: str) -> str | None:
 def leading_person(text: str) -> str | None:
     """句子以另一个人开头（「我妈不吃辣」「小王喜欢美式」「女朋友对芒果过敏」）时返回这个人。"""
     t = normalize(text)
-    for cand in (t, re.sub(r"^(?:我的|我们的|我们|我家|我)", "", t, count=1)):
+    candidates = (
+        t,
+        re.sub(r"^(?:我的|我们的|我们|我家|我)", "", t, count=1),
+        re.sub(r"^(?:我们(?:组|班|部门)的|(?:组|班|部门)里的)", "", t, count=1),
+    )
+    for cand in candidates:
         for word in _RELATIONS:
             if cand.startswith(word):
                 return _ALIAS.get(word, word)
         m = _NAME.match(cand)
         if m and m.group(0) not in _NOT_NAME:
             return m.group(0)
+        # Full names without a title are safe to recognize when the sentence
+        # explicitly introduces the person (「陈默是我本科室友」).  Avoid
+        # treating ordinary two-character phrases as names elsewhere.
+        m = re.match(r"^([一-鿿]{2,3})(?=是)", cand)
+        if m and m.group(1) not in _NOT_NAME:
+            return m.group(1)
     return None
 
 

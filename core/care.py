@@ -19,7 +19,10 @@ class CareDecision:
 
 
 def daily_budget(mode: str) -> int:
-    return _BUDGETS.get(mode, _BUDGETS["standard"])
+    # Settings may come from an edited config file.  Normalize the value and
+    # use the conservative, predictable standard budget for unknown modes.
+    key = str(mode or "standard").strip().lower()
+    return _BUDGETS.get(key, _BUDGETS["standard"])
 
 
 def decide(*, mode: str = "standard", risk: str = "low", category: str = "", source: str = "chat",
@@ -28,7 +31,17 @@ def decide(*, mode: str = "standard", risk: str = "low", category: str = "", sou
            evidence_ids: list[str] | None = None) -> CareDecision:
     """决定候选的展示面。安全/高风险事件不被预算吞掉，但安静时段只进收件箱。"""
     now = now or datetime.now().astimezone()
-    evidence_ids = list(evidence_ids or [])
+    mode = str(mode or "standard").strip().lower()
+    risk = str(risk or "low").strip().lower()
+    category = str(category or "").strip().lower()
+    source = str(source or "chat").strip().lower()
+    evidence_ids = list(dict.fromkeys(str(item) for item in (evidence_ids or []) if item))
+    # Negative usage can otherwise increase the remaining budget beyond the
+    # configured limit when a caller reports a bad counter value.
+    try:
+        used = max(0, int(used))
+    except (TypeError, ValueError):
+        used = 0
     quiet = (now.time() >= quiet_start or now.time() < quiet_end) if quiet_start > quiet_end else (quiet_start <= now.time() < quiet_end)
     safety = risk in {"high", "critical"} or category in {"safety", "allergy", "diet"} or urgent
     limit = daily_budget(mode)

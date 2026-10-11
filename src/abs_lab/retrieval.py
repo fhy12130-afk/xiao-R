@@ -33,16 +33,36 @@ _INTENT = {
     "person_date": re.compile(r"生日|纪念日"),
 }
 _PREF = {"allergy", "diet", "dislike", "like"}
-_ASKED = re.compile(r"对(.{1,8}?)过敏|(.{1,6}?)过敏吗|能(?:吃|喝)(.{1,6}?)吗|(?:喜欢|吃|喝)(.{1,6}?)吗")
+_ASKED = re.compile(
+    r"对(.{1,8}?)过敏|(.{1,6}?)过敏(?:吗|么|呢)?|"
+    r"能(?:吃|喝)(.{1,6}?)(?:吗|么|呢)|(?:喜欢|吃|喝)(.{1,6}?)(?:吗|么|呢)"
+)
 _ASKED_STOP = {"什么", "啥", "哪些", "哪个", "东西", "我", "他", "她"}
+_WHERE_QUERY = re.compile(r"哪家店|哪家餐厅|什么地方|在哪里|哪儿|哪里|哪个地方")
+_WHO_QUERY = re.compile(r"谁陪|谁和|谁跟|跟谁|和谁|谁一起|谁请")
 
 
 def asked_object(query: str) -> str | None:
-    """「我对海鲜过敏吗」→ 海鲜。只用于是非问句。"""
+    """「我对海鲜过敏吗」→ 海鲜。
+
+    Chinese users often phrase yes/no questions as ``是不是……？`` or omit
+    ``吗`` entirely.  Requiring either a question mark or a yes/no suffix
+    avoids treating a plain statement (``我对海鲜过敏``) as a query.
+    """
     m = _ASKED.search(query)
-    if not m or not re.search(r"吗[?？]?\s*$", query):
+    if not m:
         return None
-    obj = next((g for g in m.groups() if g), "").strip()
+    yes_no = re.search(r"(?:吗|么|呢)\s*[?？。！!]?\s*$", query)
+    is_question = bool(re.search(r"(?:是不是|是否)\s*", query) and re.search(r"[?？]\s*$", query))
+    if not yes_no and not is_question:
+        return None
+    obj = next((g for g in m.groups() if g), "").strip(" ，,？?。")
+    # The permissive ``……过敏`` alternative can start at ``是不是`` when
+    # the query is phrased as ``我是不是对海鲜过敏``.  Normalize that form
+    # back to the object after the explicit 「对」 marker.
+    obj = re.sub(r"^(?:是不是|是否)", "", obj)
+    if "对" in obj:
+        obj = obj.rsplit("对", 1)[-1]
     obj = re.sub(r"^(?:我|你|对)+", "", obj)
     return None if not obj or obj in _ASKED_STOP else obj
 
@@ -70,6 +90,7 @@ def search(memories: list[dict], query: str, clock: Clock, top_k: int = 5,
     if q_who and intents & _PREF:
         intents.add("person_pref")  # 「我妈有什么忌口」问的是别人的偏好
     list_query, obj = bool(_LIST.search(query)), asked_object(query)
+    where_query, who_query = bool(_WHERE_QUERY.search(query)), bool(_WHO_QUERY.search(query))
 
     scored = []
     for mem, tokens in zip(memories, docs):
@@ -107,6 +128,14 @@ def search(memories: list[dict], query: str, clock: Clock, top_k: int = 5,
             content = False  # 问「小周的生日」，小周的其他事不算答案
         if obj and mem["category"] in _PREF | {"person_pref"} and obj not in _doc(mem):
             content = False  # 问海鲜，记录里只有花生
+        # A matching person/time/category is not enough to answer a missing
+        # field.  For example, an appointment with 大鹏 does not tell us the
+        # restaurant, and a hospital appointment does not tell us who joined.
+        # Reject these instead of returning a misleading partial answer.
+        if where_query and not re.search(r"店|餐厅|饭店|地点|地址|在[^，。！？?]{1,12}(?:吃|见|开)", _doc(mem)):
+            content = False
+        if who_query and not mem.get("counterpart"):
+            content = False
         if list_query and mem["category"] in intents and not (q_who and not who_hit):
             content = True  # 「我有什么不能吃的」：列出这一类的全部
         if content:

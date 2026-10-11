@@ -12,7 +12,14 @@ from .textutil import normalize
 
 CHATTER = re.compile(r"^(?:好|好的|嗯+|哦+|ok|okay|谢谢|谢了|收到|行|可以|哈+|嘿+|嗨|你好|在吗|晚安|早安|知道了)"
                      r"[!！。.~～]*$", re.I)
-QUESTION = re.compile(r"[?？]\s*$|(?:吗|呢|么|没有|是谁|谁|什么|几点|哪|多少|怎么)\s*[?？。]?\s*$|要不要|该不该")
+# A question does not always end in a question mark in Chinese chat.  In
+# particular, ``下周三有什么安排`` and ``谁托我改报告来着`` are common
+# pull queries.  Keep the explicit-memory/reminder guards in ``is_question``
+# so ``记住我不吃辣吗`` can still be handled as an explicit save request.
+# Punctuation is unambiguous.  The other markers are handled by
+# ``is_question`` with a little context because words such as 「有没有」 also
+# occur inside an entrusted task (「托我打听……有没有」).
+QUESTION = re.compile(r"[?？]\s*$|(?:吗|呢|么|来着)\s*[?？。]?\s*$|要不要|该不该")
 REMEMBER = re.compile(r"^(?:请|麻烦)?(?:帮我)?(?:记住|记一下|记下|备忘)[:：,，\s]*")
 ALLERGY = re.compile(r"对(.{1,10}?)过敏|(.{1,8}?)过敏")
 DIET = re.compile(r"(?:不吃|不喝|不能吃|不能喝|不能碰|忌口|戒了|吃素|不碰)(.{0,10})")
@@ -47,7 +54,24 @@ WH_OBJECT = re.compile(r"(?:答应|承诺|托|让我|约了).{0,4}?(?:谁|什么
 
 def is_question(text: str) -> bool:
     t = normalize(text)
-    return bool(QUESTION.search(t) or WH_OBJECT.search(t)) and not REMIND.search(t) and not REMEMBER.match(t)
+    # Embedded questions inside an explicit delegated task are part of the
+    # task description, e.g. 「表姐托我打听学校附近有没有房子出租」.
+    if re.search(r"(?:托我|让我|交代我|吩咐我|请我|帮我打听|帮我问)", t) and re.search(r"有没有|是否", t):
+        return False
+    if REMIND.search(t) or REMEMBER.match(t):
+        return False
+    if QUESTION.search(t) or WH_OBJECT.search(t):
+        return True
+    marker = re.search(r"(?:什么|啥|谁|哪(?:些|个|天|里|儿)?|多少|几点|怎么|为何|为什么|是否|有没有|是不是)", t)
+    if not marker:
+        return False
+    relation_query = re.search(r"(?:约了|答应|承诺|说好|托|让|交代).{0,12}(?:什么|谁|哪)", t)
+    if relation_query:
+        return True
+    # A named subject is also a normal pull query: 「小周的生日是哪天」.
+    # The embedded-task guard above keeps phrases such as 「托我打听……
+    # 有没有房子」 from being mistaken for a user question.
+    return True
 
 
 def _obj(raw: str | None) -> str | None:

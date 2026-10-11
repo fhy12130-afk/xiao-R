@@ -231,12 +231,16 @@ class Core:
         return out
 
     def _process(self, text: str) -> Turn:
+        # Questions must be answered from existing memory before extraction.
+        # Some natural questions contain task-like words ("交什么费用",
+        # "不能吃什么") and the extractor would otherwise turn the question
+        # itself into a new candidate.
+        if is_question(text):
+            return answer.answer(self, text)
         intents = route(text, source_type="chat", trusted=True)
         cands = self.candidates(text)
         if not cands and is_chatter(text):  # 先判断闲聊：「在吗」不是提问
             return Turn(self.say("fallback"))
-        if not cands and is_question(text):
-            return answer.answer(self, text)
         cid = self.memory.log_context(text)
         turn, lines, cards = Turn(""), [], []
         for c in cands:

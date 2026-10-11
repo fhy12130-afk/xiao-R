@@ -1,7 +1,7 @@
 """Web 接口：提醒推送、简报、统计、审计、设置、数据导出与清空、Obsidian 同步、M0 兼容接口。"""
 from __future__ import annotations
 
-from typing import Optional
+from typing import Literal, Optional
 import os
 
 from fastapi import FastAPI, Request
@@ -24,7 +24,7 @@ class ModelRolesPatch(BaseModel):
 
 
 class ApprovalDecision(BaseModel):
-    decision: str
+    decision: Literal["approve", "reject", "edit"]
     fields: dict = Field(default_factory=dict)
 
 

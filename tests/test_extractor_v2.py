@@ -32,6 +32,22 @@ def test_question_part_is_dropped():
     assert extract("我上周答应谁什么了", NOW) == []
 
 
+@pytest.mark.parametrize("text", [
+    "谁托我改开题报告来着",
+    "下周三有什么安排",
+    "我有什么不能吃的",
+    "我妈生日是哪天",
+    "明天要交什么费用",
+])
+def test_natural_pull_questions_are_not_saved_as_new_memories(text):
+    assert extract(text, NOW) == []
+
+
+def test_embedded_question_in_delegated_task_is_still_a_commitment():
+    c = extract("表姐托我帮她打听一下学校附近有没有合适的房子出租", NOW)[0]
+    assert (c.category, c.counterpart) == ("entrusted", "表姐")
+
+
 @pytest.mark.parametrize("text, category, who", [
     ("我跟张姐说好下周一把合同发给她", "i_promised", "张姐"),   # v0.1 漏了「说好」
     ("后天下午2点要去医院复查", "appointment", None),          # v0.1 当成了待办
@@ -76,4 +92,13 @@ def test_habit_keeps_time_and_user_nickname_is_not_a_person():
                                        ("周五前要给张姐送材料", "张姐")])
 def test_verb_before_title_is_not_part_of_name(text, who):
     # 保留集首跑发现的通用问题：动词被当成名字的一部分（「答应师兄」）
+    assert extract(text, NOW)[0].counterpart == who
+
+
+@pytest.mark.parametrize("text, who", [
+    ("我们组的刘姐不吃辣", "刘姐"),
+    ("陈默是我本科室友，现在在深圳工作", "陈默"),
+    ("赵磊是我女朋友的哥哥，在银行上班", "赵磊"),
+])
+def test_person_context_recognizes_group_prefix_and_full_names(text, who):
     assert extract(text, NOW)[0].counterpart == who
