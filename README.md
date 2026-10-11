@@ -14,6 +14,16 @@
 
 需要 Python 3.10 或更高版本。
 
+第一次测试建议先看 [`docs/使用指南-本地测试.md`](docs/使用指南-本地测试.md)。仓库还提供了统一入口：
+
+```bash
+scripts/test-package.sh bootstrap   # 创建环境并安装依赖
+scripts/test-package.sh smoke       # Python + Web + 桌面 smoke
+scripts/test-package.sh demo        # 离线演示，不改日常数据
+scripts/test-package.sh serve       # 启动 http://127.0.0.1:8765
+scripts/test-package.sh bundle      # 生成可交付的源码测试包
+```
+
 ```bash
 cd ai-background-secretary
 python -m venv .venv && source .venv/bin/activate    # Windows：.venv\Scripts\activate
