@@ -3,6 +3,7 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from abs_lab.api import create_app
+from core.plugins.manifest import load_manifest
 
 
 H = {"X-ABS-Client": "m3-plugin-center"}
@@ -37,7 +38,7 @@ def test_plugin_center_rejects_permissions_outside_manifest_and_disable_revokes(
                               json={"granted": {"network": ["internet"]}}, headers=H)
         assert invalid.status_code == 422
 
-        core.grants.grant(core.plugin_host._plugins["example.source"].manifest)
+        core.grants.grant(load_manifest(Path(path) / "plugin.toml"))
         disabled = client.post("/api/v1/plugins/example.source/disable", headers=H)
         assert disabled.status_code == 200
         item = next(plugin for plugin in client.get("/api/v1/plugins").json()["data"]["items"]
