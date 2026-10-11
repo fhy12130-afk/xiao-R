@@ -8,5 +8,5 @@ python_bin="${PYTHON_BIN:-.venv/bin/python}"
 "$python_bin" eval/run_all.py
 "$python_bin" scripts/scan_secrets.py
 (cd web && npm test && npm run build && node scripts/a11y-smoke.mjs)
-(cd desktop && node scripts/verify.mjs --allow-missing)
+(cd desktop && npm run build:frontend && node scripts/verify.mjs)
 echo "release preflight passed; run gitleaks against the full git history before publishing"

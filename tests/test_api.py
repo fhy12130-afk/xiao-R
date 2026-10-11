@@ -19,6 +19,21 @@ def test_health_envelope(client):
     assert body["ok"] and body["error"] is None and body["request_id"].startswith("req_")
 
 
+def test_tauri_origin_is_allowlisted_without_wildcard(client):
+    preflight = client.options(
+        "/api/v1/message",
+        headers={
+            "Origin": "http://tauri.localhost",
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "content-type,x-abs-client",
+        },
+    )
+    assert preflight.status_code == 200
+    assert preflight.headers["access-control-allow-origin"] == "http://tauri.localhost"
+    foreign = client.get("/api/v1/health", headers={"Origin": "https://example.invalid"})
+    assert "access-control-allow-origin" not in foreign.headers
+
+
 def test_write_requires_client_header(client):
     assert client.post("/api/v1/message", json={"text": "我对芝麻过敏"}).status_code == 403
 

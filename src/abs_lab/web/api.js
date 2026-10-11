@@ -5,10 +5,11 @@ export const CAT = { i_promised: "答应别人的事", entrusted: "别人托付�
 export const REC = { daily: "每天", weekdays: "每个工作日", weekly: "每周", monthly: "每月", yearly: "每年" };
 const STATUS = { active: "", paused: "已暂停", done: "已完成", dismissed: "已取消", pending_confirm: "待确认" };
 const HEADERS = { "Content-Type": "application/json", "X-ABS-Client": "web" };
+export const API_ORIGIN = globalThis.__ABS_API_ORIGIN__ || "";
 export const $ = (s) => document.querySelector(s);
 
 export async function api(path, opts = {}) {
-  const res = await fetch("/api/v1" + path, { ...opts, headers: HEADERS });
+  const res = await fetch(API_ORIGIN + "/api/v1" + path, { ...opts, headers: HEADERS });
   const body = await res.json();
   if (!body.ok) throw new Error(body.error?.message || "请求失败");
   return body.data;

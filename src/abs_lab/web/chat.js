@@ -1,5 +1,5 @@
 // 对话区：消息、确认卡片和提醒下面的快捷按钮。
-import { $, api, btn, el } from "./api.js";
+import { $, API_ORIGIN, api, btn, el } from "./api.js";
 
 const listeners = [];
 export const onChange = (fn) => listeners.push(fn);
@@ -48,7 +48,7 @@ export function showReminder(r) {
 export async function send(text) {
   say("你", text, "me");
   try {
-    const res = await fetch("/api/v1/message/stream", {
+    const res = await fetch(API_ORIGIN + "/api/v1/message/stream", {
       method: "POST", headers: { "Content-Type": "application/json", "X-ABS-Client": "web" },
       body: JSON.stringify({ text }),
     });

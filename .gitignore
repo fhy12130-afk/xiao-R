@@ -32,6 +32,9 @@ config.env
 htmlcov/
 .pytest_cache/
 .ruff_cache/
+.build/
+desktop/src-tauri/binaries/*
+!desktop/src-tauri/binaries/.gitkeep
 
 # Diagnostics and generated evaluation reports
 abs-diagnose*.zip

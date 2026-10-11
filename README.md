@@ -130,3 +130,7 @@ M5 已实现结构化信号、画像审批和运行时应用。被动插件来�
 仓库现在包含 Tauri 2 桌面壳配置（`desktop/`）、浏览器/桌面敏感提醒桥、无障碍基础检查、四周内测计划和开源协作材料。桌面壳的跨平台构建需要在对应系统安装 Rust/Tauri 后执行；`desktop/scripts/verify.mjs --allow-missing` 可在没有 Rust 的环境检查源文件。
 
 发布前必须完成真实的 5–8 人、四周内测，填入 [`docs/内测最终报告模板.md`](docs/内测最终报告模板.md) 的四项实际指标；模板和模拟评测不会替代真实用户证据。法律合规清单是工程自检，不是法律意见，公开发布前需咨询专业人士。
+
+## macOS / Windows 桌面 App
+
+桌面版本使用 Tauri 2 独立窗口，不需要浏览器。构建说明见 [`desktop/README.md`](desktop/README.md)；在对应系统上准备 Rust/Tauri CLI、PyInstaller 后，分别运行 `desktop/scripts/build-macos.sh` 或 `desktop/scripts/build-windows.ps1`，生成 `.app/.dmg` 或 `.msi/.nsis`。

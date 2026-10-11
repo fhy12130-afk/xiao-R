@@ -1,0 +1,2 @@
+# Only required when building the native macOS/Windows Core sidecar.
+pyinstaller>=6,<7

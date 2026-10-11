@@ -2,8 +2,8 @@
 
 安全：
 - 默认只监听 127.0.0.1。要监听其他地址必须设置 ABS_API_TOKEN，请求带 Authorization: Bearer <token>。
-- 所有写操作（非 GET）必须带请求头 X-ABS-Client。跨站网页无法在不触发 CORS 预检的情况下带这个头，
-  而本服务不开放 CORS，所以别的网站不能借你的浏览器偷偷调用本机接口。
+- 所有写操作（非 GET/OPTIONS）必须带请求头 X-ABS-Client。普通网页不会获得跨域权限；
+  仅打包桌面壳使用的固定 Tauri 本地 origin 被精确列入 CORS allowlist。
 并发：每个接口都在内核的锁里执行；后台线程每 ABS_TICK_SECONDS 秒检查一次提醒，放进 outbox，
 网页轮询 /surface 取走。
 """
@@ -21,6 +21,7 @@ from typing import Any
 
 from fastapi import FastAPI, Request
 from fastapi import WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
 from . import routes_memory, routes_system
@@ -83,7 +84,16 @@ def create_app(core: Core | None = None, background: bool = True) -> FastAPI:
         stop.set()
 
     app = FastAPI(title="abs-lab", version="0.2.1", lifespan=lifespan)
-
+    # Tauri loads the bundled UI from its own local protocol while the Core
+    # remains on loopback.  Allow only the two Tauri local origins; ordinary
+    # browser callers continue to use same-origin requests.
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["tauri://localhost", "http://tauri.localhost", "https://tauri.localhost"],
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["*"],
+    )
     @app.websocket("/api/v1/events")
     async def events_socket(websocket: WebSocket):
         """事件实时通道：先补发 since 之后的事件，再推送新事件和心跳。"""
@@ -183,7 +193,7 @@ def create_app(core: Core | None = None, background: bool = True) -> FastAPI:
         if request.url.path.startswith("/api/"):
             if token and request.headers.get("authorization") != f"Bearer {token}":
                 return err("UNAUTHORIZED", "缺少或错误的令牌。", 401)
-            if request.method != "GET" and not request.headers.get("x-abs-client"):
+            if request.method not in ("GET", "OPTIONS") and not request.headers.get("x-abs-client"):
                 return err("MISSING_CLIENT_HEADER", "写操作需要请求头 X-ABS-Client。", 403)
         return await call_next(request)
 

@@ -4,10 +4,10 @@
   "version": "0.3.0",
   "identifier": "com.abs-lab.desktop",
   "build": {
-    "beforeDevCommand": "cd ../.. && python run.py serve",
-    "beforeBuildCommand": "cd ../../web && npm run build",
+    "beforeDevCommand": "cd .. && python run.py --offline serve --host 127.0.0.1 --port 8765",
+    "beforeBuildCommand": "npm run build:frontend",
     "devUrl": "http://127.0.0.1:8765",
-    "frontendDist": "../../web/dist"
+    "frontendDist": "../dist"
   },
   "app": {
     "withGlobalTauri": false,
@@ -27,6 +27,9 @@
   },
   "bundle": {
     "active": true,
+    "externalBin": [
+      "binaries/abs-core"
+    ],
     "targets": [
       "app",
       "dmg",
