@@ -50,9 +50,39 @@ def serve(host: str, port: int) -> int:
         return 2
     import uvicorn
     from .api import create_app
+    _watch_parent(os.environ.get("ABS_PARENT_PID", ""))
     print(f"打开 http://{host}:{port} 使用网页界面。只在本机可访问。")
     uvicorn.run(create_app(), host=host, port=port, log_level="warning")
     return 0
+
+
+def _watch_parent(pid_text: str) -> None:
+    """Stop the Core when the desktop app that started it is gone.
+
+    The desktop shell passes its own pid in ABS_PARENT_PID.  If the shell
+    crashes or is force-quit, nothing would stop this process; poll the pid
+    and send ourselves SIGTERM so uvicorn shuts down cleanly.  POSIX only:
+    on Windows ``os.kill(pid, 0)`` would terminate the target.
+    """
+    if not pid_text.isdigit() or os.name != "posix":
+        return
+    import signal
+    import threading
+    import time
+    pid = int(pid_text)
+
+    def watch() -> None:
+        while True:
+            time.sleep(2)
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                os.kill(os.getpid(), signal.SIGTERM)
+                return
+            except PermissionError:
+                continue  # exists but owned by someone else: still alive
+
+    threading.Thread(target=watch, name="abs-parent-watch", daemon=True).start()
 
 
 def main(argv: list[str] | None = None) -> int:

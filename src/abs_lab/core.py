@@ -52,6 +52,12 @@ class Turn:
     suggestions: list[dict] = field(default_factory=list)
     sources: list[dict] = field(default_factory=list)
     reminders: list[dict] = field(default_factory=list)
+    card_text: str = ""
+
+    @property
+    def reply_plain(self) -> str:
+        """The reply without the text rendering of candidate cards."""
+        return self.reply.replace(self.card_text, "", 1) if self.card_text else self.reply
 
 
 class Core:
@@ -86,6 +92,7 @@ class Core:
         self.tasks = TaskEngine(self.task_store, tools=tools, event_bus=self.events) if TaskEngine and self.task_store else None
         self.scheduler = Scheduler(self.store, self.clock,
                                    profile_time_getter=(self.learning.reminder_not_before if self.learning else None))
+        self.approvals.scheduler = self.scheduler
         self.policy = Policy(self.store, self.clock, {
             "memory.delete": self._delete_handler,
             "calendar.export_ics": lambda p: capabilities.export_ics(self.store, self.clock, self.settings.export_dir),
@@ -260,7 +267,10 @@ class Core:
                 cards.append(render.card(mem, self.clock))
                 turn.proposed.append(mem)
         if cards:
-            lines.append(self.say("propose") + "\n" + "\n".join(cards) + "\n" + render.card_hint(len(cards)))
+            # Text clients (CLI, future WeChat) need the cards as text; the app
+            # draws them as interactive slips, so remember the block to strip.
+            turn.card_text = "\n" + "\n".join(cards) + "\n" + render.card_hint(len(cards))
+            lines.append(self.say("propose") + turn.card_text)
         care_lines, turn.suggestions = self._care(text, cid, {m["id"] for m in turn.saved + turn.proposed})
         if not cands and TASK_INTENT.search(text):
             lines.append(self._task_reply(text, care_lines))
@@ -307,6 +317,7 @@ class Core:
                 self.memory.mirror(self.memory.get(mem["id"]))  # 重复的事排了下一次，文件跟着更新
                 out.append({"reminder_id": r["id"], "memory_id": mem["id"], "handle": mem["handle"],
                             "sensitive": mem["sensitivity"] == "sensitive", "decision_id": r["decision_id"],
+                            "body": body,  # without the persona prefix and the chat-command hint
                             "text": f"{self.say('fired_prefix')}{body}\n回复「完成 #{mem['handle']}」"
                                     f"「推迟 #{mem['handle']}」或「不用了 #{mem['handle']}」。"})
                 if self.learning and r.get("kind") == "overdue":

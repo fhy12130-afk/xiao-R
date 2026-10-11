@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import functools
 import os
+import re
 import threading
 import uuid
 import asyncio
@@ -24,16 +25,38 @@ from fastapi import WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
-from . import routes_memory, routes_system
+from . import __version__, pending, routes_memory, routes_system
 from .core import Core
+from .extractor import extract
 try:
     from core.router import route
 except ImportError:  # pragma: no cover - minimal v0.2 installation
     route = None
 
 WEB = Path(__file__).parent / "web"
-_STATIC = {"app.js": "text/javascript", "api.js": "text/javascript", "chat.js": "text/javascript",
-           "panels.js": "text/javascript", "style.css": "text/css"}
+# Flat files only: the route segment cannot contain "/", and the name must be
+# a plain file name with one of these extensions that exists in web/.
+_STATIC_TYPES = {".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".png": "image/png"}
+_STATIC_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]*\.(?:js|css|svg|png)$")
+_HANDLE_REF = re.compile(r"#\d+")
+
+
+def _memory_turn(core: Core, text: str) -> bool:
+    """True when the text belongs to the memory flow, not the task engine.
+
+    The router treats words like 发给 / 提醒我 / 帮我 as task triggers, but
+    「我答应小王周五前把报告发给他」 is a commitment and 「提醒我明天交作业」 is
+    an explicit reminder.  Commands that reference a handle (完成 #3),
+    replies to a pending card (好 / 不用 / 改成…), and anything the local rule
+    extractor turns into a candidate stay on the memory path.
+    """
+    if _HANDLE_REF.search(text) or pending.YES.match(text) or pending.NO.match(text) \
+            or pending.EDIT.match(text) or pending.SENS.match(text):
+        return True
+    try:
+        return bool(extract(text, core.clock.now()))
+    except Exception:  # pragma: no cover - routing must never fail the turn
+        return False
 
 
 def ok(data: Any) -> dict:
@@ -83,7 +106,7 @@ def create_app(core: Core | None = None, background: bool = True) -> FastAPI:
         yield
         stop.set()
 
-    app = FastAPI(title="abs-lab", version="0.2.1", lifespan=lifespan)
+    app = FastAPI(title="abs-lab", version=__version__, lifespan=lifespan)
     # Tauri loads the bundled UI from its own local protocol while the Core
     # remains on loopback.  Allow only the two Tauri local origins; ordinary
     # browser callers continue to use same-origin requests.
@@ -159,7 +182,7 @@ def create_app(core: Core | None = None, background: bool = True) -> FastAPI:
                 engine = getattr(core, "tasks", None) or getattr(core, "task_engine", None)
                 intents = route(text, source_type="web", trusted=True) if route else []
                 task = None
-                if engine and any(item.can_execute_task for item in intents):
+                if engine and any(item.can_execute_task for item in intents) and not _memory_turn(core, text):
                     handler = getattr(core, "handle_task_message", None) or getattr(engine, "handle_message", None)
                     if callable(handler):
                         task = handler(text)
@@ -177,9 +200,9 @@ def create_app(core: Core | None = None, background: bool = True) -> FastAPI:
                                                     if item.get("payload_ref") == task_data.get("id")), None)
                 else:
                     turn = core.handle_message(text)
-                    payload = {"reply": turn.reply, "proposed": turn.proposed, "saved": turn.saved,
-                               "suggestions": turn.suggestions, "reminders": turn.reminders,
-                               "sources": turn.sources}
+                    payload = {"reply": turn.reply, "reply_plain": turn.reply_plain, "proposed": turn.proposed,
+                               "saved": turn.saved, "suggestions": turn.suggestions,
+                               "reminders": turn.reminders, "sources": turn.sources}
         except Exception as exc:
             return err("MESSAGE_FAILED", str(exc), 500)
         async def stream():
@@ -202,12 +225,23 @@ def create_app(core: Core | None = None, background: bool = True) -> FastAPI:
 
     @app.get("/")
     def index():
-        return FileResponse(WEB / "index.html")
+        return FileResponse(WEB / "index.html", headers={"Cache-Control": "no-cache"})
+
+    @app.get("/favicon.ico")
+    def favicon():
+        icon = WEB / "icon.svg"
+        if not icon.is_file():
+            return err("NOT_FOUND", "没有这个文件。", 404)
+        return FileResponse(icon, media_type="image/svg+xml")
 
     @app.get("/static/{name}")
     def static(name: str):
-        if name not in _STATIC:  # 白名单，避免路径穿越
+        # 只提供 web/ 目录下的扁平文件：名字必须匹配白名单格式并且真实存在，避免路径穿越。
+        path = WEB / name
+        if not _STATIC_NAME.match(name) or not path.is_file():
             return err("NOT_FOUND", "没有这个文件。", 404)
-        return FileResponse(WEB / name, media_type=_STATIC[name])
+        # no-cache + ETag：更新后不会用到旧脚本，没变化时仍然只回 304。
+        return FileResponse(path, media_type=_STATIC_TYPES[path.suffix],
+                            headers={"Cache-Control": "no-cache"})
 
     return app

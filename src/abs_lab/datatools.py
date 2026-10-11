@@ -169,11 +169,25 @@ def _purge_tree(root: Path) -> None:
 
 
 def _purge_data_files(data_dir: Path, db_path: Path) -> None:
+    """Remove leftover files in the data dir (exports, mirrors, stray dumps).
+
+    Kept on purpose:
+    - the database and its live ``-wal`` / ``-shm`` / ``-journal`` files.  They
+      belong to the open connection; unlinking them made every write after a
+      clear vanish on the next restart.
+    - ``config.env`` and its secret-name index: configuration, not personal
+      data, and the confirmation dialog never says it will be deleted.
+    """
     if not data_dir.exists():
         return
+    from .config import config_file
     db_resolved = db_path.resolve()
+    keep = {db_resolved} | {db_resolved.with_name(db_resolved.name + suffix)
+                            for suffix in ("-wal", "-shm", "-journal")}
+    cfg = config_file().resolve()
+    keep |= {cfg, cfg.with_suffix(cfg.suffix + ".names")}
     for path in sorted(data_dir.rglob("*"), reverse=True):
-        if path == data_dir or path.resolve() == db_resolved:
+        if path == data_dir or path.resolve() in keep:
             continue
         try:
             if path.is_symlink() or path.is_file():

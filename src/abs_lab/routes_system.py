@@ -5,9 +5,10 @@ from typing import Literal, Optional
 import os
 
 from fastapi import FastAPI, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
-from . import commands, insights, persona
+from . import __version__, commands, insights, persona, render
+from .config import config_file
 from .policy import RISK
 from .schema import ActionRequest, ContextItem
 
@@ -19,8 +20,28 @@ class SettingsPatch(BaseModel):
     llm_share_sensitive: Optional[bool] = None
 
 
+class RolePatch(BaseModel):
+    """One model role.  Typed so 「"false"」 can no longer switch on allow_sensitive,
+    and api_key_ref may only name a model-role secret (``<role>.<name>``), never
+    a plugin's secret such as ``tulpa.token``."""
+
+    model_config = ConfigDict(extra="forbid")
+    base_url: Optional[str] = Field(default=None, pattern=r"^(https?://\S+)?$", max_length=500)
+    api_key_ref: Optional[str] = Field(default=None, pattern=r"^((planner|worker|fast|local)\.[a-z0-9_]{1,40})?$")
+    model: Optional[str] = Field(default=None, max_length=200)
+    timeout_seconds: Optional[float] = Field(default=None, gt=0, le=600)
+    max_tokens: Optional[int] = Field(default=None, gt=0, le=200_000)
+    fallback_roles: Optional[list[Literal["planner", "worker", "fast", "local"]]] = None
+    allow_sensitive: Optional[StrictBool] = None
+    daily_budget_usd: Optional[float] = Field(default=None, ge=0)
+    monthly_budget_usd: Optional[float] = Field(default=None, ge=0)
+    input_price_per_million: Optional[float] = Field(default=None, ge=0)
+    output_price_per_million: Optional[float] = Field(default=None, ge=0)
+
+
 class ModelRolesPatch(BaseModel):
-    roles: dict[str, dict] = Field(default_factory=dict)
+    model_config = ConfigDict(extra="forbid")
+    roles: dict[str, RolePatch] = Field(default_factory=dict)
 
 
 class ApprovalDecision(BaseModel):
@@ -145,6 +166,21 @@ def _learning_call(service, names: tuple[str, ...], *args, **kwargs):
     raise AttributeError(f"学习服务缺少方法：{' / '.join(names)}")
 
 
+def _approval_message(core, row: dict, decision: str) -> str:
+    """Same wording as the chat path (「好的，已经记下：…会在…提醒你。」)."""
+    if row.get("kind") != "save" or row.get("status") not in {"approved", "edited", "rejected"}:
+        return ""
+    if row["status"] == "rejected":
+        return core.say("rejected") if decision == "reject" else ""
+    mem = core.memory.get(row.get("payload_ref"))
+    if not mem or mem.get("status") != "active":
+        return ""
+    nxt = core.store.one("SELECT * FROM reminders WHERE memory_id = ? AND status = 'scheduled' "
+                         "ORDER BY fire_at LIMIT 1", (mem["id"],))
+    return core.say("confirmed", title=mem["title"], handle=str(mem["handle"]),
+                    extra=render.reminder_note(nxt, core.clock))
+
+
 def register(app: FastAPI, core, ok, err, locked, outbox) -> None:
     @app.get("/api/v1/approvals")
     @locked
@@ -158,7 +194,8 @@ def register(app: FastAPI, core, ok, err, locked, outbox) -> None:
     @locked
     def resolve_approval(approval_id: str, body: ApprovalDecision):
         try:
-            return ok({"approval": core.approvals.resolve(approval_id, body.decision, body.fields)})
+            row = core.approvals.resolve(approval_id, body.decision, body.fields)
+            return ok({"approval": row, "message": _approval_message(core, row, body.decision)})
         except KeyError as exc:
             return err("APPROVAL_NOT_FOUND", str(exc), 404)
         except ValueError as exc:
@@ -223,6 +260,12 @@ def register(app: FastAPI, core, ok, err, locked, outbox) -> None:
             return err("TASKS_UNAVAILABLE", "任务执行引擎不可用。", 503)
         try:
             row = _engine_call(engine, ("cancel", "cancel_task"), task_id)
+            # A cancelled task must not leave its plan card pending in the inbox.
+            approvals = getattr(core, "approvals", None)
+            if approvals:
+                for card in approvals.list("pending"):
+                    if card.get("kind") == "plan" and card.get("payload_ref") == task_id:
+                        approvals.resolve(card["id"], "reject")
             return ok({"task": _public(row)})
         except KeyError as exc:
             return err("TASK_NOT_FOUND", str(exc), 404)
@@ -236,7 +279,17 @@ def register(app: FastAPI, core, ok, err, locked, outbox) -> None:
         if not engine:
             return err("TASKS_UNAVAILABLE", "任务执行引擎不可用。", 503)
         try:
-            row = _engine_call(engine, ("retry", "retry_task"), task_id)
+            old = _engine_call(engine, ("get", "get_task"), task_id)
+            creator = getattr(core, "create_task", None)
+            status = old.get("status") if isinstance(old, dict) else getattr(old, "status", None)
+            if old is not None and status == "failed" and callable(creator):
+                # Retry through Core so the new attempt gets its plan card;
+                # engine.retry alone created a task nobody could approve.
+                request = old.get("request") if isinstance(old, dict) else old.request
+                context = (old.get("context_id") if isinstance(old, dict) else old.context_id) or "ctx_unknown"
+                row = creator(request, context_id=context)
+            else:
+                row = _engine_call(engine, ("retry", "retry_task"), task_id)
             payload = {"task": _public(row)}
             approvals = getattr(core, "approvals", None)
             if approvals and isinstance(payload["task"], dict):
@@ -384,7 +437,10 @@ def register(app: FastAPI, core, ok, err, locked, outbox) -> None:
     @app.get("/api/v1/inbox")
     @locked
     def inbox(status: Optional[str] = "pending", source: Optional[str] = None):
-        items = core.approvals.list(status)
+        try:
+            items = core.approvals.list(status)
+        except ValueError as exc:
+            return err("INVALID_STATUS", str(exc))
         if source:
             # M2 只有主动聊天候选；保留来源筛选契约，供后续 adapter 使用。
             items = [item for item in items if (item.get("requested_by") or {}).get("type") == source or source == "chat"]
@@ -395,7 +451,7 @@ def register(app: FastAPI, core, ok, err, locked, outbox) -> None:
         model_roles = {}
         if getattr(core, "model_config", None):
             model_roles = {name: {"model": cfg.model, "enabled": cfg.enabled} for name, cfg in core.model_config.roles.items()}
-        return ok({"status": "ok", "version": "0.2.1", "llm": bool(core.llm), "proactivity": core.proactivity,
+        return ok({"status": "ok", "version": __version__, "llm": bool(core.llm), "proactivity": core.proactivity,
                    "components": {"database": "ok", "events": "ok" if getattr(core, "events", None) else "disabled",
                                    "ingest": "ok" if getattr(core, "ingest", None) else "disabled"},
                    "models": model_roles,
@@ -467,9 +523,12 @@ def register(app: FastAPI, core, ok, err, locked, outbox) -> None:
             return err("MODELS_UNAVAILABLE", "模型角色配置不可用。", 503)
         from dataclasses import asdict
         changed = []
-        for name, values in body.roles.items():
+        for name, patch in body.roles.items():
             if name not in core.model_config.roles:
                 return err("UNKNOWN_ROLE", f"未知模型角色：{name}")
+            values = patch.model_dump(exclude_unset=True)
+            if values.get("api_key_ref") and not values["api_key_ref"].startswith(f"{name}."):
+                return err("INVALID_KEY_REF", f"{name} 只能引用 {name}.* 名下的密钥。", 422)
             current = asdict(core.model_config.roles[name])
             current.update({k: v for k, v in values.items() if k in current and k != "role"})
             core.model_config.roles[name] = type(core.model_config.roles[name]).from_mapping(name, current)
@@ -503,7 +562,10 @@ def register(app: FastAPI, core, ok, err, locked, outbox) -> None:
         return ok({"proactivity": core.proactivity, "persona": core.store.get_setting("persona"),
                    "personas": persona.available(), "llm": bool(core.llm), "risk_table": RISK,
                    "channel_private": core.private, "llm_share_sensitive": core.share_sensitive,
-                   "vault_dir": str(core.settings.vault_dir), "data_dir": str(core.settings.data_dir)})
+                   "vault_dir": str(core.settings.vault_dir), "data_dir": str(core.settings.data_dir),
+                   "config_file": str(config_file()), "tz": core.settings.tz, "version": __version__,
+                   "persona_names": {name: persona.load(name).get("display_name", name)
+                                     for name in persona.available()}})
 
     @app.patch("/api/v1/settings")
     @locked

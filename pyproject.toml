@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "ai-background-secretary"
-version = "0.2.1"
+version = "0.3.0"
 description = "AI 后台秘书：本地优先、先确认再保存的个人助理（Core + Web/桌面界面）"
 readme = "README.md"
 requires-python = ">=3.10"

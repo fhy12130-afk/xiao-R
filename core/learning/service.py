@@ -226,34 +226,45 @@ class LearningService:
             if proposal["id"] in seen: continue
             seen.add(proposal["id"])
             existing = self.profile.get(proposal["id"])
-            if existing and existing.get("status") == "rejected":
-                # A rejection suppresses the same proposal for 30 days.
-                continue
             if existing and existing.get("status") in {"active", "paused", "review"}:
                 continue
-            if existing is None:
-                self.profile.create(**{k: proposal[k] for k in (
-                    "domain", "key", "value", "statement", "origin", "status", "confidence",
-                    "evidence_ids", "applies_to", "sensitive", "first_seen", "last_seen", "half_life_days")},
-                    trait_id=proposal["id"])
+            rejections = [old for old in approvals.list("rejected") if old.get("payload_ref") == proposal["id"]]
+            stamps = [old.get("resolved_at") or old.get("created_at") for old in rejections]
+            if existing and existing.get("status") == "rejected":
+                # Rejected on the profile page (no card): the status change
+                # stamped last_seen.
+                stamps.append(existing.get("last_seen"))
             recent_rejection = False
-            for old in approvals.list("rejected"):
-                if old.get("payload_ref") != proposal["id"] or not old.get("created_at"):
+            for stamp in stamps:
+                if not stamp:
                     continue
                 try:
-                    rejected_at = datetime.fromisoformat(old["created_at"].replace("Z", "+00:00"))
+                    rejected_at = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
                     if rejected_at.tzinfo is None: rejected_at = rejected_at.replace(tzinfo=timezone.utc)
                     recent_rejection = anchor - rejected_at < timedelta(days=30)
                 except ValueError:
                     pass
                 if recent_rejection: break
             if recent_rejection:
+                # A rejection suppresses the same proposal for 30 days.
                 continue
+            if existing is None:
+                self.profile.create(**{k: proposal[k] for k in (
+                    "domain", "key", "value", "statement", "origin", "status", "confidence",
+                    "evidence_ids", "applies_to", "sensitive", "first_seen", "last_seen", "half_life_days")},
+                    trait_id=proposal["id"])
+            else:
+                # Same habit, newer evidence: refresh the one proposal instead
+                # of creating another.  After a rejection older than 30 days
+                # the habit may be proposed once more.
+                self.profile.update(proposal["id"], status="proposed", statement=proposal["statement"],
+                                    evidence_ids=proposal["evidence_ids"], confidence=proposal["confidence"],
+                                    last_seen=proposal["last_seen"])
             approval = approvals.create(
                 kind="profile", title="新的画像建议", detail=proposal["statement"], risk="low",
                 reason="根据最近行为的结构化统计提出，确认后才会影响秘书行为。",
                 evidence_ids=proposal["evidence_ids"], reversible=True, payload_ref=proposal["id"],
-                presentation="inbox", idempotency_key=f"profile:{proposal['id']}"
+                presentation="inbox", idempotency_key=f"profile:{proposal['id']}:{len(rejections)}"
             )
             made.append({**proposal, "approval_id": approval["id"]})
         return made

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
+import hashlib
 from statistics import median
 
 from .signals import SignalService, decode_value
@@ -38,10 +39,21 @@ def _device_fields(fields: dict[str, str]) -> tuple[str | None, str | None]:
     return device, action
 
 
+def proposal_id(rule_id: str, key: str, value: str) -> str:
+    """Stable id for one (rule, key, value) habit.
+
+    The id used to include the newest signal id, so every chat message (one
+    ``active_time`` signal each) minted a new proposal and another inbox card
+    with the same text.  New evidence now refreshes the same proposal.
+    """
+    digest = hashlib.sha256(f"{rule_id}\x1f{key}\x1f{value}".encode("utf-8")).hexdigest()[:16]
+    return f"proposal_{rule_id}_{digest}"
+
+
 def _proposal(rule_id: str, *, domain: str, key: str, value: str, statement: str,
               rows: list[dict], applies_to: list[str], confidence: float = 0.7) -> dict:
     evidence = [row["id"] for row in rows]
-    return {"id": f"proposal_{rule_id}_{evidence[-1]}", "rule_id": rule_id,
+    return {"id": proposal_id(rule_id, key, value), "rule_id": rule_id,
             "domain": domain, "key": key, "value": value, "statement": statement,
             "origin": "inferred", "status": "proposed", "confidence": min(1.0, confidence),
             "evidence_ids": evidence, "applies_to": applies_to, "sensitive": False,

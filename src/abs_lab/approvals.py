@@ -14,8 +14,12 @@ _DECISIONS = {"approve", "reject", "edit"}
 
 
 class ApprovalService:
-    def __init__(self, store: Store, clock: Clock, events=None, memory=None, on_resolved: Callable[[dict, str, dict], None] | None = None):
+    def __init__(self, store: Store, clock: Clock, events=None, memory=None,
+                 on_resolved: Callable[[dict, str, dict], None] | None = None, scheduler=None):
         self.store, self.clock, self.events, self.memory = store, clock, events, memory
+        # Approving a save card must schedule the reminder exactly like the
+        # chat 「好」 and /memories/{ref}/confirm paths do.
+        self.scheduler = scheduler
         # M4 task execution subscribes to plan approvals.  Keep the callback
         # optional so the M2 memory approval flow remains unchanged.
         self.on_resolved = on_resolved
@@ -50,6 +54,33 @@ class ApprovalService:
         now = self._now()
         self.store.execute("UPDATE approvals SET status='expired', resolved_at=? "
                            "WHERE status='pending' AND expires_at IS NOT NULL AND expires_at < ?", (now, now))
+        self._sync_payloads(now)
+
+    def _sync_payloads(self, now: str) -> None:
+        """Close cards whose subject was already decided elsewhere.
+
+        A save card follows its memory: confirming in chat (「好」), on the
+        memories page, or the 72 h candidate expiry all leave the card stale
+        otherwise.  A plan card follows its task when the task is cancelled
+        or already finished.  Only the card status changes; no side effects
+        run, because the subject has already been handled.
+        """
+        if self.memory is not None:
+            self.store.execute(
+                "UPDATE approvals SET status='approved', resolution='synced', resolved_at=? "
+                "WHERE status='pending' AND kind='save' AND payload_ref IN "
+                "(SELECT id FROM memories WHERE status != 'pending_confirm')", (now,))
+            self.store.execute(
+                "UPDATE approvals SET status='rejected', resolution='synced', resolved_at=? "
+                "WHERE status='pending' AND kind='save' AND payload_ref != '' AND payload_ref NOT IN "
+                "(SELECT id FROM memories)", (now,))
+        try:
+            self.store.execute(
+                "UPDATE approvals SET status='rejected', resolution='synced', resolved_at=? "
+                "WHERE status='pending' AND kind='plan' AND payload_ref IN "
+                "(SELECT id FROM tasks WHERE status IN ('cancelled','failed','done'))", (now,))
+        except sqlite3.OperationalError:
+            pass  # installations without the M4 tasks table
 
     def _now(self) -> str:
         return to_iso(self.clock.now())
@@ -58,7 +89,11 @@ class ApprovalService:
                reason: str, evidence_ids: list[str] | None = None, reversible: bool = True,
                payload_ref: str | None = None, presentation: str = "inline",
                requested_by: str | dict = "user", idempotency_key: str | None = None,
-               expires_in: timedelta | None = timedelta(minutes=10)) -> dict:
+               expires_in: timedelta | None = None) -> dict:
+        # Cards no longer expire on a timer by default: a save card lives as
+        # long as its candidate (72 h, or the passive expires_at) and is
+        # closed by _sync_payloads.  The old 10-minute TTL left candidates
+        # pending with no card, and approving the expired card did nothing.
         self._expire()
         now = self._now()
         key = idempotency_key or (f"payload:{payload_ref}" if payload_ref else None)
@@ -121,13 +156,16 @@ class ApprovalService:
         row = self.get(approval_id)
         if self.memory and row.get("payload_ref"):
             mem = self.memory.get(row["payload_ref"])
+            confirmed = None
             if mem and decision == "approve" and mem.get("status") == "pending_confirm":
-                self.memory.confirm(mem)
+                confirmed = self.memory.confirm(mem)
             elif mem and decision == "reject" and mem.get("status") == "pending_confirm":
                 self.memory.reject(mem)
             elif mem and decision == "edit" and mem.get("status") == "pending_confirm":
                 self.memory.update(mem, **{k: v for k, v in fields.items() if k in {"title", "content", "sensitivity"}})
-                self.memory.confirm(self.memory.get(mem["id"]))
+                confirmed = self.memory.confirm(self.memory.get(mem["id"]))
+            if confirmed is not None and self.scheduler is not None:
+                self.scheduler.plan(confirmed)
         self.store.audit(now, "approval.resolved", approval_id, decision=decision)
         if self.events:
             self.events.publish("approval.resolved", {"approval_id": approval_id, "decision": decision,
