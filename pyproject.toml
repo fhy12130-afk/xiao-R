@@ -35,5 +35,5 @@ packages = ["src/abs_core", "src/abs_lab", "core"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["src"]
+pythonpath = ["src", "."]
 asyncio_mode = "auto"

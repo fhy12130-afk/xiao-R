@@ -10,8 +10,14 @@ from __future__ import annotations
 import argparse
 import json
 from datetime import datetime, timedelta, timezone
+import sys
+from pathlib import Path
 
-from core.learning import RuleEngine, SignalService
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "src"))
+
+from core.learning import RuleEngine, SignalService  # noqa: E402
 
 
 def run(users: int = 5, weeks: int = 4) -> dict:

@@ -10,9 +10,11 @@ import json
 import sys
 from pathlib import Path
 
-from core.tasks import PlanValidator, Planner
-
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "src"))
+
+from core.tasks import PlanValidator, Planner  # noqa: E402
 
 
 def main() -> int:
