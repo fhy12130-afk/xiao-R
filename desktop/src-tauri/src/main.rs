@@ -1,5 +1,17 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+//! Desktop shell: one native window around the bundled UI, plus the Python Core.
+//!
+//! Lifecycle:
+//! - If a healthy Core already answers on 127.0.0.1:<port>, reuse it (e.g. `python run.py serve`).
+//! - Otherwise start the bundled `abs-core` sidecar. The window opens right away; the UI shows
+//!   「正在连接秘书」 and polls /api/v1/health until the Core is ready.
+//! - Core output goes to <app log dir>/core.log (macOS: ~/Library/Logs/com.abs-lab.desktop/).
+//! - On exit, only a Core this shell started is stopped: SIGTERM first, then kill.
+//! - The Core keeps its default data dir (~/.abs-lab, or ABS_DATA_DIR if set), shared with the CLI,
+//!   so ~/.abs-lab/config.env (model keys, ABS_VAULT_DIR) also applies to the app.
+
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
@@ -59,31 +71,44 @@ fn configured_port() -> u16 {
         .unwrap_or(DEFAULT_CORE_PORT)
 }
 
+/// Tauri copies each `externalBin` next to the app executable (Contents/MacOS on
+/// macOS, the install dir on Windows) and strips the target-triple suffix.
+/// Resource dirs are checked as a fallback for unusual layouts.
 fn bundled_core(app: &AppHandle) -> Option<PathBuf> {
-    let resource_dir = app.path().resource_dir().ok()?;
-    let candidates = [
-        resource_dir.join("binaries/abs-core"),
-        resource_dir.join("abs-core"),
-        resource_dir.join("binaries/abs-core.exe"),
-        resource_dir.join("abs-core.exe"),
-    ];
-    if let Some(path) = candidates.into_iter().find(|path| path.is_file()) {
-        return Some(path);
+    let suffix = if cfg!(windows) { ".exe" } else { "" };
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            dirs.push(dir.to_path_buf());
+        }
     }
-    // Tauri's externalBin names are suffixed with the target triple in a
-    // release bundle (for example `abs-core-x86_64-pc-windows-msvc`).
-    std::fs::read_dir(resource_dir.join("binaries"))
-        .ok()?
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .find(|path| {
-            path.is_file()
-                && path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .map(|name| name.starts_with("abs-core-"))
-                    .unwrap_or(false)
-        })
+    if let Ok(resources) = app.path().resource_dir() {
+        dirs.push(resources.join("binaries"));
+        dirs.push(resources);
+    }
+    for dir in &dirs {
+        let plain = dir.join(format!("abs-core{suffix}"));
+        if plain.is_file() {
+            return Some(plain);
+        }
+    }
+    for dir in &dirs {
+        let Ok(entries) = fs::read_dir(dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+            if path.is_file() && name.starts_with("abs-core-") && !name.ends_with(".json") {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+fn log_file(app: &AppHandle) -> Option<File> {
+    let dir = app.path().app_log_dir().ok()?;
+    fs::create_dir_all(&dir).ok()?;
+    OpenOptions::new().create(true).append(true).open(dir.join("core.log")).ok()
 }
 
 fn start_core_if_needed(app: &AppHandle) -> Option<Child> {
@@ -92,87 +117,93 @@ fn start_core_if_needed(app: &AppHandle) -> Option<Child> {
         return None;
     }
 
-    // A release bundle contains a PyInstaller sidecar.  Development keeps the
+    // A release bundle contains a PyInstaller sidecar. Development keeps the
     // Python fallback so `tauri dev` still works from a source checkout.
-    let (mut command, working_dir, bundled): (Command, Option<PathBuf>, bool) = if let Ok(binary) = std::env::var("ABS_CORE_BINARY") {
-        (Command::new(binary), None, true)
+    let (mut command, bundled) = if let Ok(binary) = std::env::var("ABS_CORE_BINARY") {
+        (Command::new(binary), true)
     } else if let Some(binary) = bundled_core(app) {
-        (Command::new(binary), None, true)
+        (Command::new(binary), true)
     } else {
         let repo = std::env::var("ABS_REPO_DIR").unwrap_or_else(|_| {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../..")
-                .to_string_lossy()
-                .into_owned()
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").to_string_lossy().into_owned()
         });
-        let configured = std::env::var("ABS_CORE_COMMAND").unwrap_or_else(|_| "python run.py".to_string());
+        let configured = std::env::var("ABS_CORE_COMMAND").unwrap_or_else(|_| "python3 run.py".to_string());
         let mut parts = configured.split_whitespace();
         let executable = parts.next()?;
         let mut command = Command::new(executable);
-        command.args(parts);
-        (command, Some(PathBuf::from(repo)), false)
+        command.args(parts).current_dir(repo);
+        (command, false)
     };
 
-    if let Some(dir) = working_dir {
-        command.current_dir(dir);
-    }
-    if std::env::var_os("ABS_DATA_DIR").is_none() {
-        if let Ok(data_dir) = app.path().app_data_dir() {
-            // Pass configuration through the environment so it works for
-            // both `python run.py serve` and a packaged sidecar. Appending a
-            // global argparse option after `serve` is rejected by argparse.
-            let _ = std::fs::create_dir_all(&data_dir);
-            command.env("ABS_DATA_DIR", data_dir);
-        }
-    }
-    // The bundled entry point is `run.py`; source checkouts may override the
-    // command and include `serve` themselves, so do not duplicate it.
-    if bundled || !std::env::var("ABS_CORE_COMMAND").unwrap_or_default().split_whitespace().any(|part| part == "serve") {
+    // The bundled entry point is `run.py`; a custom ABS_CORE_COMMAND may already include `serve`.
+    if bundled || !std::env::var("ABS_CORE_COMMAND").unwrap_or_default().split_whitespace().any(|p| p == "serve") {
         command.arg("serve");
     }
-    let child = command
+    let (stdout, stderr) = match log_file(app) {
+        Some(file) => match file.try_clone() {
+            Ok(copy) => (Stdio::from(file), Stdio::from(copy)),
+            Err(_) => (Stdio::from(file), Stdio::null()),
+        },
+        None => (Stdio::null(), Stdio::null()),
+    };
+    command
         .arg("--host")
         .arg("127.0.0.1")
         .arg("--port")
         .arg(port.to_string())
         .env("ABS_CORE_PORT", port.to_string())
+        // The Core watches this pid and stops itself if the shell disappears.
+        .env("ABS_PARENT_PID", std::process::id().to_string())
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(stdout)
+        .stderr(stderr)
         .spawn()
         .map_err(|error| eprintln!("无法启动 Core：{error}"))
-        .ok()?;
-    // Do not let the webview race Python/PyInstaller startup. A failed health
-    // check after the grace period still returns the child so shutdown owns it.
-    for _ in 0..50 {
-        if core_is_healthy(port) {
-            break;
+        .ok()
+}
+
+#[cfg(unix)]
+fn request_stop(child: &Child) {
+    // SIGTERM lets uvicorn shut down cleanly; the PyInstaller bootloader forwards it.
+    let _ = Command::new("kill").arg("-TERM").arg(child.id().to_string()).status();
+}
+
+#[cfg(not(unix))]
+fn request_stop(_child: &Child) {}
+
+fn stop_core(child: &mut Child) {
+    request_stop(child);
+    if cfg!(unix) {
+        for _ in 0..30 {
+            if let Ok(Some(_)) = child.try_wait() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
         }
-        std::thread::sleep(Duration::from_millis(100));
     }
-    Some(child)
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
-        .plugin(tauri_plugin_shell::init())
         .setup(|app| {
-            app.manage(CoreChild(Mutex::new(start_core_if_needed(app))));
+            let child = start_core_if_needed(app.handle());
+            app.manage(CoreChild(Mutex::new(child)));
             Ok(())
         })
-        .run(tauri::generate_context!(), |app, event| {
+        .build(tauri::generate_context!())
+        .expect("error while building abs desktop")
+        .run(|app, event| {
             if let RunEvent::Exit = event {
                 if let Some(state) = app.try_state::<CoreChild>() {
-                    if let Ok(mut child) = state.0.lock() {
-                        if let Some(process) = child.as_mut() {
-                            let _ = process.kill();
-                            let _ = process.wait();
+                    if let Ok(mut guard) = state.0.lock() {
+                        if let Some(mut child) = guard.take() {
+                            stop_core(&mut child);
                         }
-                        child.take();
                     }
                 }
             }
-        })
-        .expect("error while running abs desktop");
+        });
 }

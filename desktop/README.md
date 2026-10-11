@@ -1,62 +1,67 @@
-# abs-lab 桌面 App
+# 桌面应用（macOS / Windows）
 
-这是 macOS 和 Windows 共用的 Tauri 2 桌面 App。打开的是独立窗口，不需要浏览器；窗口里的 UI 资源会随安装包一起打进本地 App。Python Core 会先打成同平台的 `abs-core` sidecar，再由 App 管理它的生命周期。
+Tauri 2 做的独立窗口。窗口里是随包带的界面（和网页版同一份 `src/abs_lab/web/`），后台是打包成单个可执行文件的 Python Core。打开应用时它会自己启动 Core，退出时一起停掉。
 
-## 本地开发
+## 在 Mac 上构建并安装
 
-开发模式使用本地 Python Core，最终运行在 Tauri 独立窗口中：
+第一次需要装四样东西，脚本会逐项检查，缺什么会告诉你怎么装：
 
-```bash
-cd /path/to/ai-background-secretary
-python3 -m pip install -r requirements-dev.txt
-cd desktop
-npm run build:frontend
-```
+| 工具 | 装法 |
+|---|---|
+| Xcode 命令行工具 | `xcode-select --install` |
+| Rust | `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \| sh`，装完重开终端 |
+| Node 20+ | <https://nodejs.org/> 或 `brew install node` |
+| Python 3.11 | <https://www.python.org/downloads/> 或 `brew install python@3.11` |
 
-安装 Rust、`cargo` 和 Tauri 2 CLI 后，在 `desktop/` 目录执行：
-
-```bash
-npm run tauri dev       # 如果采用 npm 的 Tauri CLI
-# 或 cargo tauri dev
-```
-
-## 生成安装包
-
-打包机需要 Python 3.10+、Node 20+、Rust/Tauri CLI 和 PyInstaller 6.x。先在仓库根目录安装桌面构建依赖：
+然后在仓库根目录运行：
 
 ```bash
-python3 -m pip install -r requirements-desktop.txt
+bash desktop/scripts/build-macos.sh --install
 ```
 
-sidecar 必须使用与 Tauri 目标相同的 Rust target triple；脚本会从 `rustc -vV` 自动读取，也可以显式设置 `TAURI_ENV_TARGET_TRIPLE`。
+它会依次：安装 Tauri CLI（只有第一次，几分钟）→ 在 `.venv` 里装好 Python 依赖和 PyInstaller → 把 Core 打成 `abs-core` → 准备界面 → 生成 `AI 后台秘书.app` 和 `.dmg` → 复制到「应用程序」。不加 `--install` 就只构建，产物在 `desktop/src-tauri/target/release/bundle/`。
 
-macOS（在 macOS runner 上执行）：
+**第一次打开**：这个应用还没有签名，macOS 会拦一下。到「系统设置 → 隐私与安全性」，在下面点「仍要打开」。之后就和普通应用一样，从启动台或程序坞打开。
 
-```bash
-cd desktop
-bash scripts/build-macos.sh
-```
+## 数据、配置和日志
 
-产物在 `desktop/src-tauri/target/release/bundle/macos/*.app` 和 `*.dmg`。Windows（在 Windows runner 的 PowerShell 执行）：
+| 内容 | 位置 |
+|---|---|
+| 数据（和网页版、命令行共用） | `~/.abs-lab/` |
+| 配置：模型地址和 key、`ABS_VAULT_DIR` | `~/.abs-lab/config.env`，改完重新打开应用 |
+| Core 的日志 | `~/Library/Logs/com.abs-lab.desktop/core.log` |
+
+如果 `127.0.0.1:8765` 上已经有一个在运行的 Core（比如你在终端里开了 `python run.py serve`），应用会直接用它，不另起一个。
+
+## Windows
+
+在 Windows 的 PowerShell 里，装好 Python 3.11、Node 20+、Rust 和 `cargo install tauri-cli --version "^2"` 之后：
 
 ```powershell
+py -3.11 -m pip install -r requirements.txt -r requirements-desktop.txt
 cd desktop
 .\scripts\build-windows.ps1
 ```
 
-产物在 `desktop\src-tauri\target\release\bundle\msi\` 和 `nsis\`。发布前应在各自平台完成代码签名和安装后启动检查；跨平台交叉编译不等于真实安装验收。
+产物在 `desktop\src-tauri\target\release\bundle\msi\` 和 `nsis\`。
 
-如果只想构建 Core sidecar，macOS/Linux 运行 `npm run build:sidecar`，Windows 运行 `npm run build:sidecar:windows`。`node scripts/verify.mjs --allow-missing` 检查配置；sidecar 已生成时再加 `--require-sidecar`。
+也可以在 GitHub Actions 里手动运行 `desktop-build`，在 macOS 和 Windows runner 上分别构建，产物从运行记录里下载。
 
-仓库还提供 `.github/workflows/desktop-build.yml`：手动触发 `desktop-build` 或推送 `v*` 标签，会在 GitHub 的 macOS/Windows runner 上分别上传 `.app/.dmg` 与 `.msi/.nsis` 构建产物。正式发布前仍需在组织的签名环境中补充代码签名和安装验收。
+## 生命周期
 
-## 生命周期约定
+- 先探测 `127.0.0.1:<端口>`（默认 8765，可用 `ABS_CORE_PORT` 改）。只复用通过 `/api/v1/health` 校验的 Core，端口被别的服务占着时不会把数据发过去。
+- 否则启动和应用可执行文件放在一起的 `abs-core`（Tauri 把 `externalBin` 放在 `Contents/MacOS/`）。窗口立刻打开，界面显示「正在连接秘书」，等 Core 就绪；30 秒还没好就显示日志位置和重试按钮。
+- Core 收到 `ABS_PARENT_PID`，应用意外退出时它会自己停下（macOS / Linux）。
+- 正常退出时只停自己启动的 Core：先发 SIGTERM，3 秒后还没停才强制结束。
+- 只申请系统通知这一项权限（`src-tauri/capabilities/default.json`）。敏感提醒的系统通知只显示「有一条敏感提醒」。
 
-- 壳启动时先探测本机 Core 端口；服务已运行则复用它。
-- 发行版优先启动随包的 `abs-core` sidecar，开发模式回退到 `python run.py`。端口、数据目录和子进程句柄只在本次 App 生命周期内管理。
-- 桌面包默认使用 `127.0.0.1:8765`，只复用通过 `/api/v1/health` 校验的 ABS Core；若该端口被其他服务占用，App 会报告启动失败，不会把数据发给陌生服务。
-- 退出时只终止本次启动的子进程，不触碰用户自己运行的 Core。
-- 通知正文遵循 Web 通知桥的敏感信息规则；敏感提醒只显示笼统文案。
-- 开机启动、全局快捷键和托盘菜单在平台插件接入后默认关闭，必须由用户在设置里打开。
+## 检查
 
-当前环境未安装 Rust/PyInstaller，无法在这里产出可安装的 macOS/Windows 二进制；配置和脚本已准备好，发布流水线必须在对应 runner 上完成构建、签名和真实安装验收。
+```bash
+cd desktop
+npm run build:frontend
+node scripts/verify.mjs                     # 配置、图标、权限、生命周期约定
+node scripts/verify.mjs --require-sidecar   # 已经构建过 abs-core 时
+```
+
+**哪些只能在真机上验证**：签名和 Gatekeeper、系统通知权限弹窗、`tauri://` 页面访问本机 Core、钥匙串弹窗、Windows 上结束子进程。这些是 `verify.mjs` 和 Linux 上的检查覆盖不到的。
