@@ -1,0 +1,18 @@
+id = "builtin.notify"
+name = "本机系统通知"
+version = "0.1.0"
+kind = ["capability"]
+runtime = { type = "stdio", command = ["python", "-m", "plugins.notify.runner"] }
+
+[permissions]
+data_read = []
+data_write = ["notifications.send"]
+network = []
+secrets = []
+
+[[tools]]
+name = "notify.user"
+category = "notify.user"
+
+[config_schema]
+quiet_hours = { type = "string", description = "本地安静时段，例如 22:00-08:00" }

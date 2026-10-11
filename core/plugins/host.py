@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
+import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from dataclasses import dataclass, field
@@ -109,9 +111,15 @@ class PluginHost:
                 item.health.status = "running"
                 return item.health.as_dict()
             try:
-                item.process = subprocess.Popen(runtime["command"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                command = list(runtime["command"])
+                # A manifest commonly uses ``python`` for portability.  In a
+                # virtualenv-only install PATH may expose only ``python3``;
+                # use the current interpreter rather than failing startup.
+                if command and command[0] in {"python", "python3"} and shutil.which(command[0]) is None:
+                    command[0] = sys.executable
+                item.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                                 stderr=subprocess.PIPE, text=True, env=self.safe_environment(plugin_id),
-                                                cwd=str(Path(runtime["command"][0]).parent) if "/" in runtime["command"][0] else None)
+                                                cwd=str(Path(command[0]).parent) if "/" in command[0] else None)
                 item.health.status = "running"
             except OSError as exc:
                 item.health.status, item.health.last_error = "error", str(exc)

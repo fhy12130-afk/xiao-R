@@ -15,6 +15,7 @@ from .storage import Store, new_id
 
 RISK = {
     "message.draft": "low",
+    "notify.user": "low",
     "calendar.export_ics": "medium",
     "data.export": "medium",  # 导出文件包含敏感内容，所以不是 low
     "memory.delete": "high",

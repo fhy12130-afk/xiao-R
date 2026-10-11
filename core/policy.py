@@ -11,6 +11,7 @@ Risk = Literal["low", "medium", "high", "critical"]
 
 CATEGORY_RISK: dict[str, Risk] = {
     "memory.search": "low", "memory.propose": "low", "profile.read": "low", "calendar.read": "low", "message.draft": "low",
+    "notify.user": "low",
     "note.append": "low", "device.light": "low", "device.switch": "low", "info.read": "low",
     "calendar.create": "medium", "data.export": "medium", "calendar.export_ics": "medium",
     "device.climate": "medium", "device.media": "medium", "device.cover": "medium",
