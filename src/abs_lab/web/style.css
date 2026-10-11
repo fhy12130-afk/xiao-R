@@ -46,3 +46,6 @@ h2 { font-size: 15px; margin: 14px 0 6px; }
 .hint { font-size: 13px; color: var(--muted); padding: 0 16px 8px; margin: 0; }
 .setting { display: flex; gap: 8px; align-items: center; margin: 6px 0; }
 .warn { color: var(--warn); font-size: 13px; }
+.plugin-install { display: flex; gap: 6px; margin: 8px 0 12px; }
+.plugin-install input { flex: 1; min-width: 12rem; }
+.plugin-card h3 { margin: 0 0 4px; }

@@ -1,7 +1,26 @@
-import type { Approval, Candidate, ProfileTrait, Task } from "./types.gen";
+import type { Approval, Candidate, MemoryItem, PluginManifest, PluginGrant, ProfileTrait, Reminder, Task } from "./types.gen";
 
 export type ApiEnvelope<T> = { ok: boolean; data: T; error: { code: string; message: string } | null; request_id: string };
 export type MessageTurn = { reply: string; proposed: Candidate[]; saved: Candidate[]; suggestions: unknown[]; reminders: unknown[] };
+export type MemoryRecord = MemoryItem & { source_text?: string | null };
+export type PersonGroup = { name: string; memories: MemoryRecord[] };
+export type ReminderRecord = Reminder & { memory?: MemoryRecord | null };
+export type Settings = {
+  proactivity: "quiet" | "standard" | "active";
+  persona: string;
+  personas: string[];
+  llm: boolean;
+  risk_table: Record<string, string>;
+  channel_private: boolean;
+  llm_share_sensitive: boolean;
+  vault_dir: string;
+  data_dir: string;
+};
+export type PluginRecord = Pick<PluginManifest, "id" | "name" | "version" | "kind" | "runtime" | "permissions" | "tools"> & {
+  digest: string;
+  authorized: boolean;
+  health: { plugin_id: string; status: string; last_error?: string | null; calls: number; rejected: number; truncated: number; tools: Array<{ name: string; category: string }> };
+};
 
 const headers = { "Content-Type": "application/json", "X-ABS-Client": "web-m2" };
 
@@ -34,6 +53,34 @@ export const api = {
   learningPause: (paused?: boolean) => paused === undefined
     ? request<{ paused: boolean }>("/profile/pause")
     : request<{ paused: boolean }>("/profile/pause", { method: "POST", body: JSON.stringify({ paused }) }),
+  memories: (status = "active,paused,pending_confirm", q = "") =>
+    request<{ items: MemoryRecord[]; vault_dir: string }>(`/memories?status=${encodeURIComponent(status)}&q=${encodeURIComponent(q)}`),
+  patchMemory: (ref: string, fields: Record<string, unknown>) =>
+    request<{ memory: MemoryRecord; message?: string }>(`/memories/${encodeURIComponent(ref)}`, {
+      method: "PATCH", body: JSON.stringify(fields),
+    }),
+  deleteMemory: (ref: string, confirm = false) =>
+    request<Record<string, unknown>>(`/memories/${encodeURIComponent(ref)}?confirm=${String(confirm)}`, { method: "DELETE" }),
+  memoryFeedback: (ref: string, action: "done" | "snooze" | "dismiss", minutes = 60) =>
+    request<{ message: string }>(`/memories/${encodeURIComponent(ref)}/feedback`, {
+      method: "POST", body: JSON.stringify({ action, minutes }),
+    }),
+  people: () => request<{ items: PersonGroup[] }>("/people"),
+  reminders: () => request<{ upcoming: ReminderRecord[]; awaiting_reaction: ReminderRecord[] }>("/reminders"),
+  settings: () => request<Settings>("/settings"),
+  updateSettings: (fields: Record<string, unknown>) =>
+    request<{ messages: string[] }>("/settings", { method: "PATCH", body: JSON.stringify(fields) }),
+  vaultSync: () => request<{ notes: string[]; vault_dir: string }>("/vault/sync", { method: "POST" }),
+  exportData: () => request<Record<string, unknown>>("/data/export", { method: "POST" }),
+  plugins: () => request<{ items: PluginRecord[] }>("/plugins"),
+  installPlugin: (path: string) => request<{ manifest: PluginManifest; digest: string; status: string }>("/plugins/install", {
+    method: "POST", body: JSON.stringify({ path }),
+  }),
+  grantPlugin: (pluginId: string, granted: PluginManifest["permissions"]) =>
+    request<{ grant: PluginGrant }>(`/plugins/${encodeURIComponent(pluginId)}/grant`, {
+      method: "POST", body: JSON.stringify({ granted }),
+    }),
+  disablePlugin: (pluginId: string) => request<{ plugin_id: string; status: string }>(`/plugins/${encodeURIComponent(pluginId)}/disable`, { method: "POST" }),
   async messageStream(text: string, onMessage: (turn: MessageTurn) => void): Promise<void> {
     const response = await fetch("/api/v1/message/stream", { method: "POST", headers, body: JSON.stringify({ text }) });
     if (!response.ok || !response.body) throw new Error(`消息流失败 (${response.status})`);

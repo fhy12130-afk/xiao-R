@@ -90,6 +90,12 @@ class PluginHost:
         with self._lock:
             return [{"id": item.manifest.id, "name": item.manifest.name, "version": item.manifest.version,
                      "kind": list(item.manifest.kind), "digest": item.manifest.digest,
+                     # The plugin center needs the declared permissions to
+                     # render an explicit grant review.  These are manifest
+                     # metadata only; secrets and runtime state stay private.
+                     "permissions": {key: list(values) for key, values in item.manifest.permissions.items()},
+                     "runtime": dict(item.manifest.runtime),
+                     "tools": [{"name": tool.name, "category": tool.category} for tool in item.manifest.tools],
                      "health": item.health.as_dict(), "authorized": bool(self.grants and self.grants.valid(item.manifest))}
                     for item in self._plugins.values()]
 

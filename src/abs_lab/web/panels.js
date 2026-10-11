@@ -106,3 +106,57 @@ export async function audit() {
       el("tbody", {}, a.items.map((x) => el("tr", {}, el("td", {}, x.ts ? fmt(x.ts) : ""), el("td", {}, x.event),
         el("td", {}, x.ref_id || ""), el("td", {}, JSON.stringify(x.detail)))))));
 }
+
+/**
+ * M3 插件中心：安装只接受用户在本机明确输入的插件目录，授权始终由
+ * 单独的确认按钮触发。清单权限从 API 返回的 manifest 摘要读取，并通过
+ * textContent 渲染，插件元数据不能注入页面 HTML。
+ */
+export async function plugins() {
+  const data = await api("/plugins");
+  const path = el("input", { type: "text", placeholder: "plugins/obsidian_folder", "aria-label": "插件目录" });
+  const form = el("form", { class: "plugin-install", onsubmit: async (ev) => {
+    ev.preventDefault();
+    const value = path.value.trim();
+    if (!value) { say("插件", "请输入本机插件目录。", "err"); return; }
+    await post("/plugins/install", { path: value });
+  } }, path, el("button", { type: "submit", class: "primary" }, "安装插件"));
+  const root = el("div", {}, el("h2", {}, "插件中心"),
+    el("p", { class: "note" }, "插件只读取清单声明的权限。安装后请逐个检查权限摘要，再明确授权；路径在运行 Core 的本机上解析。"),
+    form);
+  if (!data.items.length) {
+    root.append(el("p", {}, "还没有安装插件。"));
+    return root;
+  }
+  root.append(...data.items.map(renderPlugin));
+  return root;
+}
+
+function renderPlugin(plugin) {
+  const health = plugin.health || {};
+  const card = el("article", { class: "card plugin-card" },
+    el("h3", {}, `${plugin.name || plugin.id} · ${plugin.version}`),
+    el("div", { class: "meta" }, `${plugin.id} · ${Array.isArray(plugin.kind) ? plugin.kind.join(" / ") : ""}`),
+    el("div", { class: "src" }, `状态：${health.status || "stopped"} · ${plugin.authorized ? "已授权" : "未授权"}`),
+    el("div", { class: "src" }, `清单摘要：${plugin.digest || "未知"}`));
+  const permissions = plugin.permissions || {};
+  const entries = Object.entries(permissions).flatMap(([area, values]) =>
+    (Array.isArray(values) ? values : []).map((value) => `${area}.${value}`));
+  card.append(el("p", { class: "note" }, entries.length ? "清单声明的权限：" + entries.join("、") : "清单未声明额外权限。"));
+  const tools = (plugin.tools || []).map((tool) => `${tool.name}（${tool.category}）`).join("、");
+  if (tools) card.append(el("p", { class: "note" }, `工具：${tools}`));
+  const actions = el("div", { class: "row" });
+  const grant = btn(plugin.authorized ? "已授权" : "授权清单权限", async () => {
+    if (plugin.authorized) return;
+    if (!confirm(`确认授权插件「${plugin.name || plugin.id}」声明的全部权限？`)) return;
+    await post(`/plugins/${encodeURIComponent(plugin.id)}/grant`, { granted: permissions });
+  }, "primary");
+  grant.disabled = Boolean(plugin.authorized);
+  actions.append(grant,
+    btn("停用并撤销授权", async () => {
+      if (!confirm(`停用插件「${plugin.name || plugin.id}」并撤销授权？`)) return;
+      await post(`/plugins/${encodeURIComponent(plugin.id)}/disable`);
+    }, "danger"));
+  card.append(actions);
+  return card;
+}

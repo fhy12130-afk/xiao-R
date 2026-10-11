@@ -48,7 +48,7 @@ async function settings() {
 }
 
 const PANELS = { pending: P.pending, memories: P.memories, reminders: P.reminders, people: P.people,
-  brief: P.brief, audit: P.audit, settings };
+  brief: P.brief, audit: P.audit, plugins: P.plugins, settings };
 const tabs = [...document.querySelectorAll("[role=tab]")];
 let current = "pending";
 
