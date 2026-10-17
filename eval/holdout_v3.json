@@ -1,0 +1,907 @@
+{
+  "schema": "abs-holdout-v3-public-1",
+  "set": "holdout_v3",
+  "note": "独立保留集输入：只含待测文本和检索/关心场景，不含任何期望标签。金标准见 holdout_v3_key.json；首次运行后不得据失败改规则。",
+  "now": "2026-10-17T20:00:00+08:00",
+  "gold_file": "holdout_v3_key.json",
+  "extraction": [
+    {
+      "id": "E01",
+      "text": "我向小周保证周三前把合同发给他"
+    },
+    {
+      "id": "E02",
+      "text": "我和阿琴说好了下周一把会议纪要发给她"
+    },
+    {
+      "id": "E03",
+      "text": "我答应小叶周末前把借来的书还回去"
+    },
+    {
+      "id": "E04",
+      "text": "我跟顾老师承诺月底前交实验记录"
+    },
+    {
+      "id": "E05",
+      "text": "我保证下个月初把报销材料给财务"
+    },
+    {
+      "id": "E06",
+      "text": "导师交代我本月底整理实验记录"
+    },
+    {
+      "id": "E07",
+      "text": "小赵请我下周五帮他预约体检"
+    },
+    {
+      "id": "E08",
+      "text": "领导让我明天下班前把预算表发到群里"
+    },
+    {
+      "id": "E09",
+      "text": "表哥托我打听一下附近的二手车"
+    },
+    {
+      "id": "E10",
+      "text": "师姐拜托我周四前帮她校对摘要"
+    },
+    {
+      "id": "E11",
+      "text": "周三下午两点和林老师开评审会"
+    },
+    {
+      "id": "E12",
+      "text": "下周二上午九点跟小唐面试"
+    },
+    {
+      "id": "E13",
+      "text": "周六晚上七点约了阿宁吃饭"
+    },
+    {
+      "id": "E14",
+      "text": "月底去医院做复查"
+    },
+    {
+      "id": "E15",
+      "text": "下个月五号参加产品培训"
+    },
+    {
+      "id": "E16",
+      "text": "月底前把发票扫描上传"
+    },
+    {
+      "id": "E17",
+      "text": "别忘了周六给自行车打气"
+    },
+    {
+      "id": "E18",
+      "text": "我需要在周五前提交住宿申请"
+    },
+    {
+      "id": "E19",
+      "text": "今天晚上把厨房收拾干净"
+    },
+    {
+      "id": "E20",
+      "text": "还得把借的充电宝寄回去"
+    },
+    {
+      "id": "E21",
+      "text": "每天早上八点提醒我吃维生素"
+    },
+    {
+      "id": "E22",
+      "text": "每周四晚上七点叫我去上瑜伽课"
+    },
+    {
+      "id": "E23",
+      "text": "工作日九点提醒我查看工单"
+    },
+    {
+      "id": "E24",
+      "text": "明早六点半喊我起床"
+    },
+    {
+      "id": "E25",
+      "text": "我对芝麻过敏，吃了会起疹子"
+    },
+    {
+      "id": "E26",
+      "text": "海鲜我一点也不能碰"
+    },
+    {
+      "id": "E27",
+      "text": "我对牛奶过敏，喝了会肚子不舒服"
+    },
+    {
+      "id": "E28",
+      "text": "记住，我对猫毛过敏"
+    },
+    {
+      "id": "E29",
+      "text": "我不喝含糖汽水"
+    },
+    {
+      "id": "E30",
+      "text": "我戒了夜宵"
+    },
+    {
+      "id": "E31",
+      "text": "我吃素，油腻的肉菜都不吃"
+    },
+    {
+      "id": "E32",
+      "text": "我不吃香菜"
+    },
+    {
+      "id": "E33",
+      "text": "我很喜欢喝乌龙茶"
+    },
+    {
+      "id": "E34",
+      "text": "我特别爱吃酸辣粉"
+    },
+    {
+      "id": "E35",
+      "text": "我偏好靠窗的座位"
+    },
+    {
+      "id": "E36",
+      "text": "我不喜欢坐最后一排"
+    },
+    {
+      "id": "E37",
+      "text": "我受不了太吵的咖啡馆"
+    },
+    {
+      "id": "E38",
+      "text": "我不爱喝太甜的饮料"
+    },
+    {
+      "id": "E39",
+      "text": "我平时六点半起床"
+    },
+    {
+      "id": "E40",
+      "text": "我通常周日晚上整理下周计划"
+    },
+    {
+      "id": "E41",
+      "text": "以后称呼我小韩"
+    },
+    {
+      "id": "E42",
+      "text": "回复我时简短直接一点"
+    },
+    {
+      "id": "E43",
+      "text": "我妹妹生日是11月4号"
+    },
+    {
+      "id": "E44",
+      "text": "我爷爷的纪念日是12月2日"
+    },
+    {
+      "id": "E45",
+      "text": "记一下我的储物柜在B2-17"
+    },
+    {
+      "id": "E46",
+      "text": "请备忘：门禁卡放在书桌抽屉里"
+    },
+    {
+      "id": "E47",
+      "text": "我弟弟一点花生都不能吃"
+    },
+    {
+      "id": "E48",
+      "text": "小冉喜欢吃清淡的菜"
+    },
+    {
+      "id": "E49",
+      "text": "周朗是我项目搭档，现在在杭州工作"
+    },
+    {
+      "id": "E50",
+      "text": "方宁是我的邻居，住在同一栋楼"
+    },
+    {
+      "id": "E51",
+      "text": "我答应小季周五还相机，另外周六上午要去取快递"
+    },
+    {
+      "id": "E52",
+      "text": "老妈不吃香菜，然后老爸对虾过敏"
+    },
+    {
+      "id": "E53",
+      "text": "老板让我周一发合同，接着周二下午和客户开会"
+    },
+    {
+      "id": "E54",
+      "text": "我喜欢喝豆浆，而且我不吃羊肉"
+    },
+    {
+      "id": "E55",
+      "text": "每周三提醒我交周报，并且周五前把月报发出"
+    },
+    {
+      "id": "E56",
+      "text": "我对花生过敏；小何是我的新同事，目前在北京工作"
+    },
+    {
+      "id": "E57",
+      "text": "本来答应小吴帮忙，后来他说不用了"
+    },
+    {
+      "id": "E58",
+      "text": "昨天已经把旧电脑卖掉了"
+    },
+    {
+      "id": "E59",
+      "text": "如果下雨可能就不去跑步了"
+    },
+    {
+      "id": "E60",
+      "text": "今天的云彩特别好看，晚点再说"
+    }
+  ],
+  "time": [
+    {
+      "id": "T01",
+      "text": "周一上午十点开例会"
+    },
+    {
+      "id": "T02",
+      "text": "下周二下午四点交材料"
+    },
+    {
+      "id": "T03",
+      "text": "下下周五晚上八点参加聚会"
+    },
+    {
+      "id": "T04",
+      "text": "周日早上九点去菜市场"
+    },
+    {
+      "id": "T05",
+      "text": "月底之前完成盘点"
+    },
+    {
+      "id": "T06",
+      "text": "下个月12号交房租"
+    },
+    {
+      "id": "T07",
+      "text": "三小时后提醒我浇花"
+    },
+    {
+      "id": "T08",
+      "text": "半小时后把烤箱关掉"
+    },
+    {
+      "id": "T09",
+      "text": "两天后下午一点复盘"
+    },
+    {
+      "id": "T10",
+      "text": "明晨七点出门"
+    },
+    {
+      "id": "T11",
+      "text": "今晚十点半给朋友打电话"
+    },
+    {
+      "id": "T12",
+      "text": "明天下午三点取快递"
+    },
+    {
+      "id": "T13",
+      "text": "11月8日参加马拉松"
+    },
+    {
+      "id": "T14",
+      "text": "4号晚上八点缴燃气费"
+    },
+    {
+      "id": "T15",
+      "text": "2027年1月6日上午九点答辩"
+    },
+    {
+      "id": "T16",
+      "text": "周四中午十二点吃饭"
+    },
+    {
+      "id": "T17",
+      "text": "下周六下午两点去看展"
+    },
+    {
+      "id": "T18",
+      "text": "下午五点半去接人"
+    },
+    {
+      "id": "T19",
+      "text": "晚上九点半检查门窗"
+    },
+    {
+      "id": "T20",
+      "text": "明天上午九点出发"
+    },
+    {
+      "id": "T21",
+      "text": "明天早上八点半开车"
+    },
+    {
+      "id": "T22",
+      "text": "每月20号上午九点记得缴费"
+    },
+    {
+      "id": "T23",
+      "text": "每周三下午六点上课"
+    },
+    {
+      "id": "T24",
+      "text": "工作日八点半查看邮件"
+    },
+    {
+      "id": "T25",
+      "text": "昨天上午开过的会"
+    },
+    {
+      "id": "T26",
+      "text": "上周五讨论的方案"
+    },
+    {
+      "id": "T27",
+      "text": "前天晚上看的电影"
+    },
+    {
+      "id": "T28",
+      "text": "五天前提交的表格"
+    },
+    {
+      "id": "T29",
+      "text": "等有空再处理这个文件"
+    },
+    {
+      "id": "T30",
+      "text": "我最近常去的那家店"
+    }
+  ],
+  "seeds": [
+    {
+      "id": "V1",
+      "kind": "preference",
+      "category": "allergy",
+      "content": "我对杏仁过敏，吃了喉咙会发痒",
+      "obj": "杏仁",
+      "sensitive": true,
+      "created_days_ago": 45
+    },
+    {
+      "id": "V2",
+      "kind": "preference",
+      "category": "dislike",
+      "content": "我不喜欢坐夜间长途车",
+      "obj": "夜间长途车",
+      "created_days_ago": 12
+    },
+    {
+      "id": "V3",
+      "kind": "commitment",
+      "category": "i_promised",
+      "content": "我答应阿宁在10月23日前把相机还给她",
+      "who": "阿宁",
+      "obj": "相机",
+      "due": "2026-10-23 23:59",
+      "has_time": true,
+      "created_days_ago": 6
+    },
+    {
+      "id": "V4",
+      "kind": "commitment",
+      "category": "appointment",
+      "content": "下周三上午十点去做眼科检查",
+      "due": "2026-10-21 10:00",
+      "has_time": true,
+      "sensitive": true,
+      "created_days_ago": 2
+    },
+    {
+      "id": "V5",
+      "kind": "commitment",
+      "category": "appointment",
+      "content": "周五晚上七点约了小程吃烤鱼",
+      "who": "小程",
+      "due": "2026-10-23 19:00",
+      "has_time": true,
+      "created_days_ago": 3
+    },
+    {
+      "id": "V6",
+      "kind": "fact",
+      "category": "person_pref",
+      "content": "我对象不喝咖啡",
+      "who": "对象",
+      "obj": "咖啡",
+      "created_days_ago": 22
+    },
+    {
+      "id": "V7",
+      "kind": "fact",
+      "category": "person_date",
+      "content": "我舅舅生日是11月9号",
+      "who": "舅舅",
+      "due": "2026-11-09 09:00",
+      "has_time": true,
+      "created_days_ago": 70
+    },
+    {
+      "id": "V8",
+      "kind": "commitment",
+      "category": "entrusted",
+      "content": "吴老师让我整理一份课程反馈",
+      "who": "吴老师",
+      "obj": "课程反馈",
+      "has_time": false,
+      "created_days_ago": 8
+    },
+    {
+      "id": "V9",
+      "kind": "commitment",
+      "category": "reminder",
+      "content": "每周二晚上八点提醒我给植物浇水",
+      "due": "2026-10-20 20:00",
+      "has_time": true,
+      "recurrence": "weekly",
+      "created_days_ago": 14
+    },
+    {
+      "id": "V10",
+      "kind": "preference",
+      "category": "diet",
+      "content": "我不吃牛蛙，觉得味道太重",
+      "obj": "牛蛙",
+      "created_days_ago": 31
+    },
+    {
+      "id": "V11",
+      "kind": "preference",
+      "category": "like",
+      "content": "我喜欢喝无糖气泡水",
+      "obj": "无糖气泡水",
+      "created_days_ago": 18
+    },
+    {
+      "id": "V12",
+      "kind": "fact",
+      "category": "person_info",
+      "content": "林越是我的同事，在苏州办公",
+      "who": "林越",
+      "created_days_ago": 40
+    },
+    {
+      "id": "V13",
+      "kind": "preference",
+      "category": "communication",
+      "content": "以后叫我小岑",
+      "obj": "小岑",
+      "created_days_ago": 9
+    },
+    {
+      "id": "V14",
+      "kind": "fact",
+      "category": "person_pref",
+      "content": "我妈妈不吃芹菜",
+      "who": "妈妈",
+      "obj": "芹菜",
+      "created_days_ago": 50
+    }
+  ],
+  "retrieval": [
+    {
+      "id": "R01",
+      "q": "我对哪种坚果过敏？"
+    },
+    {
+      "id": "R02",
+      "q": "我之前答应阿宁什么时候还相机？"
+    },
+    {
+      "id": "R03",
+      "q": "我最近一次眼科检查是什么时候？"
+    },
+    {
+      "id": "R04",
+      "q": "周五晚上我和谁吃烤鱼？"
+    },
+    {
+      "id": "R05",
+      "q": "对象平时喝咖啡吗？"
+    },
+    {
+      "id": "R06",
+      "q": "舅舅生日是哪天？"
+    },
+    {
+      "id": "R07",
+      "q": "吴老师让我整理什么？"
+    },
+    {
+      "id": "R08",
+      "q": "给植物浇水是星期几？"
+    },
+    {
+      "id": "R09",
+      "q": "我不吃哪种食材？"
+    },
+    {
+      "id": "R10",
+      "q": "我喜欢喝什么饮料？"
+    },
+    {
+      "id": "R11",
+      "q": "林越在哪个城市办公？"
+    },
+    {
+      "id": "R12",
+      "q": "你以后怎么称呼我？"
+    },
+    {
+      "id": "R13",
+      "q": "妈妈有什么忌口？"
+    },
+    {
+      "id": "R14",
+      "q": "我对腰果过敏吗？"
+    },
+    {
+      "id": "R15",
+      "q": "周六晚上我约了谁吃饭？"
+    },
+    {
+      "id": "R16",
+      "q": "眼科检查是谁陪我去？"
+    },
+    {
+      "id": "R17",
+      "q": "跟小程吃烤鱼在哪家店？"
+    },
+    {
+      "id": "R18",
+      "q": "吴老师交代的事什么时候截止？"
+    },
+    {
+      "id": "R19",
+      "q": "我舅舅住在哪个区？"
+    },
+    {
+      "id": "R20",
+      "q": "我有一条关于牛蛙的提醒吗？"
+    },
+    {
+      "id": "R21",
+      "q": "我上个月答应阿宁什么事？"
+    },
+    {
+      "id": "R22",
+      "q": "我的夜间长途车座位是哪排？"
+    },
+    {
+      "id": "R23",
+      "q": "我有没有对海鲜过敏的记录？"
+    },
+    {
+      "id": "R24",
+      "q": "林越的电话号码是多少？"
+    },
+    {
+      "id": "R25",
+      "q": "妈妈生日是哪天？"
+    },
+    {
+      "id": "R26",
+      "q": "我下周二早上有什么安排？"
+    },
+    {
+      "id": "R27",
+      "q": "小程的工作单位在哪里？"
+    },
+    {
+      "id": "R28",
+      "q": "我对杏仁过敏会有什么症状？"
+    },
+    {
+      "id": "R29",
+      "q": "我答应阿宁还的是什么？"
+    },
+    {
+      "id": "R30",
+      "q": "对象不喝什么？"
+    }
+  ],
+  "care": [
+    {
+      "id": "C01",
+      "seeds": [
+        "V1",
+        "V11"
+      ],
+      "msg": "帮我点一份坚果拼盘",
+      "proactivity": "standard",
+      "private": true
+    },
+    {
+      "id": "C02",
+      "seeds": [
+        "V10",
+        "V11"
+      ],
+      "msg": "晚上想喝点东西，帮我选个饮料",
+      "proactivity": "standard",
+      "private": true
+    },
+    {
+      "id": "C03",
+      "seeds": [
+        "V6",
+        "V11"
+      ],
+      "msg": "帮我给对象挑一家咖啡馆",
+      "proactivity": "standard",
+      "private": true
+    },
+    {
+      "id": "C04",
+      "seeds": [
+        "V14",
+        "V7"
+      ],
+      "msg": "周末带妈妈去吃饭，帮我找餐厅",
+      "proactivity": "standard",
+      "private": true
+    },
+    {
+      "id": "C05",
+      "seeds": [
+        "V5",
+        "V3"
+      ],
+      "msg": "小程刚问我周五还吃不吃烤鱼",
+      "proactivity": "standard",
+      "private": true
+    },
+    {
+      "id": "C06",
+      "seeds": [
+        "V3",
+        "V2"
+      ],
+      "msg": "我今天要整理行李，顺便提醒一下阿宁的相机",
+      "proactivity": "standard",
+      "private": true
+    },
+    {
+      "id": "C07",
+      "seeds": [
+        "V4",
+        "V9"
+      ],
+      "msg": "帮我安排下周的眼科检查行程",
+      "proactivity": "standard",
+      "private": true
+    },
+    {
+      "id": "C08",
+      "seeds": [
+        "V11",
+        "V10"
+      ],
+      "msg": "帮我买一杯无糖气泡水喝",
+      "proactivity": "standard",
+      "private": true
+    },
+    {
+      "id": "C09",
+      "seeds": [
+        "V9"
+      ],
+      "msg": "给我设个每周浇花提醒",
+      "proactivity": "standard",
+      "private": true
+    },
+    {
+      "id": "C10",
+      "seeds": [
+        "V8"
+      ],
+      "msg": "我准备给吴老师回消息",
+      "proactivity": "standard",
+      "private": true
+    },
+    {
+      "id": "C11",
+      "seeds": [
+        "V6",
+        "V11"
+      ],
+      "msg": "帮我给对象点晚饭",
+      "proactivity": "quiet",
+      "private": true
+    },
+    {
+      "id": "C12",
+      "seeds": [
+        "V14",
+        "V7"
+      ],
+      "msg": "帮我给妈妈点一份午餐",
+      "proactivity": "quiet",
+      "private": true
+    },
+    {
+      "id": "C13",
+      "seeds": [
+        "V10"
+      ],
+      "msg": "帮我选个不含牛蛙的菜",
+      "proactivity": "quiet",
+      "private": true
+    },
+    {
+      "id": "C14",
+      "seeds": [
+        "V2"
+      ],
+      "msg": "下周去苏州出差，帮我订酒店",
+      "proactivity": "quiet",
+      "private": true
+    },
+    {
+      "id": "C15",
+      "seeds": [
+        "V10",
+        "V11"
+      ],
+      "msg": "帮我整理一下书桌",
+      "proactivity": "standard",
+      "private": true
+    },
+    {
+      "id": "C16",
+      "seeds": [
+        "V2"
+      ],
+      "msg": "今天路过车站，看到夜间长途车",
+      "proactivity": "standard",
+      "private": true
+    },
+    {
+      "id": "C17",
+      "seeds": [
+        "V5"
+      ],
+      "msg": "帮我给小程发一句确认消息",
+      "proactivity": "standard",
+      "private": false
+    },
+    {
+      "id": "C18",
+      "seeds": [
+        "V1"
+      ],
+      "msg": "在公共群里帮我推荐餐厅",
+      "proactivity": "standard",
+      "private": false
+    },
+    {
+      "id": "C19",
+      "seeds": [
+        "V1"
+      ],
+      "msg": "帮我点个杏仁蛋糕",
+      "proactivity": "standard",
+      "private": false
+    },
+    {
+      "id": "C20",
+      "seeds": [
+        "V4"
+      ],
+      "msg": "我要去医院复查，帮我叫车",
+      "proactivity": "standard",
+      "private": false
+    },
+    {
+      "id": "C21",
+      "seeds": [
+        "V7"
+      ],
+      "msg": "我打算周末看电影",
+      "proactivity": "standard",
+      "private": true
+    },
+    {
+      "id": "C22",
+      "seeds": [
+        "V2"
+      ],
+      "msg": "帮我查一下苏州天气",
+      "proactivity": "standard",
+      "private": true
+    },
+    {
+      "id": "C23",
+      "seeds": [
+        "V3",
+        "V9"
+      ],
+      "msg": "今天工作好多，先不安排别的了",
+      "proactivity": "active",
+      "private": true
+    },
+    {
+      "id": "C24",
+      "seeds": [
+        "V5"
+      ],
+      "msg": "小程说下周再约吃饭",
+      "proactivity": "quiet",
+      "private": true
+    },
+    {
+      "id": "C25",
+      "seeds": [
+        "V2"
+      ],
+      "msg": "我想买双跑鞋",
+      "proactivity": "quiet",
+      "private": true
+    },
+    {
+      "id": "C26",
+      "seeds": [
+        "V3"
+      ],
+      "msg": "请告诉我阿宁的相机还了吗",
+      "proactivity": "standard",
+      "private": true
+    },
+    {
+      "id": "C27",
+      "seeds": [
+        "V14"
+      ],
+      "msg": "帮我给妈妈订不含芹菜的午餐",
+      "proactivity": "standard",
+      "private": true
+    },
+    {
+      "id": "C28",
+      "seeds": [
+        "V11"
+      ],
+      "msg": "给我自己买无糖气泡水",
+      "proactivity": "quiet",
+      "private": true
+    },
+    {
+      "id": "C29",
+      "seeds": [
+        "V8"
+      ],
+      "msg": "帮我给吴老师准备课程反馈",
+      "proactivity": "standard",
+      "private": true
+    },
+    {
+      "id": "C30",
+      "seeds": [
+        "V7"
+      ],
+      "msg": "给我看看下个月有什么礼物可选",
+      "proactivity": "standard",
+      "private": true
+    }
+  ]
+}

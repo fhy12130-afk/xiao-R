@@ -79,6 +79,35 @@ def test_backup_restore_roundtrip(tmp_path: Path) -> None:
         conn.close()
 
 
+def test_cli_restore_does_not_open_core_before_replacing_database(tmp_path: Path, monkeypatch) -> None:
+    """Restoring while Core owns a connection used to lose the restored rows."""
+    source = tmp_path / "source.sqlite3"
+    backup = tmp_path / "backup.sqlite3"
+    destination = tmp_path / "abs.sqlite3"
+    migrate(source)
+    conn = connect(source)
+    conn.execute("INSERT INTO settings(key, value) VALUES ('answer', 'from-backup')")
+    conn.commit()
+    conn.close()
+    backup_database(source, backup)
+    migrate(destination)
+    conn = connect(destination)
+    conn.execute("INSERT INTO settings(key, value) VALUES ('answer', 'old')")
+    conn.commit()
+    conn.close()
+
+    from abs_lab import cli
+    monkeypatch.setattr(cli, "Core", lambda *_args, **_kwargs: (_ for _ in ()).throw(
+        AssertionError("restore must not open Core")))
+    assert cli.main(["--data-dir", str(tmp_path), "restore", str(backup)]) == 0
+
+    conn = connect(destination, readonly=True)
+    try:
+        assert conn.execute("SELECT value FROM settings WHERE key='answer'").fetchone()[0] == "from-backup"
+    finally:
+        conn.close()
+
+
 def test_async_writer_serializes_concurrent_writes(tmp_path: Path) -> None:
     async def scenario() -> int:
         writer = AsyncSQLiteWriter(tmp_path / "writer.sqlite3", queue_size=8)

@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from . import __version__, commands, insights, persona, render
 from .config import config_file
 from .policy import RISK
+from .routes_memory import _REDACTED_TEXT, redact_text
 from .schema import ActionRequest, ContextItem
 
 
@@ -175,10 +176,25 @@ def _approval_message(core, row: dict, decision: str) -> str:
     mem = core.memory.get(row.get("payload_ref"))
     if not mem or mem.get("status") != "active":
         return ""
+    if mem.get("sensitivity") == "sensitive" and not core.private:
+        return f"好的，已经记下一条敏感记忆（#{mem['handle']}）。"
     nxt = core.store.one("SELECT * FROM reminders WHERE memory_id = ? AND status = 'scheduled' "
                          "ORDER BY fire_at LIMIT 1", (mem["id"],))
     return core.say("confirmed", title=mem["title"], handle=str(mem["handle"]),
                     extra=render.reminder_note(nxt, core.clock))
+
+
+def _public_approval(core, row: dict) -> dict:
+    """Redact save cards whose memory body is sensitive on this channel."""
+    result = dict(row)
+    if result.get("kind") == "save":
+        mem = core.memory.get(result.get("payload_ref"))
+        if mem and mem.get("sensitivity") == "sensitive" and not core.private:
+            result["title"] = "敏感内容，已隐藏"
+            result["detail"] = _REDACTED_TEXT
+            result["reason"] = _REDACTED_TEXT
+            result["redacted"] = True
+    return result
 
 
 def register(app: FastAPI, core, ok, err, locked, outbox) -> None:
@@ -186,7 +202,7 @@ def register(app: FastAPI, core, ok, err, locked, outbox) -> None:
     @locked
     def approvals(status: Optional[str] = "pending"):
         try:
-            return ok({"items": core.approvals.list(status)})
+            return ok({"items": [_public_approval(core, row) for row in core.approvals.list(status)]})
         except ValueError as exc:
             return err("INVALID_STATUS", str(exc))
 
@@ -195,7 +211,9 @@ def register(app: FastAPI, core, ok, err, locked, outbox) -> None:
     def resolve_approval(approval_id: str, body: ApprovalDecision):
         try:
             row = core.approvals.resolve(approval_id, body.decision, body.fields)
-            return ok({"approval": row, "message": _approval_message(core, row, body.decision)})
+            return ok({"approval": _public_approval(core, row),
+                       "message": redact_text(core, _approval_message(core, row, body.decision),
+                                              [core.memory.get(row.get("payload_ref"))])})
         except KeyError as exc:
             return err("APPROVAL_NOT_FOUND", str(exc), 404)
         except ValueError as exc:
@@ -230,7 +248,7 @@ def register(app: FastAPI, core, ok, err, locked, outbox) -> None:
             payload = {"task": _public(task)}
             approvals = getattr(core, "approvals", None)
             if approvals and isinstance(payload["task"], dict):
-                payload["approval"] = next((a for a in approvals.list("pending")
+                payload["approval"] = next((_public_approval(core, a) for a in approvals.list("pending")
                                              if a.get("payload_ref") == payload["task"].get("id")), None)
             return ok(payload)
         except (AttributeError, ValueError) as exc:
@@ -293,7 +311,7 @@ def register(app: FastAPI, core, ok, err, locked, outbox) -> None:
             payload = {"task": _public(row)}
             approvals = getattr(core, "approvals", None)
             if approvals and isinstance(payload["task"], dict):
-                payload["approval"] = next((a for a in approvals.list("pending")
+                payload["approval"] = next((_public_approval(core, a) for a in approvals.list("pending")
                                              if a.get("payload_ref") == payload["task"].get("id")), None)
             return ok(payload)
         except KeyError as exc:
@@ -444,6 +462,7 @@ def register(app: FastAPI, core, ok, err, locked, outbox) -> None:
         if source:
             # M2 只有主动聊天候选；保留来源筛选契约，供后续 adapter 使用。
             items = [item for item in items if (item.get("requested_by") or {}).get("type") == source or source == "chat"]
+        items = [_public_approval(core, item) for item in items]
         return ok({"items": items, "unread": len(items), "sources": ["chat"]})
 
     @app.get("/api/v1/health")

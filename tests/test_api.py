@@ -67,3 +67,19 @@ def test_capture_m0_shape(client):
     item = {"source": {"type": "calendar"}, "timestamp": "2026-10-08T01:00:00Z", "content": "组会"}
     data = client.post("/api/v1/capture", json=[item], headers=H).json()["data"]
     assert data["accepted"] == 1 and data["items"][0]["id"].startswith("ctx_")
+
+
+def test_non_private_api_redacts_sensitive_memory(core):
+    core.store.set_setting("channel_private", "false")
+    with TestClient(create_app(core, background=False)) as c:
+        data = c.post("/api/v1/message", json={"text": "我对芝麻过敏"}, headers=H).json()["data"]
+        encoded = str(data)
+        assert "芝麻" not in encoded and "我对芝麻过敏" not in encoded
+        assert "原话" not in data["reply"]
+        mem = data["proposed"][0]
+        assert mem["title"] == "敏感内容，已隐藏" and mem["content"] is None and mem["redacted"] is True
+
+        inbox = c.get("/api/v1/inbox").json()["data"]["items"]
+        assert inbox and "芝麻" not in str(inbox[0])
+        listed = c.get("/api/v1/memories").json()["data"]["items"]
+        assert listed[0]["content"] is None and listed[0]["source_text"] is None

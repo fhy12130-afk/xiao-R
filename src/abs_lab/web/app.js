@@ -1,6 +1,6 @@
 // 入口：等 Core 就绪 → 侧栏 → 路由 → 轮询提醒和待处理数量 → 快捷键。
 import { get } from "./api.js";
-import { deliver } from "./delivery.js";
+import { deliver, requestNotificationPermission } from "./delivery.js";
 import { changed, emit, loadCounts, loadHealth, loadMemories, loadSettings, on, state } from "./store.js";
 import { add, btn, h, icon, seal } from "./ui.js";
 import * as chat from "./view-chat.js";
@@ -151,8 +151,8 @@ async function start() {
   poll();
   setInterval(poll, POLL_MS);
   document.addEventListener("visibilitychange", () => { if (!document.hidden) poll(); });
-  if (globalThis.__ABS_DESKTOP__ && "Notification" in window && Notification.permission === "default") {
-    Notification.requestPermission().catch(() => {});
+  if (globalThis.__ABS_DESKTOP__) {
+    requestNotificationPermission().catch(() => {});
   }
   emit("ready");
 }

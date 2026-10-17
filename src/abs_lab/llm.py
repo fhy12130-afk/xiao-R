@@ -60,9 +60,11 @@ def parse_json(raw: str | None) -> dict | None:
 
 class LLMClient:
     def __init__(self, base_url: str, api_key: str, model: str, timeout: float = 30.0,
-                 on_call: Callable[[str, str, int], None] | None = None):
+                 on_call: Callable[[str, str, int], None] | None = None,
+                 gateway=None, role: str = "fast"):
         self.base_url, self.api_key, self.model, self.timeout = base_url, api_key, model, timeout
         self.on_call = on_call or (lambda op, outcome, ms: None)
+        self.gateway, self.role = gateway, role
         self.last_error = ""
         # 兼容客户端仍暴露原 API，但原始 HTTP 统一委托给 M1 gateway。
         self._transport = make_http_transport(base_url, api_key)
@@ -72,6 +74,22 @@ class LLMClient:
         return self._transport(self._role, body)
 
     def _chat(self, system: str, user: str, json_mode: bool = False) -> tuple[str | None, str, int]:
+        if self.gateway is not None:
+            start = time.monotonic()
+            try:
+                result = self.gateway.complete(
+                    self.role,
+                    [{"role": "system", "content": system}, {"role": "user", "content": user}],
+                    json_mode=json_mode,
+                    # The legacy ABS_LLM_* client has one configured endpoint;
+                    # silently falling back to an unconfigured local role
+                    # would hide the real transport error.
+                    allow_fallback=False,
+                )
+                return result.content, result.outcome, result.elapsed_ms
+            except Exception as exc:
+                outcome = getattr(exc, "code", type(exc).__name__)
+                return None, str(outcome), int((time.monotonic() - start) * 1000)
         body = {"model": self.model, "temperature": 0.2,
                 "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
         if json_mode:

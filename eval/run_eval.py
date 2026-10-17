@@ -1,9 +1,10 @@
-"""评测：python eval/run_eval.py [cases|v01_holdout|holdout_v2] [--llm]
+"""评测：python eval/run_eval.py [cases|v01_holdout|holdout_v2|holdout_v3] [--llm]
 
 离线、确定性、可复现。打印指标和失败用例，结果写到 eval/last_report_<名字>.json。
 - cases.json：v0.1 的开发集（规则按它调过）。
 - v01_holdout.json：v0.1 的保留集。v0.2 按它的失败修过规则，所以现在也算开发集。
 - holdout_v2.json：v0.2 的独立保留集，由一个看不到代码的任务按产品说明写成，只跑一次、不为它改规则。
+- holdout_v3.json：只含输入的独立保留集；金标准在同目录的 holdout_v3_key.json，运行时仅由评测器合并，产品路径看不到。
 加 --only=extraction,answers 只跑指定部分（模型慢时分几次跑）。
 加 --llm 时按 ABS_LLM_* 接入模型（走产品里同一条路径，包括隐私检查和规则补漏），并统计调用次数、失败和耗时。
 """
@@ -24,12 +25,46 @@ sys.path.insert(0, str(ROOT / "eval"))
 import evalkit as kit  # noqa: E402
 
 
+def load_set(name: str) -> dict:
+    """Load a set and, for split holdouts, join gold labels inside the evaluator.
+
+    Keeping ``holdout_v3.json`` label-free makes it possible to hand the public
+    input file to an independent runner.  The application only receives the
+    text/query fields below; expected values are consumed by ``evalkit`` after
+    this merge and never enter the Core/model prompt.
+    """
+    path = ROOT / "eval" / f"{name}.json"
+    cases = json.loads(path.read_text(encoding="utf-8"))
+    gold_file = cases.get("gold_file")
+    if not gold_file:
+        return cases
+    gold_path = ROOT / "eval" / gold_file
+    gold = json.loads(gold_path.read_text(encoding="utf-8"))
+    if gold.get("set") != cases.get("set") or gold.get("now") != cases.get("now"):
+        raise ValueError(f"{name}: public/gold metadata mismatch")
+    for section in ("extraction", "time", "retrieval", "care"):
+        public_rows = cases.get(section, [])
+        gold_rows = {row["id"]: row for row in gold.get(section, [])}
+        if len(gold_rows) != len(gold.get(section, [])):
+            raise ValueError(f"{name}: duplicate gold id in {section}")
+        merged = []
+        for row in public_rows:
+            row_id = row.get("id")
+            if row_id not in gold_rows:
+                raise ValueError(f"{name}: missing gold row {section}/{row_id}")
+            merged.append({**row, **gold_rows[row_id]})
+        if len(merged) != len(gold_rows):
+            raise ValueError(f"{name}: public/gold row count mismatch in {section}")
+        cases[section] = merged
+    return cases
+
+
 def main() -> int:
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     use_llm = "--llm" in sys.argv
     only = next((a.split("=", 1)[1].split(",") for a in sys.argv[1:] if a.startswith("--only=")), None)
     name = args[0] if args else "cases"
-    cases = json.loads((ROOT / "eval" / f"{name}.json").read_text(encoding="utf-8"))
+    cases = load_set(name)
     if cases.get("seeds_from"):
         cases["seeds"] = json.loads((ROOT / "eval" / cases["seeds_from"]).read_text(encoding="utf-8"))["seeds"]
     now = datetime.fromisoformat(cases["now"])

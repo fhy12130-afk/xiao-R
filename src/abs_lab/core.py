@@ -29,13 +29,13 @@ from .vault import Vault
 try:  # M1 事件总线（开发源码下与已安装包都兼容）
     from core.events import EventBus
     from core.models.config import ModelConfig
-    from core.models.gateway import ModelGateway, Usage, UsageLedger
+    from core.models.gateway import ModelGateway, UsageLedger, make_http_transport
     from core.observability import Metrics
     from core.ingest import IngestService
     from core.plugins import GrantStore, PluginHost
     from core.tasks import TaskEngine, TaskStore, build_builtin_tools
 except Exception:  # pragma: no cover - 极简安装只包含 src/abs_lab 时的回退
-    EventBus = ModelConfig = ModelGateway = Usage = UsageLedger = Metrics = None
+    EventBus = ModelConfig = ModelGateway = UsageLedger = Metrics = make_http_transport = None
     IngestService = GrantStore = PluginHost = TaskEngine = TaskStore = build_builtin_tools = None
 
 try:
@@ -77,7 +77,7 @@ class Core:
         self.model_config = ModelConfig.from_env() if ModelConfig else None
         self.gateway = (ModelGateway(self.model_config, usage=UsageLedger(self.store.conn), audit=self._gateway_audit)
                         if ModelGateway else None)
-        self.memory = MemoryService(self.store, Vault(self.settings.vault_dir, self.clock), self.clock)
+        self.memory = MemoryService(self.store, Vault(self.settings.vault_dir, self.clock), self.clock, self.events)
         self.learning = LearningService(self.store, self.clock) if LearningService else None
         self.approvals = ApprovalService(self.store, self.clock, self.events, self.memory,
                                           on_resolved=self._approval_resolved)
@@ -101,7 +101,22 @@ class Core:
             "data.delete_all": lambda p: datatools.delete_all(self),
         })
         s = self.settings
-        self.llm = (LLMClient(s.llm_base_url, s.llm_api_key, s.llm_model, s.llm_timeout, on_call=self._llm_audit)
+        if self.gateway and s.llm_enabled:
+            # Keep the legacy ABS_LLM_* settings working while routing the
+            # call through the M1 gateway. New role-based settings continue
+            # to use the gateway's normal SecretStore transport.
+            fast = self.model_config.role("fast")
+            if not fast.base_url:
+                fast.base_url, fast.model = s.llm_base_url, s.llm_model
+                legacy_transport = make_http_transport(s.llm_base_url, s.llm_api_key)
+                gateway_transport = self.gateway._http_transport
+                self.gateway.transport = lambda cfg, body: (
+                    legacy_transport(cfg, body) if cfg.role == "fast" and cfg.base_url == s.llm_base_url
+                    else gateway_transport(cfg, body)
+                )
+        self.llm = (LLMClient(s.llm_base_url, s.llm_api_key, s.llm_model, s.llm_timeout,
+                              on_call=self._llm_audit,
+                              gateway=self.gateway if s.llm_enabled else None)
                     if s.llm_enabled else None)
         if self.learning:
             self.learning.attach_llm(self.llm)
@@ -159,11 +174,8 @@ class Core:
         if self.metrics:
             self.metrics.count("model.calls")
             self.metrics.observe("model.call_ms", ms / 1000)
-        # v0.2 的兼容客户端还没有 token usage 字段，至少把调用次数纳入
-        # M1 用量表；新代码通过 ModelGateway 会记录精确 token 和费用。
-        if self.gateway and Usage and self.model_config:
-            cfg = self.model_config.role("fast")
-            self.gateway.usage.record("fast", Usage(), cfg)
+        # ModelGateway now records token usage and cost for every model call;
+        # do not add a second zero-token compatibility row here.
 
     def _gateway_audit(self, row: dict) -> None:
         self.store.audit(to_iso(self.clock.now()), "gateway.call", None,
@@ -173,10 +185,18 @@ class Core:
             self.metrics.count("model.calls")
             self.metrics.observe("model.call_ms", float(row.get("ms", 0)) / 1000)
 
+    def _sync_gateway_privacy(self) -> None:
+        """Mirror the user's local sensitive-sharing switch into the fast role."""
+        if self.gateway and self.model_config and self.settings.llm_enabled:
+            cfg = self.model_config.role("fast")
+            if cfg.base_url == self.settings.llm_base_url:
+                cfg.allow_sensitive = self.share_sensitive
+
     def candidates(self, text: str) -> list:
         """抽取候选：允许发给云端时先用模型，再用规则补上模型漏掉的；模型失败就只用规则。"""
         now = self.clock.now()
         rule = extract(text, now)
+        self._sync_gateway_privacy()
         if not self.llm or is_question(text) or not cloud_ok(text, self.share_sensitive):
             return rule
         got = self.llm.extract(text, now)
@@ -203,6 +223,7 @@ class Core:
     def handle_message(self, text: str) -> Turn:
         with self.lock:
             text = (text or "").strip()
+            self._sync_gateway_privacy()
             if text and self.learning:
                 self.learning.record("active_time", {"hour": self.clock.local(self.clock.now()).hour, "active": 1},
                                      plugin_id="builtin.chat", ts=to_iso(self.clock.now()))

@@ -20,8 +20,16 @@ REDACTED = "[已删除]"
 
 
 class MemoryService:
-    def __init__(self, store: Store, vault: Vault, clock: Clock):
-        self.store, self.vault, self.clock = store, vault, clock
+    def __init__(self, store: Store, vault: Vault, clock: Clock, events=None):
+        self.store, self.vault, self.clock, self.events = store, vault, clock, events
+
+    def _changed(self, mem_id: str, action: str, *, sensitive: bool = False, status: str | None = None) -> None:
+        if not self.events:
+            return
+        payload = {"memory_id": mem_id, "action": action}
+        if status:
+            payload["status"] = status
+        self.events.publish("memory.changed", payload, sensitive=sensitive, source_id=mem_id)
 
     def _now(self) -> str:
         return to_iso(self.clock.now())
@@ -57,6 +65,7 @@ class MemoryService:
         mem = self.mirror(self.get(mid))
         self.store.audit(now, "memory.created", mid, status=status, kind=c.kind,
                          category=c.category, explicit=c.explicit)
+        self._changed(mid, "created", sensitive=mem.get("sensitivity") == "sensitive", status=status)
         return mem
 
     def mirror(self, mem: dict) -> dict:
@@ -92,6 +101,8 @@ class MemoryService:
                            (status, now, confirmed, mem["id"]))
         mem = self.mirror(self.get(mem["id"]))
         self.store.audit(now, event, mem["id"], status=status)
+        self._changed(mem["id"], event.removeprefix("memory."),
+                      sensitive=mem.get("sensitivity") == "sensitive", status=status)
         return mem
 
     def confirm(self, mem: dict) -> dict:
@@ -106,6 +117,7 @@ class MemoryService:
             self.store.execute("UPDATE context_items SET content = ?, structured_fields = '{}' WHERE id = ?",
                                (REDACTED, mem["source_context_id"]))
         self.store.audit(self._now(), "memory.rejected", mem["id"])
+        self._changed(mem["id"], "rejected", sensitive=mem.get("sensitivity") == "sensitive", status="rejected")
 
     def update(self, mem: dict, **fields: Any) -> dict:
         fields = {k: v for k, v in fields.items() if k in _EDITABLE}
@@ -116,6 +128,7 @@ class MemoryService:
                            (*fields.values(), self._now(), mem["id"]))
         mem = self.mirror(self.get(mem["id"]))
         self.store.audit(self._now(), "memory.updated", mem["id"], fields=sorted(fields))
+        self._changed(mem["id"], "updated", sensitive=mem.get("sensitivity") == "sensitive", status=mem.get("status"))
         return mem
 
     def delete(self, mem: dict) -> dict[str, Any]:
@@ -156,6 +169,7 @@ class MemoryService:
                    "traits_reviewed": traits_reviewed, "decisions_redacted": decisions,
                    "vault_file": had_file, "source_message_redacted": True}
         self.store.audit(self._now(), "memory.deleted", mid, **summary)
+        self._changed(mid, "deleted", sensitive=mem.get("sensitivity") == "sensitive", status="deleted")
         return summary
 
     def expire_pending(self, hours: int = 72) -> int:

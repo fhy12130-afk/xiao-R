@@ -30,6 +30,11 @@ const label = config.app?.windows?.[0]?.label;
 const capability = JSON.parse(await readFile(join(root, "src-tauri/capabilities/default.json"), "utf8"));
 if (!capability.windows?.includes(label)) throw new Error("capabilities/default.json must target the main window label");
 if (!capability.permissions?.includes("notification:default")) throw new Error("notifications need notification:default");
+if (config.app?.withGlobalTauri !== true) throw new Error("native notifications need withGlobalTauri enabled");
+const delivery = await readFile(join(root, "../src/abs_lab/web/delivery.js"), "utf8");
+if (!delivery.includes("globalThis.__TAURI__") || !delivery.includes("sendNotification")) {
+  throw new Error("desktop delivery must use the native notification API");
+}
 
 const main = await readFile(join(root, "src-tauri/src/main.rs"), "utf8");
 for (const marker of [

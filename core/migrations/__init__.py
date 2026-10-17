@@ -106,10 +106,28 @@ def _ensure_column(conn: sqlite3.Connection, table: str, column: str, definition
         conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
 
+def _execute_script(conn: sqlite3.Connection, script: str) -> None:
+    """Execute a schema script without sqlite3.executescript's implicit COMMIT.
+
+    ``executescript`` commits any open transaction before running, which made
+    a failed migration leave half of its DDL applied.  The migration runner
+    owns the transaction, so feed complete statements to ``execute`` instead.
+    """
+    statement = ""
+    for line in script.splitlines():
+        statement += line + "\n"
+        if sqlite3.complete_statement(statement):
+            if statement.strip():
+                conn.execute(statement)
+            statement = ""
+    if statement.strip():
+        conn.execute(statement)
+
+
 def _migration_1_base_schema(conn: sqlite3.Connection) -> None:
     """Materialise the v0.2 schema when opening a fresh M1 database."""
 
-    conn.executescript(
+    _execute_script(conn,
         """
         CREATE TABLE IF NOT EXISTS context_items (
           id TEXT PRIMARY KEY, modality TEXT NOT NULL, source_type TEXT NOT NULL,
@@ -171,7 +189,7 @@ def _migration_2_legacy_columns(conn: sqlite3.Connection) -> None:
 def _migration_3_m1_indexes(conn: sqlite3.Connection) -> None:
     """Indexes used by the M1 writer, backup checks, and inbox queries."""
 
-    conn.executescript(
+    _execute_script(conn,
         """
         CREATE INDEX IF NOT EXISTS idx_context_timestamp ON context_items(timestamp);
         CREATE INDEX IF NOT EXISTS idx_context_source ON context_items(source_type, source_name);
@@ -204,7 +222,7 @@ def _migration_4_m3_plugin_ingest(conn: sqlite3.Connection) -> None:
         ("memories", "expires_at", "TEXT"),
     ):
         _ensure_column(conn, table, column, definition)
-    conn.executescript(
+    _execute_script(conn,
         """
         DROP INDEX IF EXISTS idx_context_content_ref;
         CREATE UNIQUE INDEX IF NOT EXISTS idx_context_content_ref ON context_items(plugin_id, content_hash, source_ref);

@@ -23,10 +23,40 @@ export function deliver(item, onChatPage) {
   if (document.hidden || !document.hasFocus()) notify(item, m);
 }
 
+// Tauri 版通过插件发真正的 macOS/Windows 系统通知；普通浏览器继续用
+// Notification API。两条路径都只发送脱敏后的正文。
+function nativeNotifications() {
+  return globalThis.__TAURI__?.notification || null;
+}
+
+export async function requestNotificationPermission() {
+  const native = nativeNotifications();
+  if (native?.isPermissionGranted) {
+    try {
+      if (await native.isPermissionGranted()) return true;
+      return (await native.requestPermission?.()) === "granted";
+    } catch {
+      return false;
+    }
+  }
+  if (!("Notification" in window)) return false;
+  if (Notification.permission === "granted") return true;
+  if (Notification.permission !== "default") return false;
+  try { return (await Notification.requestPermission()) === "granted"; } catch { return false; }
+}
+
 // 系统通知可能出现在锁屏上：敏感提醒一律只写「有一条敏感提醒」。
 function notify(item, m) {
-  if (!("Notification" in window) || Notification.permission !== "granted") return;
   const body = item.sensitive ? "有一条敏感提醒" : item.memory_id ? (m?.title || item.body || "") : item.text.split("\n")[0];
+  const native = nativeNotifications();
+  if (native?.sendNotification) {
+    void requestNotificationPermission().then((granted) => {
+      if (granted) return native.sendNotification({ title: "后台秘书", body });
+      return null;
+    }).catch(() => {});
+    return;
+  }
+  if (!("Notification" in window) || Notification.permission !== "granted") return;
   try {
     new Notification("后台秘书", { body });
   } catch {

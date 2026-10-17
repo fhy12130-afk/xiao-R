@@ -6,12 +6,12 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import time
 import urllib.error
 import urllib.request
 import sqlite3
+from urllib.parse import urlparse
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterable, Iterator
@@ -151,7 +151,12 @@ class ModelGateway:
 
     @staticmethod
     def cloud_ok(text: str, role: RoleConfig) -> bool:
-        if role.role == "local" or role.allow_sensitive:
+        # A role named ``local`` is not necessarily local: it may point at a
+        # cloud relay.  Only an explicit sensitive opt-in or a loopback/local
+        # endpoint can receive health and secret content.
+        host = (urlparse(role.base_url).hostname or "").lower()
+        local_endpoint = host in {"localhost", "127.0.0.1", "::1"} or host.startswith("192.168.") or host.startswith("10.")
+        if role.allow_sensitive and (role.role != "local" or local_endpoint):
             return True
         if SECRET_RE.search(text):
             return False
@@ -165,7 +170,7 @@ class ModelGateway:
     def _http_transport(self, cfg: RoleConfig, body: dict[str, Any]) -> tuple[int | str, dict[str, Any] | None, str]:
         if not cfg.base_url:
             return "disabled", None, "base_url not configured"
-        key = self._api_key(cfg) or os.environ.get("ABS_GATEWAY_API_KEY", "")
+        key = self._api_key(cfg)
         req = urllib.request.Request(cfg.base_url.rstrip("/") + "/chat/completions", method="POST",
                                      data=json.dumps(body).encode(), headers={"Content-Type": "application/json",
                                      **({"Authorization": f"Bearer {key}"} if key else {})})
@@ -190,7 +195,10 @@ class ModelGateway:
     def _one(self, role: str, messages: list[dict[str, Any]], *, json_mode: bool = False,
              tools: list[dict[str, Any]] | None = None) -> GatewayResult:
         cfg = self.config.role(role)
-        prompt_text = "\n".join(str(m.get("content", "")) for m in messages)
+        # Privacy checks apply to user-provided content, not the system
+        # prompt, which necessarily contains examples and sensitive category
+        # words such as “医院” and “密码”.
+        prompt_text = "\n".join(str(m.get("content", "")) for m in messages if m.get("role") == "user")
         if not self.cloud_ok(prompt_text, cfg):
             raise PrivacyBlocked(role)
         body: dict[str, Any] = {"model": cfg.model, "messages": messages, "max_tokens": cfg.max_tokens, "temperature": 0.2}

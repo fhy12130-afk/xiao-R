@@ -75,7 +75,12 @@ class EventBus:
     def replay(self, since: str | int | None = None, *, private: bool = False, limit: int = 500) -> list[dict[str, Any]]:
         with self.lock:
             if since is None or since == "":
-                rows = self.conn.execute("SELECT * FROM event_log ORDER BY seq LIMIT ?", (limit,)).fetchall()
+                # New clients need the newest events; replaying the oldest
+                # rows makes the live UI look stale once the log grows.
+                rows = self.conn.execute(
+                    "SELECT * FROM (SELECT * FROM event_log ORDER BY seq DESC LIMIT ?) ORDER BY seq",
+                    (limit,),
+                ).fetchall()
             else:
                 value = str(since)
                 if value.isdigit():

@@ -13,12 +13,24 @@ _MODE = {"quiet": "安静", "standard": "标准", "active": "积极"}
 
 
 def _core(args) -> Core:
+    settings = _settings(args)
+    return Core(settings)
+
+
+def _settings(args) -> Settings:
+    """Build settings without opening the database.
+
+    Restore must use this path before constructing ``Core``.  ``Core`` opens
+    a live SQLite connection (and its task-store connection); replacing the
+    database file while those connections are open lets a later write land in
+    the old inode and silently overwrite the restored backup.
+    """
     settings = Settings()
     if args.data_dir:
         settings.data_dir = Path(args.data_dir).expanduser()
     if args.offline:
         settings.offline = True
-    return Core(settings)
+    return settings
 
 
 def _print_reminders(items: list[dict]) -> None:
@@ -156,15 +168,20 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print("已删除" if store.delete(args.name) else "不存在")
         return 0
+    # A restore is deliberately handled before Core opens any SQLite
+    # connection.  See _settings() for why constructing Core first loses
+    # writes after the atomic file replacement.
+    if args.cmd == "restore":
+        from core.migrations.manager import restore_database
+        settings = _settings(args)
+        restore_database(args.path, settings.db_path)
+        print(f"已恢复并校验：{settings.db_path}")
+        return 0
+
     core = _core(args)
     if args.cmd == "backup":
         from core.migrations.manager import backup_database
         print(backup_database(core.settings.db_path, args.path))
-        return 0
-    if args.cmd == "restore":
-        from core.migrations.manager import restore_database
-        restore_database(args.path, core.settings.db_path)
-        print(f"已恢复并校验：{core.settings.db_path}")
         return 0
     if args.cmd == "diagnose":
         from core.observability import create_diagnostic_bundle, health_snapshot

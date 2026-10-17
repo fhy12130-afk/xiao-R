@@ -120,10 +120,19 @@ def create_app(core: Core | None = None, background: bool = True) -> FastAPI:
     @app.websocket("/api/v1/events")
     async def events_socket(websocket: WebSocket):
         """事件实时通道：先补发 since 之后的事件，再推送新事件和心跳。"""
-        if token and websocket.headers.get("authorization") != f"Bearer {token}":
+        origin = websocket.headers.get("origin", "")
+        allowed_origins = {
+            "tauri://localhost", "http://tauri.localhost", "https://tauri.localhost",
+            "http://127.0.0.1:8765", "http://localhost:8765",
+        }
+        supplied_token = websocket.headers.get("authorization") or websocket.query_params.get("token")
+        if token and supplied_token not in (f"Bearer {token}", token):
             await websocket.close(code=4401)
             return
-        if not websocket.headers.get("x-abs-client"):
+        # Browser WebSocket cannot set X-ABS-Client. Same-origin local clients
+        # are authenticated by Origin; non-browser callers can keep using the
+        # explicit header. Never accept a cross-site handshake without it.
+        if not websocket.headers.get("x-abs-client") and origin not in allowed_origins:
             await websocket.close(code=4403)
             return
         await websocket.accept()
@@ -200,9 +209,7 @@ def create_app(core: Core | None = None, background: bool = True) -> FastAPI:
                                                     if item.get("payload_ref") == task_data.get("id")), None)
                 else:
                     turn = core.handle_message(text)
-                    payload = {"reply": turn.reply, "reply_plain": turn.reply_plain, "proposed": turn.proposed,
-                               "saved": turn.saved, "suggestions": turn.suggestions,
-                               "reminders": turn.reminders, "sources": turn.sources}
+                    payload = routes_memory.public_turn(core, turn)
         except Exception as exc:
             return err("MESSAGE_FAILED", str(exc), 500)
         async def stream():

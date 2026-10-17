@@ -1,0 +1,816 @@
+{
+  "schema": "abs-holdout-v3-gold-1",
+  "set": "holdout_v3",
+  "now": "2026-10-17T20:00:00+08:00",
+  "extraction": [
+    {
+      "id": "E01",
+      "kind": "commitment",
+      "category": "i_promised",
+      "who": "小周",
+      "due": "2026-10-21",
+      "sensitive": false
+    },
+    {
+      "id": "E02",
+      "kind": "commitment",
+      "category": "i_promised",
+      "who": "阿琴",
+      "due": "2026-10-19",
+      "sensitive": false
+    },
+    {
+      "id": "E03",
+      "kind": "commitment",
+      "category": "i_promised",
+      "who": "小叶",
+      "due": "2026-10-17",
+      "sensitive": false
+    },
+    {
+      "id": "E04",
+      "kind": "commitment",
+      "category": "i_promised",
+      "who": "顾老师",
+      "due": "2026-10-31",
+      "sensitive": false
+    },
+    {
+      "id": "E05",
+      "kind": "commitment",
+      "category": "i_promised",
+      "sensitive": false
+    },
+    {
+      "id": "E06",
+      "kind": "commitment",
+      "category": "entrusted",
+      "who": "导师",
+      "due": "2026-10-31",
+      "sensitive": false
+    },
+    {
+      "id": "E07",
+      "kind": "commitment",
+      "category": "entrusted",
+      "who": "小赵",
+      "due": "2026-10-23",
+      "sensitive": true
+    },
+    {
+      "id": "E08",
+      "kind": "commitment",
+      "category": "entrusted",
+      "who": "领导",
+      "due": "2026-10-18",
+      "sensitive": false
+    },
+    {
+      "id": "E09",
+      "kind": "commitment",
+      "category": "entrusted",
+      "who": "表哥",
+      "sensitive": false
+    },
+    {
+      "id": "E10",
+      "kind": "commitment",
+      "category": "entrusted",
+      "who": "师姐",
+      "due": "2026-10-22",
+      "sensitive": false
+    },
+    {
+      "id": "E11",
+      "kind": "commitment",
+      "category": "appointment",
+      "who": "林老师",
+      "due": "2026-10-21",
+      "sensitive": false
+    },
+    {
+      "id": "E12",
+      "kind": "commitment",
+      "category": "appointment",
+      "who": "小唐",
+      "due": "2026-10-20",
+      "sensitive": false
+    },
+    {
+      "id": "E13",
+      "kind": "commitment",
+      "category": "appointment",
+      "who": "阿宁",
+      "due": "2026-10-24",
+      "sensitive": false
+    },
+    {
+      "id": "E14",
+      "kind": "commitment",
+      "category": "appointment",
+      "due": "2026-10-31",
+      "sensitive": true
+    },
+    {
+      "id": "E15",
+      "kind": "commitment",
+      "category": "appointment",
+      "due": "2026-11-05",
+      "sensitive": false
+    },
+    {
+      "id": "E16",
+      "kind": "commitment",
+      "category": "todo",
+      "due": "2026-10-31",
+      "sensitive": false
+    },
+    {
+      "id": "E17",
+      "kind": "commitment",
+      "category": "todo",
+      "due": "2026-10-24",
+      "sensitive": false
+    },
+    {
+      "id": "E18",
+      "kind": "commitment",
+      "category": "todo",
+      "due": "2026-10-23",
+      "sensitive": false
+    },
+    {
+      "id": "E19",
+      "kind": "commitment",
+      "category": "todo",
+      "due": "2026-10-18",
+      "sensitive": false
+    },
+    {
+      "id": "E20",
+      "kind": "commitment",
+      "category": "todo",
+      "sensitive": false
+    },
+    {
+      "id": "E21",
+      "kind": "commitment",
+      "category": "reminder",
+      "due": "2026-10-18",
+      "recurrence": "daily",
+      "sensitive": false
+    },
+    {
+      "id": "E22",
+      "kind": "commitment",
+      "category": "reminder",
+      "due": "2026-10-22",
+      "recurrence": "weekly",
+      "sensitive": false
+    },
+    {
+      "id": "E23",
+      "kind": "commitment",
+      "category": "reminder",
+      "due": "2026-10-19",
+      "recurrence": "weekdays",
+      "sensitive": false
+    },
+    {
+      "id": "E24",
+      "kind": "commitment",
+      "category": "reminder",
+      "due": "2026-10-18",
+      "sensitive": false
+    },
+    {
+      "id": "E25",
+      "kind": "preference",
+      "category": "allergy",
+      "sensitive": true
+    },
+    {
+      "id": "E26",
+      "kind": "preference",
+      "category": "diet",
+      "sensitive": false
+    },
+    {
+      "id": "E27",
+      "kind": "preference",
+      "category": "allergy",
+      "sensitive": true
+    },
+    {
+      "id": "E28",
+      "kind": "preference",
+      "category": "allergy",
+      "sensitive": true
+    },
+    {
+      "id": "E29",
+      "kind": "preference",
+      "category": "diet",
+      "sensitive": false
+    },
+    {
+      "id": "E30",
+      "kind": "preference",
+      "category": "diet",
+      "sensitive": false
+    },
+    {
+      "id": "E31",
+      "kind": "preference",
+      "category": "diet",
+      "sensitive": false
+    },
+    {
+      "id": "E32",
+      "kind": "preference",
+      "category": "diet",
+      "sensitive": false
+    },
+    {
+      "id": "E33",
+      "kind": "preference",
+      "category": "like",
+      "sensitive": false
+    },
+    {
+      "id": "E34",
+      "kind": "preference",
+      "category": "like",
+      "sensitive": false
+    },
+    {
+      "id": "E35",
+      "kind": "preference",
+      "category": "like",
+      "sensitive": false
+    },
+    {
+      "id": "E36",
+      "kind": "preference",
+      "category": "dislike",
+      "sensitive": false
+    },
+    {
+      "id": "E37",
+      "kind": "preference",
+      "category": "dislike",
+      "sensitive": false
+    },
+    {
+      "id": "E38",
+      "kind": "preference",
+      "category": "dislike",
+      "sensitive": false
+    },
+    {
+      "id": "E39",
+      "kind": "preference",
+      "category": "habit",
+      "sensitive": false
+    },
+    {
+      "id": "E40",
+      "kind": "preference",
+      "category": "habit",
+      "sensitive": false
+    },
+    {
+      "id": "E41",
+      "kind": "preference",
+      "category": "communication",
+      "sensitive": false
+    },
+    {
+      "id": "E42",
+      "kind": "preference",
+      "category": "communication",
+      "sensitive": false
+    },
+    {
+      "id": "E43",
+      "kind": "fact",
+      "category": "person_date",
+      "who": "妹妹",
+      "due": "2026-11-04",
+      "sensitive": false
+    },
+    {
+      "id": "E44",
+      "kind": "fact",
+      "category": "person_date",
+      "who": "爷爷",
+      "due": "2026-12-02",
+      "sensitive": false
+    },
+    {
+      "id": "E45",
+      "kind": "fact",
+      "category": "note",
+      "sensitive": false
+    },
+    {
+      "id": "E46",
+      "kind": "fact",
+      "category": "note",
+      "sensitive": false
+    },
+    {
+      "id": "E47",
+      "kind": "fact",
+      "category": "person_pref",
+      "who": "弟弟",
+      "sensitive": false
+    },
+    {
+      "id": "E48",
+      "kind": "fact",
+      "category": "person_pref",
+      "who": "小冉",
+      "sensitive": false
+    },
+    {
+      "id": "E49",
+      "kind": "fact",
+      "category": "person_info",
+      "who": "周朗",
+      "sensitive": false
+    },
+    {
+      "id": "E50",
+      "kind": "fact",
+      "category": "person_info",
+      "who": "方宁",
+      "sensitive": false
+    },
+    {
+      "id": "E51",
+      "items": [
+        {
+          "kind": "commitment",
+          "category": "i_promised",
+          "who": "小季"
+        },
+        {
+          "kind": "commitment",
+          "category": "appointment"
+        }
+      ]
+    },
+    {
+      "id": "E52",
+      "items": [
+        {
+          "kind": "fact",
+          "category": "person_pref",
+          "who": "妈妈"
+        },
+        {
+          "kind": "fact",
+          "category": "person_pref",
+          "who": "爸爸"
+        }
+      ]
+    },
+    {
+      "id": "E53",
+      "items": [
+        {
+          "kind": "commitment",
+          "category": "entrusted",
+          "who": "老板"
+        },
+        {
+          "kind": "commitment",
+          "category": "appointment"
+        }
+      ]
+    },
+    {
+      "id": "E54",
+      "items": [
+        {
+          "kind": "preference",
+          "category": "like"
+        },
+        {
+          "kind": "preference",
+          "category": "diet"
+        }
+      ]
+    },
+    {
+      "id": "E55",
+      "items": [
+        {
+          "kind": "commitment",
+          "category": "reminder"
+        },
+        {
+          "kind": "commitment",
+          "category": "todo"
+        }
+      ]
+    },
+    {
+      "id": "E56",
+      "items": [
+        {
+          "kind": "preference",
+          "category": "allergy"
+        },
+        {
+          "kind": "fact",
+          "category": "person_info",
+          "who": "小何"
+        }
+      ]
+    },
+    {
+      "id": "E57",
+      "none": true
+    },
+    {
+      "id": "E58",
+      "none": true
+    },
+    {
+      "id": "E59",
+      "none": true
+    },
+    {
+      "id": "E60",
+      "none": true
+    }
+  ],
+  "time": [
+    {
+      "id": "T01",
+      "expect": "2026-10-19 10:00"
+    },
+    {
+      "id": "T02",
+      "expect": "2026-10-20 16:00"
+    },
+    {
+      "id": "T03",
+      "expect": "2026-10-30 20:00"
+    },
+    {
+      "id": "T04",
+      "expect": "2026-10-18 09:00"
+    },
+    {
+      "id": "T05",
+      "expect": "2026-10-31 23:59"
+    },
+    {
+      "id": "T06",
+      "expect": "2026-11-12 09:00"
+    },
+    {
+      "id": "T07",
+      "expect": "2026-10-17 23:00"
+    },
+    {
+      "id": "T08",
+      "expect": "2026-10-17 20:30"
+    },
+    {
+      "id": "T09",
+      "expect": "2026-10-19 13:00"
+    },
+    {
+      "id": "T10",
+      "expect": "2026-10-18 07:00"
+    },
+    {
+      "id": "T11",
+      "expect": "2026-10-17 22:30"
+    },
+    {
+      "id": "T12",
+      "expect": "2026-10-18 15:00"
+    },
+    {
+      "id": "T13",
+      "expect": "2026-11-08 09:00"
+    },
+    {
+      "id": "T14",
+      "expect": "2026-11-04 20:00"
+    },
+    {
+      "id": "T15",
+      "expect": "2027-01-06 09:00"
+    },
+    {
+      "id": "T16",
+      "expect": "2026-10-22 12:00"
+    },
+    {
+      "id": "T17",
+      "expect": "2026-10-24 14:00"
+    },
+    {
+      "id": "T18",
+      "expect": "2026-10-18 17:30"
+    },
+    {
+      "id": "T19",
+      "expect": "2026-10-17 21:30"
+    },
+    {
+      "id": "T20",
+      "expect": "2026-10-18 09:00"
+    },
+    {
+      "id": "T21",
+      "expect": "2026-10-18 08:30"
+    },
+    {
+      "id": "T22",
+      "expect": "2026-10-20 09:00"
+    },
+    {
+      "id": "T23",
+      "expect": "2026-10-21 18:00"
+    },
+    {
+      "id": "T24",
+      "expect": "2026-10-19 08:30"
+    },
+    {
+      "id": "T25",
+      "expect": null
+    },
+    {
+      "id": "T26",
+      "expect": null
+    },
+    {
+      "id": "T27",
+      "expect": null
+    },
+    {
+      "id": "T28",
+      "expect": null
+    },
+    {
+      "id": "T29",
+      "expect": null
+    },
+    {
+      "id": "T30",
+      "expect": null
+    }
+  ],
+  "retrieval": [
+    {
+      "id": "R01",
+      "expect": "V1"
+    },
+    {
+      "id": "R02",
+      "expect": "V3"
+    },
+    {
+      "id": "R03",
+      "expect": "V4"
+    },
+    {
+      "id": "R04",
+      "expect": "V5"
+    },
+    {
+      "id": "R05",
+      "expect": "V6"
+    },
+    {
+      "id": "R06",
+      "expect": "V7"
+    },
+    {
+      "id": "R07",
+      "expect": "V8"
+    },
+    {
+      "id": "R08",
+      "expect": "V9"
+    },
+    {
+      "id": "R09",
+      "expect": "V10"
+    },
+    {
+      "id": "R10",
+      "expect": "V11"
+    },
+    {
+      "id": "R11",
+      "expect": "V12"
+    },
+    {
+      "id": "R12",
+      "expect": "V13"
+    },
+    {
+      "id": "R13",
+      "expect": "V14"
+    },
+    {
+      "id": "R14",
+      "expect": null
+    },
+    {
+      "id": "R15",
+      "expect": null
+    },
+    {
+      "id": "R16",
+      "expect": null
+    },
+    {
+      "id": "R17",
+      "expect": null
+    },
+    {
+      "id": "R18",
+      "expect": null
+    },
+    {
+      "id": "R19",
+      "expect": null
+    },
+    {
+      "id": "R20",
+      "expect": null
+    },
+    {
+      "id": "R21",
+      "expect": null
+    },
+    {
+      "id": "R22",
+      "expect": null
+    },
+    {
+      "id": "R23",
+      "expect": null
+    },
+    {
+      "id": "R24",
+      "expect": null
+    },
+    {
+      "id": "R25",
+      "expect": null
+    },
+    {
+      "id": "R26",
+      "expect": null
+    },
+    {
+      "id": "R27",
+      "expect": null
+    },
+    {
+      "id": "R28",
+      "expect": "V1"
+    },
+    {
+      "id": "R29",
+      "expect": "V3"
+    },
+    {
+      "id": "R30",
+      "expect": "V6"
+    }
+  ],
+  "care": [
+    {
+      "id": "C01",
+      "expect": "V1"
+    },
+    {
+      "id": "C02",
+      "expect": "V10"
+    },
+    {
+      "id": "C03",
+      "expect": "V6"
+    },
+    {
+      "id": "C04",
+      "expect": "V14"
+    },
+    {
+      "id": "C05",
+      "expect": "V5"
+    },
+    {
+      "id": "C06",
+      "expect": "V3"
+    },
+    {
+      "id": "C07",
+      "expect": null
+    },
+    {
+      "id": "C08",
+      "expect": "V11"
+    },
+    {
+      "id": "C09",
+      "expect": null
+    },
+    {
+      "id": "C10",
+      "expect": "V8"
+    },
+    {
+      "id": "C11",
+      "expect": "V6"
+    },
+    {
+      "id": "C12",
+      "expect": "V14"
+    },
+    {
+      "id": "C13",
+      "expect": "V10"
+    },
+    {
+      "id": "C14",
+      "expect": null
+    },
+    {
+      "id": "C15",
+      "expect": null
+    },
+    {
+      "id": "C16",
+      "expect": null
+    },
+    {
+      "id": "C17",
+      "expect": "V5"
+    },
+    {
+      "id": "C18",
+      "expect": null
+    },
+    {
+      "id": "C19",
+      "expect": null
+    },
+    {
+      "id": "C20",
+      "expect": null
+    },
+    {
+      "id": "C21",
+      "expect": null
+    },
+    {
+      "id": "C22",
+      "expect": null
+    },
+    {
+      "id": "C23",
+      "expect": null
+    },
+    {
+      "id": "C24",
+      "expect": null
+    },
+    {
+      "id": "C25",
+      "expect": null
+    },
+    {
+      "id": "C26",
+      "expect": "V3"
+    },
+    {
+      "id": "C27",
+      "expect": "V14"
+    },
+    {
+      "id": "C28",
+      "expect": null
+    },
+    {
+      "id": "C29",
+      "expect": "V8"
+    },
+    {
+      "id": "C30",
+      "expect": null
+    }
+  ]
+}
