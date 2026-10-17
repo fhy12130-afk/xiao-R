@@ -5,6 +5,11 @@ on:
   push:
     branches: [main]
 
+# gitleaks lists the PR's commits through the API on pull_request events.
+permissions:
+  contents: read
+  pull-requests: read
+
 jobs:
   quality:
     runs-on: ubuntu-latest
