@@ -1,0 +1,7 @@
+[Unit]
+Description=Sync shared AI memory repo with local hub
+
+[Service]
+Type=oneshot
+ExecStart=/home/fhy/opt/bin/mem-sync sync --quiet
+TimeoutStartSec=40

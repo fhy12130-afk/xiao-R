@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""audit-gemini：用 Gemini（经 agy-task 统一底座）做只读盲审。
+
+保持原有命令行与输出格式 100% 兼容，底层复用 ~/opt/bin/agy-task 的全局串行锁、
+429 自动冷却、用量审计与只读沙箱护栏。
+"""
+import json, os, subprocess, sys
+
+AGY_TASK = os.path.expanduser("~/opt/bin/agy-task")
+MODEL = os.environ.get("AUDIT_GEMINI_MODEL", "gemini-4-neon-high")
+TIMEOUT = int(os.environ.get("AUDIT_GEMINI_TIMEOUT", "1200"))
+
+SCHEMA = {
+    "type": "object",
+    "properties": {
+        "verdict": {"type": "string", "enum": ["pass", "warn", "block"]},
+        "answer": {"type": "string", "enum": ["yes", "no", "inconclusive", "n/a"]},
+        "confidence": {"type": "string", "enum": ["low", "medium", "high"]},
+        "issues": {"type": "array", "items": {"type": "object", "properties": {
+            "severity": {"type": "string", "enum": ["info", "warn", "block"]},
+            "what": {"type": "string"}, "evidence": {"type": "string"}},
+            "required": ["severity", "what", "evidence"]}},
+        "evidence_used": {"type": "array", "items": {"type": "string"}},
+        "summary": {"type": "string"},
+    },
+    "required": ["verdict", "answer", "confidence", "issues", "evidence_used", "summary"],
+}
+
+PREAMBLE = """你是独立审计员（Gemini），和执行方（Codex）、验证方（Claude）不是同一家模型，职责是挑错，不是附和。
+规则：
+1. 只依据本目录 evidence/ 下的原始文件（以及题目里列出的其他只读路径）下判断；不要猜，没有证据就写 inconclusive。
+2. 你看不到执行方的结论，这是故意的（盲审）。请独立回答题目里的问题，answer 只能是 yes / no / inconclusive / n/a。
+3. 重点查：数据泄漏（测试集混进训练/调参）、种子数不够（<2 个种子只能算初步）、和基线（B_zero 或题目指定的基线）比没比、
+   差异是不是在噪声内、参数和实验名对不上、代码改动会不会悄悄改变口径或默认值。
+4. verdict 只评价「证据与方法论是否足以得出可信答案」：pass = 证据充分可靠（哪怕 answer 是 no/不采纳，只要证据无误就填 pass）；warn = 有小瑕疵但不影响 answer；block = 仅当存在数据泄漏、口径算错、缺关键证据导致不能定案时填 block。
+5. issues 每条写清楚依据（文件名 + 关键数字或代码行）。全部用中文。不要修改任何文件。
+"""
+
+
+def write_json(path, obj):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+
+
+def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "--status":
+        return subprocess.run([AGY_TASK, "--status"]).returncode
+    if len(sys.argv) < 2:
+        print("用法：audit-gemini <复核目录> | --status")
+        return 2
+    rdir = os.path.abspath(sys.argv[1])
+    task = os.path.join(rdir, "gemini_task.md")
+    out = os.path.join(rdir, "gemini.json")
+    if not os.path.exists(task):
+        write_json(out, {"verdict": "unavailable", "reason": "缺 gemini_task.md"})
+        return 1
+
+    schema_path = os.path.join(rdir, ".gemini_schema.json")
+    write_json(schema_path, SCHEMA)
+    prompt = PREAMBLE + "\n---\n" + open(task, encoding="utf-8").read()
+    cmd = [AGY_TASK, "--name", "audit-gemini", "--tier", "deep", "--model", MODEL,
+           "--cwd", rdir, "--schema", schema_path, "--timeout", str(TIMEOUT),
+           "--raw-log", os.path.join(rdir, "gemini_raw.log")]
+    extra = os.path.join(rdir, "gemini_dirs.txt")
+    if os.path.exists(extra):
+        for d in open(extra):
+            d = d.strip()
+            if d and os.path.isdir(d):
+                cmd += ["--add-dir", d]
+
+    p = subprocess.run(cmd, input=prompt, capture_output=True, text=True)
+    env = None
+    try:
+        env = json.loads(p.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        pass
+    if not env or not env.get("ok") or not isinstance(env.get("data"), dict):
+        reason = (env or {}).get("error") or p.stderr.strip()[-300:] or "agy-task 执行失败"
+        write_json(out, {"verdict": "unavailable", "reason": reason, "model": MODEL})
+        return 0
+    res = dict(env["data"])
+    res.update(model=env.get("model", MODEL), seconds=env.get("seconds"),
+               conversation_id=env.get("conversation_id"), usage=env.get("usage"))
+    write_json(out, res)
+    print(json.dumps({"verdict": res.get("verdict"), "answer": res.get("answer")}, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

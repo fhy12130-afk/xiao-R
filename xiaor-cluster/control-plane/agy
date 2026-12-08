@@ -1,0 +1,21 @@
+#!/bin/sh
+# 2026-12-02 用户要求 Gemini（agy）固定走代理：本机 Clash verge-mihomo 7890；tailnet、局域网、本机直连
+export HTTPS_PROXY=http://127.0.0.1:7890 HTTP_PROXY=http://127.0.0.1:7890 https_proxy=http://127.0.0.1:7890 http_proxy=http://127.0.0.1:7890 ALL_PROXY=http://127.0.0.1:7890
+export NO_PROXY=127.0.0.1,localhost,100.64.0.0/10,192.168.0.0/16,10.0.0.0/8 no_proxy=127.0.0.1,localhost,100.64.0.0/10,192.168.0.0/16,10.0.0.0/8
+AGY_BIN="$HOME/opt/agy/agy"
+if [ "$(id -gn)" != codexnet ]; then
+  if [ -n "$AGY_PROMPT_FILE" ] && [ -f "$AGY_PROMPT_FILE" ]; then
+    CMD="exec $AGY_BIN -p \"\$(cat \"\$AGY_PROMPT_FILE\")\""
+  else
+    CMD="exec $AGY_BIN"
+  fi
+  for a in "$@"; do
+    q=$(printf "%s" "$a" | sed "s/'/'\\\\''/g")
+    CMD="$CMD '$q'"
+  done
+  exec sg codexnet -c "$CMD"
+fi
+if [ -n "$AGY_PROMPT_FILE" ] && [ -f "$AGY_PROMPT_FILE" ]; then
+  exec "$AGY_BIN" -p "$(cat "$AGY_PROMPT_FILE")" "$@"
+fi
+exec "$AGY_BIN" "$@"

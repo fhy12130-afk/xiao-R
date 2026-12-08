@@ -1,0 +1,40 @@
+#!/bin/bash
+# 2026-11-15 新建一个 worker：独立工作树 + 独立分支 + 独立上下文目录 + 信箱
+#   wnew <名字> <claude|codex> [基础分支 main]
+set -euo pipefail
+B=${AGENTS:-/data/agents}; R=$B/repo
+name=${1:?用法: wnew <名字> <claude|codex> [base]}; kind=${2:-claude}; base=${3:-main}
+w=$B/workers/$name
+[ -d "$w" ] && { echo "$name 已存在"; exit 1; }
+mkdir -p "$w"/{mailbox/inbox,mailbox/read,ctx,logs}
+git -C "$R" worktree add -q -B "$name" "$w/tree" "$base"
+ln -s "$R/.git" "$w/.gitref" 2>/dev/null || true
+cat > "$w/worker.env" <<E
+# worker: $name ($kind)
+export WORKER_NAME=$name
+export AGENTS=$B
+export PATH=\$HOME/opt/bin:\$HOME/opt/node/bin:\$HOME/.npm-global/bin:\$PATH
+E
+if [ "$kind" = codex ]; then
+  mkdir -p "$w/ctx/codex"; cp ~/.codex/config.toml "$w/ctx/codex/config.toml"
+  sed -i "s#^base_url = .*#base_url = \"https://aaaapishop.fun/v1\"#" "$w/ctx/codex/config.toml"
+  printf "export CODEX_HOME=%s/ctx/codex\n" "$w" >> "$w/worker.env"
+else
+  mkdir -p "$w/ctx/claude"
+  python3 - "$w" <<PY
+import json,sys
+src=json.load(open("/home/fhy/.claude/settings.json"))
+json.dump(src,open(sys.argv[1]+"/ctx/claude/settings.json","w"),indent=2)
+PY
+  printf "export CLAUDE_CONFIG_DIR=%s/ctx/claude\n" "$w" >> "$w/worker.env"
+  if [ ! -f "$w/ctx/claude/CLAUDE.md" ]; then
+    printf "# %s 的规矩\n\n- 只改 %s/tree 里的文件。\n- 提交到分支 %s，不要碰 main，不要合并。\n- 需要别的 worker 配合时用 wmsg send，不要改对方的文件。\n" "$name" "$w" "$name" > "$w/ctx/claude/CLAUDE.md"
+    cat /home/fhy/opt/bin/worker-base-rules.md >> "$w/ctx/claude/CLAUDE.md"
+  fi
+fi
+chmod 600 "$w/worker.env" "$w/ctx/"*/settings.json "$w/ctx/"*config.toml 2>/dev/null || true
+echo "worker $name [$kind] ready"
+echo "  tree:   $w/tree  (branch $name)"
+echo "  ctx:    $w/ctx   (独立的记忆/会话)"
+echo "  inbox:  $w/mailbox/inbox"
+echo "  use:    source $w/worker.env"

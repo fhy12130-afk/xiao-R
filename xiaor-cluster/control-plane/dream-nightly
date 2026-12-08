@@ -1,0 +1,428 @@
+#!/usr/bin/env python3
+"""dream-nightly：Always-on 夜间归并（Dreaming）+ 每日卫生员（Housekeeping / Janitor）模块。
+
+2026-12-02 建立，2026-12-03 扩展每日残渣清理与过时资产只读巡检。每天 04:00 由 crontab 运行。
+设计原则：
+  - 确定性安全清理（Python 白名单，绝不碰科研数据/代码/计费实例）：
+      1. 超过 2h 且无 agy-task 锁持有的孤儿 agy 进程
+      2. /tmp 下超过 24h 的工作流临时目录/文件（agy_p_*/ov-*/dream-*/raudit-*/rinbox-*）
+      3. router/core/state 下超过 24h 且无进程持有的空 .lock
+      4. workers/*/sched/*.lock 超过 4h 且无活 job 进程的真死锁
+      5. 超大看板旧流水移动归档至 /data/agents/board/archive/（保留头部总表 + 最近 80 行）
+      6. /data/agents/jobs/ 下超过 14 天且已结束（含 exit）的旧 job 打包归档至 /data/agents/jobs_archive/
+      7. ml-train/sched/review/ 下已结案（approved/rejected）超过 7 天的目录移入 sched/review/archive/
+  - 只读过时资产巡检 + 记忆归并（Gemini agy-task deep，只写建议不擅删）：
+      生成/更新 DAILY-DIGEST.md、OPEN-DECISIONS.md、CLEANUP-SUGGESTIONS.md。
+"""
+import argparse, fcntl, glob, json, os, re, shutil, signal, sqlite3, subprocess, sys, tarfile, tempfile, time
+
+BOARD = "/data/agents/board"
+ARCHIVE = f"{BOARD}/archive"
+JOBS_DIR = "/data/agents/jobs"
+JOBS_ARCHIVE = "/data/agents/jobs_archive"
+WORKERS_DIR = "/data/agents/workers"
+ROUTER_STATE = "/data/agents/router/core/state"
+ROUTER_DB = f"{ROUTER_STATE}/router.sqlite"
+REVIEW_DIR = f"{WORKERS_DIR}/ml-train/sched/review"
+AGY_TASK = os.path.expanduser("~/opt/bin/agy-task")
+AGY_LOCK = os.path.expanduser("~/.local/state/agy-task/.lock")
+
+KEEP_TAIL = 80
+SIZE_THRESHOLD = 150 * 1024
+LINE_THRESHOLD = 260
+JOB_ARCHIVE_DAYS = 14
+REVIEW_ARCHIVE_DAYS = 7
+
+SCHEMA = {
+    "type": "object",
+    "properties": {
+        "date": {"type": "string"},
+        "daily_entry_md": {"type": "string"},
+        "open_decisions_md": {"type": "string"},
+        "cleanup_suggestions_md": {"type": "string"},
+        "stale_alerts": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["date", "daily_entry_md", "open_decisions_md", "cleanup_suggestions_md", "stale_alerts"],
+}
+
+
+def find_stream_start(lines):
+    for i, line in enumerate(lines):
+        if i < 5:
+            continue
+        if re.match(r"^- (?:20\d\d-)?\d\d-\d\d\s+\d\d:\d\d", line):
+            return i
+        if re.match(r"^##\s*(?:流水|进展|日志|记录)", line):
+            return i + 1
+    return min(25, len(lines))
+
+
+def archive_boards(dry=False):
+    os.makedirs(f"{ARCHIVE}/bak", exist_ok=True)
+    ym = time.strftime("%Y%m")
+    stamp = time.strftime("%Y%m%d-%H%M")
+    actions = []
+    for name in ("ml-train.md", "hpc-ops.md", "overseer.md"):
+        p = f"{BOARD}/{name}"
+        if not os.path.exists(p):
+            continue
+        size = os.path.getsize(p)
+        lines = open(p, encoding="utf-8", errors="replace").readlines()
+        if size < SIZE_THRESHOLD and len(lines) < LINE_THRESHOLD:
+            continue
+        start = find_stream_start(lines)
+        stream = lines[start:]
+        if len(stream) <= KEEP_TAIL + 20:
+            continue
+        head = lines[:start]
+        old_part = stream[:-KEEP_TAIL]
+        tail = stream[-KEEP_TAIL:]
+        arch_file = f"{ARCHIVE}/{name[:-3]}-{ym}.md"
+        actions.append(f"{name}: {size//1024}KB/{len(lines)}行 → 归档 {len(old_part)} 行")
+        if dry:
+            continue
+        shutil.copy2(p, f"{ARCHIVE}/bak/{name}.{stamp}")
+        with open(arch_file, "a", encoding="utf-8") as af:
+            af.write(f"\n<!-- archived by dream-nightly at {stamp} ({len(old_part)} lines) -->\n")
+            af.writelines(old_part)
+        note = f"\n<!-- 早期流水已归档至 archive/{os.path.basename(arch_file)}（上次归档 {stamp}，本页保留最近 {KEEP_TAIL} 行） -->\n"
+        tmp = p + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as wf:
+            wf.writelines(head)
+            if not any("早期流水已归档" in l for l in head[-3:]):
+                wf.write(note)
+            wf.writelines(tail)
+        os.replace(tmp, p)
+    return actions
+
+
+def clean_stale_locks(dry=False):
+    cleaned = 0
+    now = time.time()
+    # 1) router state 空锁
+    for p in glob.glob(f"{ROUTER_STATE}/*.lock"):
+        try:
+            st = os.stat(p)
+            if st.st_size > 0 or now - st.st_mtime < 86400:
+                continue
+            fd = os.open(p, os.O_RDWR)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if not dry:
+                    os.unlink(p)
+                cleaned += 1
+            except OSError:
+                pass
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
+    # 2) worker sched 超过 4h 且无活 job 的真死锁
+    live_targets = set()
+    if os.path.isdir(JOBS_DIR):
+        for j in os.listdir(JOBS_DIR):
+            d = f"{JOBS_DIR}/{j}"
+            if os.path.exists(f"{d}/exit"):
+                continue
+            try:
+                pid = int(open(f"{d}/pid").read().strip())
+                os.kill(pid, 0)
+                live_targets.add(json.load(open(f"{d}/meta.json")).get("target", ""))
+            except Exception:
+                pass
+    for p in glob.glob(f"{WORKERS_DIR}/*/sched/*.lock"):
+        try:
+            if now - os.path.getmtime(p) < 4 * 3600:
+                continue
+            worker = p.split("/")[4]
+            if worker in live_targets:
+                continue
+            if not dry:
+                if os.path.isdir(p):
+                    shutil.rmtree(p, ignore_errors=True)
+                else:
+                    os.remove(p)
+            cleaned += 1
+        except OSError:
+            pass
+    return cleaned
+
+
+def clean_tmp_and_orphans(dry=False):
+    now = time.time()
+    uid = os.getuid()
+    removed_tmp = 0
+    for pat in ("/tmp/agy_p_*", "/tmp/ov-*", "/tmp/dream-*", "/tmp/raudit-*", "/tmp/rinbox-*"):
+        for p in glob.glob(pat):
+            try:
+                st = os.lstat(p)
+                if st.st_uid != uid or now - st.st_mtime < 86400:
+                    continue
+                if not dry:
+                    if os.path.isdir(p):
+                        shutil.rmtree(p, ignore_errors=True)
+                    else:
+                        os.unlink(p)
+                removed_tmp += 1
+            except OSError:
+                pass
+
+    killed_orphans = 0
+    # 仅在 agy-task 锁空闲时检查运行超 2h 的孤儿 agy 进程
+    agy_busy = False
+    if os.path.exists(AGY_LOCK):
+        try:
+            fd = os.open(AGY_LOCK, os.O_RDWR)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                agy_busy = True
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
+    if not agy_busy:
+        try:
+            out = subprocess.check_output(["ps", "-eo", "pid,etimes,user,args"], text=True)
+            for line in out.splitlines()[1:]:
+                parts = line.split(None, 3)
+                if len(parts) < 4:
+                    continue
+                pid, etimes, user, args = int(parts[0]), int(parts[1]), parts[2], parts[3]
+                if user == "fhy" and etimes > 7200 and "/opt/agy/agy" in args:
+                    if not dry:
+                        try:
+                            os.kill(pid, signal.SIGTERM)
+                        except OSError:
+                            pass
+                    killed_orphans += 1
+        except Exception:
+            pass
+    return removed_tmp, killed_orphans
+
+
+def archive_old_jobs_and_reviews(dry=False):
+    now = time.time()
+    archived_jobs = 0
+    by_month = {}
+    if os.path.isdir(JOBS_DIR):
+        for j in sorted(os.listdir(JOBS_DIR)):
+            d = f"{JOBS_DIR}/{j}"
+            if not os.path.isdir(d) or not os.path.exists(f"{d}/exit"):
+                continue
+            try:
+                if now - os.path.getmtime(f"{d}/exit") < JOB_ARCHIVE_DAYS * 86400:
+                    continue
+                ym = j[:6] if len(j) >= 6 and j[:6].isdigit() else time.strftime("%Y%m")
+                by_month.setdefault(ym, []).append(j)
+            except OSError:
+                continue
+    if by_month and not dry:
+        os.makedirs(JOBS_ARCHIVE, exist_ok=True)
+        for ym, jlist in by_month.items():
+            # 每次写独立时间戳分卷，避免修改已有 tar.gz
+            tar_path = f"{JOBS_ARCHIVE}/jobs-{ym}-{time.strftime('%Y%m%d%H%M')}.tar.gz"
+            with tarfile.open(tar_path, "w:gz") as tf:
+                for j in jlist:
+                    tf.add(f"{JOBS_DIR}/{j}", arcname=j)
+            for j in jlist:
+                shutil.rmtree(f"{JOBS_DIR}/{j}", ignore_errors=True)
+            archived_jobs += len(jlist)
+    elif by_month:
+        archived_jobs = sum(len(v) for v in by_month.values())
+
+    archived_reviews = 0
+    if os.path.isdir(REVIEW_DIR):
+        r_arch = f"{REVIEW_DIR}/archive"
+        for n in sorted(os.listdir(REVIEW_DIR)):
+            if n.startswith(".") or n == "archive":
+                continue
+            d = f"{REVIEW_DIR}/{n}"
+            dec_p = f"{d}/decision.json"
+            if not os.path.isdir(d) or not os.path.exists(dec_p):
+                continue
+            try:
+                dec = json.load(open(dec_p, encoding="utf-8"))
+                if dec.get("status") in ("approved", "rejected") and now - os.path.getmtime(dec_p) > REVIEW_ARCHIVE_DAYS * 86400:
+                    if not dry:
+                        os.makedirs(r_arch, exist_ok=True)
+                        shutil.move(d, f"{r_arch}/{n}")
+                    archived_reviews += 1
+            except Exception:
+                continue
+    return archived_jobs, archived_reviews
+
+
+def tail_file(path, n=65, max_chars=10000):
+    try:
+        return "".join(open(path, encoding="utf-8", errors="replace").readlines()[-n:])[-max_chars:]
+    except OSError:
+        return "(不存在)"
+
+
+def head_file(path, n=70, max_chars=7500):
+    try:
+        return "".join(open(path, encoding="utf-8", errors="replace").readlines()[:n])[:max_chars]
+    except OSError:
+        return "(不存在)"
+
+
+def scan_stale_inventory():
+    """只读盘点潜在过时资产，供 Gemini 产出 CLEANUP-SUGGESTIONS.md（绝不直接删）。"""
+    now = time.time()
+    lines = []
+    # 1) 各 worker 最近活跃天数
+    for w in sorted(os.listdir(WORKERS_DIR)):
+        b = f"{BOARD}/{w}.md"
+        age = round((now - os.path.getmtime(b)) / 86400, 1) if os.path.exists(b) else -1
+        lines.append(f"worker {w}: board 距今 {age} 天")
+    # 2) ml-train 一次性角色文件数 & 悬挂 .started
+    x_mds = glob.glob(f"{WORKERS_DIR}/ml-train/tree/roles/x_*.md")
+    started = glob.glob(f"{WORKERS_DIR}/*/sched/oneshot/*.started")
+    baks = glob.glob(f"{WORKERS_DIR}/*/tree/**/*.bak-*", recursive=True) + glob.glob("/data/agents/router/core/*.bak-*")
+    lines.append(f"ml-train roles/x_*.md 数量: {len(x_mds)}")
+    lines.append(f"悬挂的 oneshot/*.started ({len(started)}): {[os.path.basename(x) for x in started[:12]]}")
+    lines.append(f"配置/代码历史 .bak-* 备份数: {len(baks)}")
+    # 3) 关键文档停更天数
+    for label, p in [
+        ("ml-train/results/findings.md", f"{WORKERS_DIR}/ml-train/tree/results/findings.md"),
+        ("ml-train/results/plan.md", f"{WORKERS_DIR}/ml-train/tree/results/plan.md"),
+        ("ml-train/results/ideas.md", f"{WORKERS_DIR}/ml-train/tree/results/ideas.md"),
+    ]:
+        if os.path.exists(p):
+            lines.append(f"{label}: 距今 {round((now - os.path.getmtime(p)) / 86400, 1)} 天未更新")
+    # 4) jobs 总量
+    if os.path.isdir(JOBS_DIR):
+        lines.append(f"/data/agents/jobs 当前目录数: {len(os.listdir(JOBS_DIR))}")
+    return "\n".join(lines)
+
+
+def collect_snapshot(housekeeping_summary):
+    parts = [
+        f"当前时间：{time.strftime('%Y-%m-%d %H:%M %Z')}",
+        f"=== 今晨自动卫生清理实况 ===\n{housekeeping_summary}",
+        f"=== 潜在过时资产只读盘点 ===\n{scan_stale_inventory()}",
+        "=== SUMMARY.md ===\n" + head_file(f"{BOARD}/SUMMARY.md", 120, 11000),
+        "=== 原 OPEN-DECISIONS.md ===\n" + head_file(f"{BOARD}/OPEN-DECISIONS.md", 100, 7000),
+    ]
+    for w in ("ml-train", "hpc-ops", "overseer"):
+        parts.append(f"=== board/{w}.md 末尾 45 行 ===\n" + tail_file(f"{BOARD}/{w}.md", 45, 7500))
+    parts.append("=== ml-train gemini_health.md 前 45 行 ===\n" + head_file(f"{WORKERS_DIR}/ml-train/tree/results/gemini_health.md", 45, 4500))
+
+    revs = []
+    if os.path.isdir(REVIEW_DIR):
+        for n in sorted(os.listdir(REVIEW_DIR)):
+            if n.startswith(".") or n == "archive" or "selftest" in n:
+                continue
+            d = f"{REVIEW_DIR}/{n}"
+            if not os.path.isdir(d) or not os.path.exists(f"{d}/req.json"):
+                continue
+            try:
+                req = json.load(open(f"{d}/req.json", encoding="utf-8"))
+                dec = json.load(open(f"{d}/decision.json", encoding="utf-8")) if os.path.exists(f"{d}/decision.json") else {}
+                revs.append(f"- {n} | 闸门{req.get('gate')} | 状态={dec.get('status','进行中')} | {req.get('title','')} | notes={dec.get('notes',[])}")
+            except Exception:
+                pass
+    parts.append("=== ml-train 复核闸门 ===\n" + ("\n".join(revs) if revs else "(无)"))
+
+    if os.path.exists(ROUTER_DB):
+        try:
+            c = sqlite3.connect(f"file:{ROUTER_DB}?mode=ro", uri=True)
+            ev = c.execute("select id,worker,status,substr(body,1,160) from events where status='open' order by id desc limit 15").fetchall()
+            parts.append("=== 小r 当前 open events (最新15) ===\n" + "\n".join(f"E{r[0]} [{r[1]}/{r[2]}] {r[3]}" for r in ev))
+            c.close()
+        except Exception as e:
+            parts.append(f"=== 小r sqlite 读取失败: {e} ===")
+    return "\n\n".join(parts)
+
+
+def write_outputs(data, housekeeping_summary, dry=False):
+    today = data.get("date") or time.strftime("%Y-%m-%d")
+    digest_path = f"{BOARD}/DAILY-DIGEST.md"
+    entry = f"## {today}\n\n{data['daily_entry_md'].strip()}\n\n**卫生清理**：{housekeeping_summary}\n"
+    if data.get("stale_alerts"):
+        entry += "\n**长期未决/异常提醒**：\n" + "\n".join(f"- {x}" for x in data["stale_alerts"]) + "\n"
+
+    existing = open(digest_path, encoding="utf-8").read() if os.path.exists(digest_path) else ""
+    sections = re.split(r"(?m)^(?=## 20\d\d-\d\d-\d\d)", existing)
+    kept = [s.strip() for s in sections if s.strip().startswith("## 20") and not s.strip().startswith(f"## {today}")]
+    old_overflow = kept[13:]
+    kept = [entry.strip()] + kept[:13]
+
+    open_md = (
+        f"# 全集群待用户决定清单（最后归并：{time.strftime('%Y-%m-%d %H:%M')}，由 dream-nightly 维护）\n\n"
+        + data["open_decisions_md"].strip() + "\n"
+    )
+    clean_md = (
+        f"# 过时资产与清理建议（最后盘点：{time.strftime('%Y-%m-%d %H:%M')}，只读建议，绝不自动删除）\n\n"
+        + f"> 今日自动安全清理：{housekeeping_summary}\n\n"
+        + data["cleanup_suggestions_md"].strip() + "\n"
+    )
+    if dry:
+        print("=== [dry] CLEANUP-SUGGESTIONS ===\n" + clean_md[:1200])
+        return
+
+    if old_overflow:
+        os.makedirs(ARCHIVE, exist_ok=True)
+        with open(f"{ARCHIVE}/DAILY-DIGEST-{time.strftime('%Y%m')}.md", "a", encoding="utf-8") as af:
+            af.write("\n\n".join(old_overflow) + "\n\n")
+    for p, content in [
+        (digest_path, "# 全集群每日精简日记（近 14 天滚动，由 dream-nightly 维护）\n\n" + "\n\n".join(kept) + "\n"),
+        (f"{BOARD}/OPEN-DECISIONS.md", open_md),
+        (f"{BOARD}/CLEANUP-SUGGESTIONS.md", clean_md),
+    ]:
+        tmp = p + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(content)
+        os.replace(tmp, p)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dry", action="store_true")
+    ap.add_argument("--only-housekeep", action="store_true", help="只执行确定性安全清理，不调 Gemini")
+    ap.add_argument("--no-archive", action="store_true")
+    a = ap.parse_args()
+
+    arch_actions = [] if a.no_archive else archive_boards(dry=a.dry)
+    cleaned_locks = clean_stale_locks(dry=a.dry)
+    removed_tmp, killed_orphans = clean_tmp_and_orphans(dry=a.dry)
+    arch_jobs, arch_revs = archive_old_jobs_and_reviews(dry=a.dry)
+    hk = (f"看板归档={len(arch_actions)}，清锁={cleaned_locks}，清临时={removed_tmp}，"
+          f"清孤儿agy={killed_orphans}，归档旧jobs(>14d)={arch_jobs}，归档已结复核(>7d)={arch_revs}")
+    print(f"[dream-nightly] {hk}")
+    if a.only_housekeep:
+        return 0
+
+    snap = collect_snapshot(hk)
+    prompt = (
+        "你是全集群的夜间记忆归并员 + 过时资产只读巡检员（Gemini，Always-on Dreaming & Housekeeping）。\n"
+        "请基于下面的快照完成三项整理（全部用中文，严格依据给定数据，严禁编造数字）：\n"
+        "1. daily_entry_md：≤15 行精简日记，按「主线科研 ml-train / 超算与仿真 hpc-ops / 算力与系统」分段，只写今日有实质进展或变化的事，带关键数字。\n"
+        "2. open_decisions_md：合并去重后的「全集群唯一待用户决定清单」（编号列表，标来源、挂了多久、要拍板的具体问题、建议选项；已解决的不要放进去）。\n"
+        "3. cleanup_suggestions_md：基于「潜在过时资产只读盘点」列出建议清理/归档的过时项（如闲置 worker、堆积的 x_*.md、悬挂 .started、停更文档、陈旧备份），分成「可安全归档（不删数据）」和「需用户点头」两类，≤15 行。\n"
+        "4. stale_alerts：指出挂超过 3 天未处理或看板矛盾的事项（没有返回 []）。\n\n"
+        + snap
+    )
+    with tempfile.TemporaryDirectory(prefix="dream-") as td:
+        sp = f"{td}/schema.json"
+        json.dump(SCHEMA, open(sp, "w"), ensure_ascii=False)
+        p = subprocess.run([AGY_TASK, "--name", "dream-nightly", "--tier", "deep", "--no-tools",
+                            "--cwd", td, "--schema", sp, "--timeout", "600"],
+                           input=prompt, capture_output=True, text=True)
+        try:
+            res = json.loads(p.stdout.strip().splitlines()[-1])
+        except Exception:
+            print("[dream-nightly] agy-task 解析失败:", p.stdout[-300:], file=sys.stderr)
+            return 1
+        if not res.get("ok"):
+            print("[dream-nightly] agy-task 未成功:", res.get("status"), res.get("error"), file=sys.stderr)
+            return 0
+        write_outputs(res["data"], hk, dry=a.dry)
+        print(f"[dream-nightly] ok in {res.get('seconds')}s model={res.get('model')}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

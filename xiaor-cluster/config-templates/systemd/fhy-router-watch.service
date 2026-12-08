@@ -1,0 +1,6 @@
+[Unit]
+Description=Collect Router events and send pending owner notifications
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /data/agents/router/core/watch.py
+UMask=0077

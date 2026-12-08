@@ -1,0 +1,10 @@
+{
+  "node": "my-device",
+  "role": "client",
+  "repo": "~/.ai-memory",
+  "remote": "ssh://fhy-center/data/ai-memory.git",
+  "branch": "main",
+  "backend": "git",
+  "conflict_policy": "hub-order-lww-archive",
+  "post_sync_hook": ""
+}

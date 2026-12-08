@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh full-cluster live world state every 2 minutes
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=2min
+Unit=fhy-world-state.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,325 @@
+#!/usr/bin/env python3
+"""agy-task：全集群统一的非交互 Gemini（agy CLI，Google Ultra 订阅）工作流模块底座。
+
+2026-12-02 建立。所有后台定时/只读分析模块（overseer、inbox_review、dream-nightly、
+research-audit、audit-gemini、router 502 兜底）统一走本入口调用官方 agy CLI。
+
+合规与稳定性护栏：
+  1. 始终通过 ~/opt/bin/agy 调用未修改官方 CLI（固定 7890 代理 + codexnet 防火墙）。
+  2. 强制 --mode plan --sandbox 只读运行（叠加 settings.json deny write_file/mcp/url）。
+  3. 全局 flock 串行队列，整机同一时刻只运行 1 个非交互 agy 任务，绝不并发刷接口。
+  4. 防死循环本地硬上限（默认 5h≤40、24h≤150）+ 遇到 429 自动解析冷却时间并静默退让。
+  5. 每次调用记入 ~/.local/state/agy-task/usage.jsonl，供 --status 和 overseer usage.py 审计。
+"""
+import argparse, fcntl, json, os, re, signal, subprocess, sys, time
+
+AGY = os.path.expanduser("~/opt/bin/agy")
+STATE = os.path.expanduser("~/.local/state/agy-task")
+LOCK_FILE = f"{STATE}/.lock"  # 后台道（与 agentctl 共用）
+LOCK_FILE_INTERACTIVE = f"{STATE}/.lock-interactive"  # 2026-12-08 交互道：小r 聊天专用，不被后台长任务堵住
+USAGE_LOG = f"{STATE}/usage.jsonl"
+COOLDOWN_FILE = f"{STATE}/cooldown.json"
+
+TIERS = {
+    "fast": ("gemini-4-carbon-medium", 420),
+    "deep": ("gemini-4-neon-high", 1200),
+}
+MAX_5H = int(os.environ.get("AGY_TASK_MAX_5H", "40"))
+MAX_DAY = int(os.environ.get("AGY_TASK_MAX_DAY", "150"))
+MAX_5H_INTERACTIVE = int(os.environ.get("AGY_TASK_MAX_5H_INTERACTIVE", "60"))
+MAX_DAY_INTERACTIVE = int(os.environ.get("AGY_TASK_MAX_DAY_INTERACTIVE", "240"))
+
+
+def lane_of(rec):
+    return "interactive" if rec.get("lane") == "interactive" else "batch"
+
+
+def atomic_json(path, obj):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+
+
+def read_usage_records(since_sec=None):
+    out = []
+    now = time.time()
+    try:
+        with open(USAGE_LOG, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if since_sec is None or now - rec.get("ts", 0) <= since_sec:
+                    out.append(rec)
+    except OSError:
+        pass
+    return out
+
+
+def append_usage(rec):
+    os.makedirs(STATE, exist_ok=True)
+    with open(USAGE_LOG, "a", encoding="utf-8") as f:
+        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+
+def get_cooldown():
+    try:
+        d = json.load(open(COOLDOWN_FILE, encoding="utf-8"))
+        if d.get("until", 0) > time.time():
+            return d
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def parse_reset_seconds(err_text):
+    m = re.search(r"Resets in\s+(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?", err_text or "", re.I)
+    if m and any(m.groups()):
+        h = int(m.group(1) or 0)
+        mi = int(m.group(2) or 0)
+        s = int(m.group(3) or 0)
+        return max(120, min(h * 3600 + mi * 60 + s + 30, 6 * 3600))
+    return 1800  # 默认冷却 30 分钟
+
+
+def set_cooldown(model, err_text):
+    sec = parse_reset_seconds(err_text)
+    d = {"until": time.time() + sec, "until_str": time.strftime("%F %T", time.localtime(time.time() + sec)),
+         "model": model, "reason": (err_text or "")[:240]}
+    atomic_json(COOLDOWN_FILE, d)
+    return d
+
+
+def cmd_status():
+    r5_all = [r for r in read_usage_records(18000) if r.get("status") not in ("cooldown", "rate_limited", "busy")]
+    r24 = [r for r in read_usage_records(86400) if r.get("status") not in ("cooldown", "rate_limited", "busy")]
+    r5 = [r for r in r5_all if lane_of(r) == "batch"]
+    r24_batch = [r for r in r24 if lane_of(r) == "batch"]
+    i5 = [r for r in r5_all if lane_of(r) == "interactive"]
+    i24 = [r for r in r24 if lane_of(r) == "interactive"]
+    by_name = {}
+    for r in r24:
+        k = f"{r.get('name','?')}({r.get('model','?')})"
+        c = by_name.setdefault(k, {"ok": 0, "err": 0, "tokens": 0})
+        if r.get("status") == "ok":
+            c["ok"] += 1
+        else:
+            c["err"] += 1
+        c["tokens"] += (r.get("usage") or {}).get("total_tokens", 0)
+    cd = get_cooldown()
+    print(json.dumps({
+        "last_5h": len(r5), "max_5h": MAX_5H,
+        "last_24h": len(r24_batch), "max_day": MAX_DAY,
+        "interactive_5h": len(i5), "interactive_max_5h": MAX_5H_INTERACTIVE,
+        "interactive_24h": len(i24), "interactive_max_day": MAX_DAY_INTERACTIVE,
+        "cooldown": cd,
+        "by_module_24h": by_name,
+    }, ensure_ascii=False, indent=2))
+    return 0
+
+
+def main():
+    os.makedirs(STATE, exist_ok=True)
+    ap = argparse.ArgumentParser(description="统一的非交互 Gemini (agy -p) 只读工作流模块")
+    ap.add_argument("--status", action="store_true", help="查看近 5h/24h 用量与冷却状态")
+    ap.add_argument("--clear-cooldown", action="store_true", help="手动清除冷却")
+    ap.add_argument("--name", default="adhoc", help="调用模块名（用于审计统计）")
+    ap.add_argument("--tier", choices=list(TIERS), default="fast", help="fast=carbon-medium, deep=neon-high")
+    ap.add_argument("--model", default="", help="显式覆盖模型名")
+    ap.add_argument("--cwd", default="/tmp", help="只读工作目录")
+    ap.add_argument("--add-dir", action="append", default=[], help="额外授权只读目录，可重复")
+    ap.add_argument("--schema", default="", help="JSON Schema 文件路径（强制结构化输出）")
+    ap.add_argument("--prompt-file", default="", help="提示词文件（不传则从 stdin 读取）")
+    ap.add_argument("--timeout", type=int, default=0, help="超时秒数（0 用分级默认）")
+    ap.add_argument("--out", default="", help="将结果 JSON 写入文件")
+    ap.add_argument("--raw-log", default="", help="保存 agy 原始 stdout/stderr")
+    ap.add_argument("--no-tools", action="store_true", help="提示模型所有数据已给出，禁止调用任何工具/bash")
+    ap.add_argument("--lane", choices=["batch", "interactive"], default="batch", help="锁道：batch=后台（与 agentctl 共用），interactive=小r 聊天专用")
+    ap.add_argument("--exec-settings", default="", help="可执行模式：不进只读沙箱，改用该会话级 settings 文件里的 allow/deny 规则")
+    ap.add_argument("--lock-wait", type=int, default=0, help="等待全局串行锁的最长秒数（0 表示一直等到拿到锁；>0 超时返回 busy 供交互调用快速回退）")
+    a = ap.parse_args()
+
+    if a.clear_cooldown:
+        try:
+            os.remove(COOLDOWN_FILE)
+        except OSError:
+            pass
+        print("cooldown cleared")
+        return 0
+    if a.status:
+        return cmd_status()
+
+    prompt = open(a.prompt_file, encoding="utf-8").read() if a.prompt_file else sys.stdin.read()
+    if not prompt.strip():
+        res = {"ok": False, "status": "error", "error": "empty prompt"}
+        if a.out:
+            atomic_json(a.out, res)
+        print(json.dumps(res, ensure_ascii=False))
+        return 2
+
+    default_model, default_timeout = TIERS[a.tier]
+    model = a.model or default_model
+    timeout = a.timeout if a.timeout > 0 else default_timeout
+
+    def finish(res):
+        if a.out:
+            atomic_json(a.out, res)
+        print(json.dumps(res, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
+
+    lk = open(LOCK_FILE_INTERACTIVE if a.lane == "interactive" else LOCK_FILE, "w")
+    if a.lock_wait > 0:
+        deadline = time.time() + a.lock_wait
+        while True:
+            try:
+                fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.time() >= deadline:
+                    res = {"ok": False, "status": "busy", "model": model,
+                           "error": f"全局 agy 锁等待超过 {a.lock_wait}s"}
+                    return finish(res)
+                time.sleep(0.3)
+    else:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+
+    cd = get_cooldown()
+    if cd:
+        res = {"ok": False, "status": "cooldown", "model": model,
+               "error": f"冷却至 {cd['until_str']}：{cd.get('reason','')[:120]}"}
+        append_usage({"ts": time.time(), "name": a.name, "lane": a.lane, "tier": a.tier, "model": model,
+                      "status": "cooldown", "seconds": 0, "error": res["error"]})
+        return finish(res)
+
+    ok_rec = lambda r: r.get("status") not in ("cooldown", "rate_limited", "busy") and lane_of(r) == a.lane
+    c5 = len([r for r in read_usage_records(18000) if ok_rec(r)])
+    c24 = len([r for r in read_usage_records(86400) if ok_rec(r)])
+    cap5, capd = (MAX_5H_INTERACTIVE, MAX_DAY_INTERACTIVE) if a.lane == "interactive" else (MAX_5H, MAX_DAY)
+    if c5 >= cap5 or c24 >= capd:
+        res = {"ok": False, "status": "rate_limited", "model": model,
+               "error": f"本地配额上限（{a.lane}）：5h {c5}/{cap5}，24h {c24}/{capd}"}
+        append_usage({"ts": time.time(), "name": a.name, "lane": a.lane, "tier": a.tier, "model": model,
+                      "status": "rate_limited", "seconds": 0, "error": res["error"]})
+        return finish(res)
+
+    if a.no_tools:
+        prompt = "【重要约束：所需数据已完整附在下方，禁止调用任何终端命令（run_command/bash）或读写文件工具，请直接一次性给出最终答复。】\n\n" + prompt
+    import tempfile
+    pfd, pfile = tempfile.mkstemp(prefix="agy_p_", suffix=".txt", dir="/tmp")
+    with os.fdopen(pfd, "w", encoding="utf-8") as pf:
+        pf.write(prompt)
+    env_run = dict(os.environ)
+    env_run["AGY_PROMPT_FILE"] = pfile
+    if a.exec_settings:
+        # 可执行模式：不套只读沙箱，权限完全由会话级 settings 的 allow/deny 决定（deny 优先级最高）
+        cmd = [AGY, "--settings", os.path.abspath(a.exec_settings), "--model", model,
+               "--output-format", "json", "--print-timeout", f"{max(30, timeout - 20)}s"]
+    else:
+        # 只读模式也显式带会话级设置：固定 useG1Credits=false，不依赖全局 settings.json（agy 自己改写时会丢字段）
+        cmd = [AGY, "--settings", "/data/agents/agy-plan-settings.json", "--mode", "plan", "--sandbox", "--model", model,
+               "--output-format", "json", "--print-timeout", f"{max(30, timeout - 20)}s"]
+    if a.schema:
+        cmd += ["--json-schema", os.path.abspath(a.schema)]
+    for d in a.add_dir:
+        if d and os.path.isdir(d):
+            cmd += ["--add-dir", os.path.abspath(d)]
+
+    cwd = os.path.abspath(a.cwd) if os.path.isdir(a.cwd) else "/tmp"
+    t0 = time.time()
+    try:
+        proc = None
+        try:
+            proc = subprocess.Popen(cmd, cwd=cwd, env=env_run, stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    text=True, start_new_session=True)
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            if proc and proc.poll() is None:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                except OSError:
+                    pass
+                time.sleep(2)
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except OSError:
+                    pass
+                try:
+                    proc.communicate(timeout=5)
+                except Exception:
+                    pass
+            raise
+        finally:
+            try: os.remove(pfile)
+            except OSError: pass
+    except subprocess.TimeoutExpired as exc:
+        sec = round(time.time() - t0, 1)
+        res = {"ok": False, "status": "timeout", "model": model, "seconds": sec,
+               "error": f"超时 {timeout}s"}
+        append_usage({"ts": time.time(), "name": a.name, "lane": a.lane, "tier": a.tier, "model": model,
+                      "status": "timeout", "seconds": sec, "error": res["error"]})
+        return finish(res)
+
+    sec = round(time.time() - t0, 1)
+    if a.raw_log:
+        try:
+            with open(a.raw_log, "w", encoding="utf-8") as f:
+                f.write(stdout[-200000:] + "\n--- stderr ---\n" + stderr[-20000:])
+        except OSError:
+            pass
+
+    env = None
+    for line in reversed(stdout.strip().splitlines()):
+        try:
+            env = json.loads(line)
+            break
+        except ValueError:
+            continue
+
+    err_msg = (env or {}).get("error") or stderr.strip()[-400:]
+    if not env or env.get("status") != "SUCCESS":
+        is_quota = any(k in (err_msg + stdout).lower() for k in ("resource_exhausted", "429", "quota reached", "rate limit"))
+        if is_quota:
+            cd = set_cooldown(model, err_msg)
+            status = "cooldown"
+            err_msg = f"触发配额限制，已自动冷却至 {cd['until_str']}：{err_msg[:200]}"
+        else:
+            status = "error"
+        res = {"ok": False, "status": status, "model": model, "seconds": sec,
+               "error": err_msg[:400]}
+        append_usage({"ts": time.time(), "name": a.name, "lane": a.lane, "tier": a.tier, "model": model,
+                      "status": status, "seconds": sec, "error": res["error"]})
+        return finish(res)
+
+    data = env.get("structured_output")
+    if a.schema and not isinstance(data, dict):
+        res = {"ok": False, "status": "error", "model": model, "seconds": sec,
+               "error": "未获得合法 structured_output", "text": env.get("response", "")[:500]}
+        append_usage({"ts": time.time(), "name": a.name, "lane": a.lane, "tier": a.tier, "model": model,
+                      "status": "error", "seconds": sec, "error": res["error"]})
+        return finish(res)
+
+    usage = env.get("usage") or {}
+    res = {
+        "ok": True,
+        "status": "ok",
+        "model": model,
+        "seconds": sec,
+        "text": (env.get("response") or "").strip(),
+        "data": data,
+        "usage": usage,
+        "conversation_id": env.get("conversation_id", ""),
+        "error": "",
+    }
+    append_usage({"ts": time.time(), "name": a.name, "lane": a.lane, "tier": a.tier, "model": model,
+                  "status": "ok", "seconds": sec, "usage": usage})
+    return finish(res)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

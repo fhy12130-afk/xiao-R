@@ -1,0 +1,605 @@
+#!/usr/bin/env python3
+"""mem-sync: 可插拔多端共享记忆星型同步框架（Mac / fhy-center / 未来多端）。
+
+设计原则：
+  1. 唯一真相：纯 Markdown 仓库，中心裸库跑在 24/7 在线的 fhy-center:/data/ai-memory.git（仅内网）。
+  2. 可插拔后端：通过 SyncBackend 接口解耦传输层（当前实现 GitSyncBackend，后续可无缝替换）。
+  3. 冲突策略（hub-order-lww-archive）：
+     - 先做 Git 原生三方行级合并（不同文件或同文件不同行自动双保留，零丢失）；
+     - 仅同一行冲突时，按到达中心的先后顺序由后提交者胜出（不依赖客户端本地时钟），
+       同时把落败端原文与冲突标记完整归档到仓库内 conflicts/ 并随同步回传到主端备查；
+     - 删改冲突（一端删除、另一端修改）永远保留修改端，绝不静默丢数据。
+  4. 跨平台、零第三方依赖（仅 Python 3 标准库 + git），支持 macOS / Linux / Windows。
+"""
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from abc import ABC, abstractmethod
+from pathlib import Path
+
+DEFAULT_CONFIG = Path.home() / ".config" / "mem-sync" / "config.json"
+DEFAULT_STATE_DIR = Path.home() / ".local" / "state" / "mem-sync"
+
+
+def now_iso():
+    return dt.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def atomic_json(path: Path, obj: dict):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+class FileLock:
+    """跨平台非阻塞文件锁（POSIX 用 fcntl，Windows 退回原子锁文件）。"""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self._fh = None
+        self._acquired = False
+
+    def acquire(self) -> bool:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            import fcntl
+
+            self._fh = open(self.path, "w", encoding="utf-8")
+            fcntl.flock(self._fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self._fh.write(f"{os.getpid()} {now_iso()}\n")
+            self._fh.flush()
+            self._acquired = True
+            return True
+        except ImportError:
+            # Windows fallback with stale-lock recovery (>10 min)
+            if self.path.exists() and (time.time() - self.path.stat().st_mtime) > 600:
+                try:
+                    self.path.unlink()
+                except OSError:
+                    pass
+            try:
+                fd = os.open(str(self.path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write(f"{os.getpid()} {now_iso()}\n")
+                self._acquired = True
+                return True
+            except FileExistsError:
+                return False
+        except BlockingIOError:
+            if self._fh:
+                self._fh.close()
+                self._fh = None
+            return False
+
+    def release(self):
+        if not self._acquired:
+            return
+        if self._fh is not None:
+            try:
+                import fcntl
+
+                fcntl.flock(self._fh.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
+            try:
+                self._fh.close()
+            except Exception:
+                pass
+            self._fh = None
+        else:
+            try:
+                self.path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        self._acquired = False
+
+
+class SyncBackend(ABC):
+    """可插拔同步后端抽象接口。"""
+
+    def __init__(self, cfg: dict):
+        self.cfg = cfg
+        self.node = cfg["node"]
+        self.role = cfg.get("role", "client")
+        self.repo = Path(cfg["repo"]).expanduser().resolve()
+        self.remote = cfg["remote"]
+        self.branch = cfg.get("branch", "main")
+
+    @abstractmethod
+    def init(self) -> dict: ...
+
+    @abstractmethod
+    def pull(self) -> dict: ...
+
+    @abstractmethod
+    def push(self) -> dict: ...
+
+    @abstractmethod
+    def sync(self) -> dict: ...
+
+    @abstractmethod
+    def status(self) -> dict: ...
+
+
+class GitSyncBackend(SyncBackend):
+    """基于 Git（SSH over Headscale / 本地裸库）的增量行级合并同步后端。"""
+
+    def _env(self) -> dict:
+        env = dict(os.environ)
+        if self.remote.startswith("ssh://") or ":" in self.remote.split("/")[0]:
+            env.setdefault(
+                "GIT_SSH_COMMAND",
+                "ssh -o BatchMode=yes -o ConnectTimeout=8 -o ServerAliveInterval=5 -o ServerAliveCountMax=2",
+            )
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        return env
+
+    def _git(self, *args, check=True, timeout=45) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            ["git", "-C", str(self.repo), *args],
+            capture_output=True,
+            text=True,
+            env=self._env(),
+            timeout=timeout,
+            check=check,
+        )
+
+    def _head(self) -> str:
+        r = self._git("rev-parse", "--short", "HEAD", check=False)
+        return r.stdout.strip() if r.returncode == 0 else ""
+
+    def _open_conflicts(self) -> list:
+        cdir = self.repo / "conflicts"
+        if not cdir.is_dir():
+            return []
+        return sorted(p.name for p in cdir.glob("*.conflict.md"))
+
+    def _recover_interrupted_merge(self):
+        if (self.repo / ".git" / "MERGE_HEAD").exists():
+            self._git("merge", "--abort", check=False)
+
+    def _ensure_identity(self):
+        self._git("config", "user.name", self.node, check=False)
+        self._git("config", "user.email", f"{self.node}@ai-memory.local", check=False)
+
+    def _commit_local_if_dirty(self) -> tuple[bool, str]:
+        st = self._git("status", "--porcelain", check=True).stdout.strip()
+        if not st:
+            return False, ""
+        files = []
+        for ln in st.splitlines():
+            part = ln[3:].strip()
+            if " -> " in part:
+                part = part.split(" -> ", 1)[1]
+            files.append(part)
+        summary = ", ".join(files[:3]) + (f" (+{len(files)-3})" if len(files) > 3 else "")
+        self._git("add", "-A", check=True)
+        # Re-check staged diff (in case only ignored files touched)
+        diff_chk = self._git("diff", "--cached", "--quiet", check=False)
+        if diff_chk.returncode == 0:
+            return False, ""
+        ts_short = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
+        msg = f"sync({self.node}): {ts_short} {summary}"
+        self._git("commit", "-m", msg, check=True)
+        return True, summary
+
+    def _fetch(self) -> tuple[bool, str]:
+        r = self._git("fetch", "origin", self.branch, check=False, timeout=25)
+        if r.returncode != 0:
+            err = (r.stderr or r.stdout or "fetch failed").strip()
+            return False, err[:240]
+        return True, ""
+
+    def _ahead_behind(self) -> tuple[int, int]:
+        ref = f"origin/{self.branch}"
+        chk = self._git("rev-parse", "--verify", ref, check=False)
+        if chk.returncode != 0:
+            return 1, 0
+        r = self._git("rev-list", "--left-right", "--count", f"HEAD...{ref}", check=True)
+        parts = r.stdout.strip().split()
+        return int(parts[0]), int(parts[1])
+
+    def _archive_and_resolve_conflicts(self) -> list[str]:
+        """同一行冲突：按后到达中心者胜出（当前节点 --ours），将落败的 origin 版本与完整冲突标记归档到 conflicts/。
+        删改冲突（本地删、远端改）保留远端修改版，防止静默丢数据。
+        """
+        u = self._git("status", "--porcelain", check=True).stdout.splitlines()
+        unmerged = []
+        for ln in u:
+            xy = ln[:2]
+            if xy in ("UU", "AA", "DD", "AU", "UA", "DU", "UD"):
+                unmerged.append((xy, ln[3:].strip()))
+        if not unmerged:
+            return []
+
+        cdir = self.repo / "conflicts"
+        cdir.mkdir(parents=True, exist_ok=True)
+        stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+        created = []
+
+        for xy, rel in unmerged:
+            safe = re.sub(r"[^A-Za-z0-9._\-\u4e00-\u9fff]+", "_", rel)
+            snap_name = f"{stamp}-{self.node}-{safe}.conflict.md"
+            snap_path = cdir / snap_name
+
+            # Read current conflict-marked content on disk (if exists)
+            cur_path = self.repo / rel
+            marked = cur_path.read_text(encoding="utf-8", errors="replace") if cur_path.is_file() else "(本地已删除)"
+            remote_show = self._git("show", f"origin/{self.branch}:{rel}", check=False)
+            remote_txt = remote_show.stdout if remote_show.returncode == 0 else "(远端无此文件)"
+
+            if xy == "DU":
+                # Deleted locally, modified remotely -> preserve modified remote version!
+                winner = f"origin/{self.branch} (保留修改端，避免删除覆盖新改动)"
+                self._git("checkout", "--theirs", "--", rel, check=True)
+                self._git("add", "--", rel, check=True)
+            elif xy == "UD":
+                # Modified locally, deleted remotely -> preserve modified local version!
+                winner = f"{self.node} (保留修改端，避免删除覆盖新改动)"
+                self._git("checkout", "--ours", "--", rel, check=True)
+                self._git("add", "--", rel, check=True)
+            else:
+                # Both modified same line (UU / AA / etc.): later arrival at hub (this node) wins!
+                winner = f"{self.node} (后同步至中心胜出 · hub-order LWW)"
+                self._git("checkout", "--ours", "--", rel, check=True)
+                self._git("add", "--", rel, check=True)
+
+            snap_body = (
+                f"# 同步冲突归档：{rel}\n\n"
+                f"- **发生时间**：{now_iso()}\n"
+                f"- **执行节点**：`{self.node}`（{self.role}）\n"
+                f"- **冲突类型**：`{xy}`\n"
+                f"- **自动裁决**：{winner}\n"
+                f"- **处理方式**：主文件已采用胜出版本；如发现落败版本中有需保留的条目，请补回 `{rel}` 后运行 `mem-sync conflicts --resolve {snap_name}` 归档清理本文件。\n\n"
+                f"## 一、合并冲突标记原文\n\n````markdown\n{marked}\n````\n\n"
+                f"## 二、落败/远端对照版本（`origin/{self.branch}:{rel}`）\n\n````markdown\n{remote_txt}\n````\n"
+            )
+            snap_path.write_text(snap_body, encoding="utf-8")
+            self._git("add", "--", str(snap_path.relative_to(self.repo)), check=True)
+            created.append(snap_name)
+
+        self._git(
+            "commit",
+            "-m",
+            f"sync({self.node}): resolve {len(created)} conflict(s) (hub-order LWW, archived)",
+            check=True,
+        )
+        return created
+
+    def init(self) -> dict:
+        if (self.repo / ".git").exists():
+            self._ensure_identity()
+            r = self._git("remote", "get-url", "origin", check=False)
+            if r.returncode == 0:
+                self._git("remote", "set-url", "origin", self.remote, check=True)
+            else:
+                self._git("remote", "add", "origin", self.remote, check=True)
+            return {"ok": True, "action": "reconfigured", "repo": str(self.repo), "head": self._head()}
+
+        if self.repo.exists() and any(self.repo.iterdir()):
+            bak = self.repo.with_name(f"{self.repo.name}.bak-pre-memsync-{dt.datetime.now():%Y%m%d%H%M%S}")
+            shutil.copytree(self.repo, bak)
+            shutil.rmtree(self.repo)
+            self.repo.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["git", "clone", "-b", self.branch, self.remote, str(self.repo)], env=self._env(), check=True)
+            self._ensure_identity()
+            return {"ok": True, "action": "cloned_with_backup", "backup": str(bak), "repo": str(self.repo), "head": self._head()}
+
+        self.repo.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "clone", "-b", self.branch, self.remote, str(self.repo)], env=self._env(), check=True)
+        self._ensure_identity()
+        return {"ok": True, "action": "cloned", "repo": str(self.repo), "head": self._head()}
+
+    def pull(self) -> dict:
+        self._ensure_identity()
+        self._recover_interrupted_merge()
+        ok, err = self._fetch()
+        if not ok:
+            return {"ok": False, "state": "offline", "action": "pull_offline", "error": err, "head": self._head()}
+        ahead, behind = self._ahead_behind()
+        if behind == 0:
+            return {"ok": True, "state": "synced", "action": "up_to_date", "head": self._head(), "open_conflicts": self._open_conflicts()}
+        if ahead == 0:
+            self._git("merge", "--ff-only", f"origin/{self.branch}", check=True)
+            return {"ok": True, "state": "synced", "action": "pulled", "head": self._head(), "open_conflicts": self._open_conflicts()}
+        return self.sync()
+
+    def push(self) -> dict:
+        self._ensure_identity()
+        self._recover_interrupted_merge()
+        self._commit_local_if_dirty()
+        r = self._git("push", "origin", self.branch, check=False, timeout=25)
+        if r.returncode != 0:
+            return self.sync()
+        return {"ok": True, "state": "synced", "action": "pushed", "head": self._head(), "open_conflicts": self._open_conflicts()}
+
+    def sync(self) -> dict:
+        self._ensure_identity()
+        self._recover_interrupted_merge()
+        committed, summary = self._commit_local_if_dirty()
+
+        ok, err = self._fetch()
+        if not ok:
+            return {
+                "ok": False,
+                "state": "offline",
+                "action": "committed_local_offline" if committed else "offline",
+                "committed": summary,
+                "error": err,
+                "head": self._head(),
+                "open_conflicts": self._open_conflicts(),
+            }
+
+        conflicts_created = []
+        action = "up_to_date"
+        for attempt in range(2):
+            ahead, behind = self._ahead_behind()
+            if ahead == 0 and behind == 0:
+                action = "up_to_date"
+                break
+            elif ahead == 0 and behind > 0:
+                self._git("merge", "--ff-only", f"origin/{self.branch}", check=True)
+                action = "pulled"
+                break
+            elif ahead > 0 and behind == 0:
+                pr = self._git("push", "origin", self.branch, check=False, timeout=25)
+                if pr.returncode == 0:
+                    action = "pushed"
+                    break
+                if attempt == 0:
+                    ok2, err2 = self._fetch()
+                    if not ok2:
+                        return {"ok": False, "state": "offline", "action": "push_retry_offline", "error": err2, "head": self._head()}
+                    continue
+                return {"ok": False, "state": "error", "action": "push_failed", "error": (pr.stderr or pr.stdout)[:240], "head": self._head()}
+            else:
+                # Both sides have new commits -> 3-way line-level merge!
+                mr = self._git("merge", "--no-edit", f"origin/{self.branch}", check=False)
+                if mr.returncode == 0:
+                    action = "merged_and_pushed"
+                else:
+                    conflicts_created.extend(self._archive_and_resolve_conflicts())
+                    action = "conflict_resolved_and_pushed"
+                pr = self._git("push", "origin", self.branch, check=False, timeout=25)
+                if pr.returncode == 0:
+                    break
+                if attempt == 0:
+                    ok2, err2 = self._fetch()
+                    if not ok2:
+                        return {"ok": False, "state": "offline", "action": "push_after_merge_offline", "error": err2, "head": self._head()}
+                    continue
+                return {"ok": False, "state": "error", "action": "push_after_merge_failed", "error": (pr.stderr or pr.stdout)[:240], "head": self._head()}
+
+        return {
+            "ok": True,
+            "state": "synced",
+            "action": action,
+            "committed": summary,
+            "conflicts_created": conflicts_created,
+            "head": self._head(),
+            "open_conflicts": self._open_conflicts(),
+        }
+
+    def status(self) -> dict:
+        if not (self.repo / ".git").exists():
+            return {"ok": False, "state": "uninitialized", "node": self.node, "repo": str(self.repo)}
+        dirty = len(self._git("status", "--porcelain", check=False).stdout.strip().splitlines())
+        ahead, behind = self._ahead_behind()
+        return {
+            "ok": True,
+            "node": self.node,
+            "role": self.role,
+            "backend": "git",
+            "repo": str(self.repo),
+            "remote": self.remote,
+            "head": self._head(),
+            "dirty_files": dirty,
+            "ahead": ahead,
+            "behind": behind,
+            "open_conflicts": self._open_conflicts(),
+        }
+
+
+BACKENDS = {
+    "git": GitSyncBackend,
+}
+
+
+def load_config(cfg_path: Path) -> dict:
+    if not cfg_path.exists():
+        raise FileNotFoundError(f"配置文件不存在：{cfg_path}（请先运行 mem-sync init）")
+    return json.loads(cfg_path.read_text(encoding="utf-8"))
+
+
+def make_backend(cfg: dict) -> SyncBackend:
+    name = cfg.get("backend", "git")
+    cls = BACKENDS.get(name)
+    if not cls:
+        raise ValueError(f"不支持的同步后端：{name}")
+    return cls(cfg)
+
+
+def check_index(repo: Path) -> dict:
+    idx = repo / "MEMORY.md"
+    if not idx.is_file():
+        return {"ok": False, "error": "MEMORY.md missing"}
+    text = idx.read_text(encoding="utf-8", errors="replace")
+    linked = set(re.findall(r"\]\(([^)\s]+\.md)\)", text))
+    actual = {p.name for p in repo.glob("*.md") if not p.name.startswith(".") and p.name != "MEMORY.md"}
+    unlisted = sorted(actual - linked)
+    missing = sorted(linked - actual)
+    return {"ok": not missing, "total_md": len(actual), "indexed": len(linked), "unlisted": unlisted, "missing": missing}
+
+
+def run_post_hook(cfg: dict, result: dict):
+    hook = (cfg.get("post_sync_hook") or "").strip()
+    if not hook or not result.get("ok"):
+        return
+    if result.get("action") == "up_to_date":
+        return
+    try:
+        subprocess.run(hook, shell=True, timeout=30, check=False)
+    except Exception:
+        pass
+
+
+def main():
+    ap = argparse.ArgumentParser(description="多端共享记忆星型同步工具（mem-sync）")
+    ap.add_argument("--config", default=str(DEFAULT_CONFIG), help="配置文件路径")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_init = sub.add_parser("init", help="初始化或接入一台设备到共享记忆中心库")
+    p_init.add_argument("--node", required=True, help="设备节点名，如 mac-primary / fhy-center-router / fhy-laptop")
+    p_init.add_argument("--remote", required=True, help="中心裸库地址，如 ssh://fhy-center/data/ai-memory.git 或 /data/ai-memory.git")
+    p_init.add_argument("--repo", default=str(Path.home() / ".ai-memory"), help="本地记忆目录")
+    p_init.add_argument("--role", choices=["primary", "assistant", "client"], default="client")
+    p_init.add_argument("--branch", default="main")
+    p_init.add_argument("--backend", default="git", choices=list(BACKENDS))
+
+    p_sync = sub.add_parser("sync", help="执行一次双向增量同步")
+    p_sync.add_argument("--quiet", action="store_true", help="无变更且正常时静默输出；离线不返回非零码")
+    p_sync.add_argument("--json", action="store_true")
+
+    sub.add_parser("pull", help="仅拉取远端增量")
+    sub.add_parser("push", help="仅提交并推送本地增量")
+
+    p_st = sub.add_parser("status", help="查看当前节点同步状态")
+    p_st.add_argument("--json", action="store_true")
+
+    p_cf = sub.add_parser("conflicts", help="查看或归档已解决的冲突快照")
+    p_cf.add_argument("--resolve", default="", help="标记指定冲突文件已人工收口（从 conflicts/ 移除并同步）")
+
+    sub.add_parser("check-index", help="核对 MEMORY.md 索引与目录下 .md 文件一致性")
+
+    args = ap.parse_args()
+    cfg_path = Path(args.config).expanduser()
+    state_dir = DEFAULT_STATE_DIR
+    status_file = state_dir / "status.json"
+    lock_file = state_dir / "sync.lock"
+
+    if args.cmd == "init":
+        cfg = {
+            "node": args.node,
+            "role": args.role,
+            "repo": str(Path(args.repo).expanduser()),
+            "remote": args.remote,
+            "branch": args.branch,
+            "backend": args.backend,
+            "conflict_policy": "hub-order-lww-archive",
+            "post_sync_hook": "",
+        }
+        atomic_json(cfg_path, cfg)
+        res = make_backend(cfg).init()
+        atomic_json(status_file, {**res, "node": cfg["node"], "role": cfg["role"], "last_sync_ts": int(time.time()), "last_sync_str": now_iso()})
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+
+    cfg = load_config(cfg_path)
+    be = make_backend(cfg)
+
+    if args.cmd == "status":
+        live = be.status()
+        saved = json.loads(status_file.read_text(encoding="utf-8")) if status_file.exists() else {}
+        out = {
+            **live,
+            "last_sync_ts": saved.get("last_sync_ts"),
+            "last_sync_str": saved.get("last_sync_str"),
+            "last_action": saved.get("action"),
+            "last_state": saved.get("state"),
+            "last_error": saved.get("error", ""),
+        }
+        if args.json:
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+        else:
+            print(f"节点: {out['node']} ({out['role']}) | 后端: {out['backend']} | HEAD: {out.get('head','?')}")
+            print(f"目录: {out['repo']} -> {out['remote']}")
+            print(f"本地未提交: {out.get('dirty_files',0)} | 超前: {out.get('ahead',0)} | 落后: {out.get('behind',0)}")
+            print(f"最近同步: {out.get('last_sync_str') or '未同步'} ({out.get('last_state') or '-'} / {out.get('last_action') or '-'})")
+            cf = out.get("open_conflicts") or []
+            print(f"待审冲突: {len(cf)}" + (f" ({', '.join(cf)})" if cf else ""))
+            if out.get("last_error"):
+                print(f"最近错误: {out['last_error']}")
+        return 0
+
+    if args.cmd == "check-index":
+        print(json.dumps(check_index(be.repo), ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "conflicts":
+        cdir = be.repo / "conflicts"
+        if args.resolve:
+            target = cdir / Path(args.resolve).name
+            if not target.is_file():
+                print(f"未找到冲突文件：{target}", file=sys.stderr)
+                return 1
+            target.unlink()
+            lk = FileLock(lock_file)
+            if lk.acquire():
+                try:
+                    res = be.sync()
+                finally:
+                    lk.release()
+                print(json.dumps({"resolved": target.name, "sync": res}, ensure_ascii=False, indent=2))
+                return 0
+            print("已删除本地文件，但同步锁忙，稍后自动同步。")
+            return 0
+        files = sorted(p.name for p in cdir.glob("*.conflict.md")) if cdir.is_dir() else []
+        if not files:
+            print("当前没有待审冲突快照。")
+        else:
+            for f in files:
+                print(f"• {cdir / f}")
+        return 0
+
+    lk = FileLock(lock_file)
+    if not lk.acquire():
+        res = {"ok": True, "state": "busy", "action": "skipped_busy", "node": cfg["node"]}
+        if not getattr(args, "quiet", False):
+            print(json.dumps(res, ensure_ascii=False))
+        return 0
+
+    try:
+        if args.cmd == "sync":
+            res = be.sync()
+        elif args.cmd == "pull":
+            res = be.pull()
+        else:
+            res = be.push()
+    except Exception as e:
+        res = {"ok": False, "state": "error", "action": f"{args.cmd}_exception", "error": str(e)[:240]}
+    finally:
+        lk.release()
+
+    record = {
+        **res,
+        "node": cfg["node"],
+        "role": cfg.get("role", "client"),
+        "last_sync_ts": int(time.time()),
+        "last_sync_str": now_iso(),
+    }
+    atomic_json(status_file, record)
+    run_post_hook(cfg, res)
+
+    quiet = getattr(args, "quiet", False)
+    as_json = getattr(args, "json", False)
+    if as_json:
+        print(json.dumps(record, ensure_ascii=False, indent=2))
+    elif not quiet or res.get("action") not in ("up_to_date",) or res.get("conflicts_created"):
+        print(f"[{record['last_sync_str']}] mem-sync({cfg['node']}): {res.get('state')} / {res.get('action')}"
+              + (f" | head={res.get('head')}" if res.get("head") else "")
+              + (f" | conflicts={res.get('conflicts_created')}" if res.get("conflicts_created") else "")
+              + (f" | err={res.get('error')}" if res.get("error") else ""))
+    if res.get("state") == "offline" and quiet:
+        return 0
+    return 0 if res.get("ok") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

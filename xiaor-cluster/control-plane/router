@@ -1,0 +1,2 @@
+#!/bin/sh
+exec python3 /data/agents/router/core/router_core.py terminal

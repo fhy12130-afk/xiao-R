@@ -1,0 +1,578 @@
+#!/usr/bin/env python3
+"""world-state：全集群统一「全方位实时状态总线」（2026-12-03 建立）。
+
+严格只探测用户自有设备与自有服务（绝不自动连接南工大超算）：
+  1. gpu      : gpu_meter 最新在线采样 + 在线 AutoDL q ls + ClearML 实时队列
+  2. hpc      : fhy-nas 实时磁盘与 pipeline 状态 + 工位 dell-4080 磁盘与 LS-DYNA 进程 + hpc-ops 最新流水
+  3. infra    : Beszel 全主机在线状态 + fhy-center 磁盘/内存 + 核心 systemd 服务存活
+  4. workers  : /data/agents/jobs 当前活任务（Claude/Codex）+ 各 worker .next/锁/HOLD_NEW_AUTODL
+  5. research : ml-train 最新活跃 Idea + r0_summary 最新 5 条 + review_gate 复核单 + gemini_health 红绿灯
+  6. models   : agy-task 5h/24h 与冷却 + 近 6h 三路调用与失败 + 近 2h key_failover 网关告警
+
+输出原子落盘：
+  /data/agents/board/LIVE-STATE.json（机器消费，供 overseer / 工具读）
+  /data/agents/board/LIVE-STATE.md  （人类与小r 微信/Gemini 批报直接读）
+
+用法：
+  world-state                  # 并发刷新六维快照并写盘
+  world-state --show [scope]   # 读取快照（超过 180s 自动刷新）；scope=all|gpu|hpc|infra|workers|research|models
+  world-state --fresh [scope]  # 强制立刻刷新并打印指定维度
+"""
+import argparse, base64, collections, fcntl, glob, json, os, re, shutil, sqlite3, subprocess, sys, time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+TZ = ZoneInfo("Asia/Shanghai")
+BOARD = "/data/agents/board"
+JSON_OUT = f"{BOARD}/LIVE-STATE.json"
+MD_OUT = f"{BOARD}/LIVE-STATE.md"
+LOCK_FILE = os.path.expanduser("~/.local/state/world-state.lock")
+WORKERS_DIR = "/data/agents/workers"
+JOBS_DIR = "/data/agents/jobs"
+ROUTER_CORE = "/data/agents/router/core"
+CLEARML_PY = os.path.expanduser("~/clearml-sdk/bin/python")
+AGY_TASK = os.path.expanduser("~/opt/bin/agy-task")
+FAILOVER_LOG = "/data/agents/secrets/key_failover.log"
+STALE_SEC = 180
+
+
+def now_str(ts=None):
+    return datetime.fromtimestamp(ts or time.time(), TZ).strftime("%m-%d %H:%M:%S")
+
+
+def atomic_write(path, text):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+# ---------------- 维度 1：gpu（GPU 采样 + AutoDL q ls + ClearML 队列） ----------------
+def probe_gpu():
+    now = time.time()
+    cards = []
+    online_autodl = []
+    db_p = "/data/gpu_meter/samples.db"
+    if os.path.exists(db_p):
+        try:
+            sc = sqlite3.connect(f"file:{db_p}?mode=ro", uri=True)
+            rows = sc.execute(
+                """select s.host, s.gpu, s.util, s.mem_used, s.mem_total, s.ts, s.name
+                   from s join (select host, gpu, max(ts) as mts from s where ts > ? and gpu >= 0 group by host, gpu) m
+                   on s.host=m.host and s.gpu=m.gpu and s.ts=m.mts
+                   order by s.host, s.gpu""",
+                (int(now) - 180,),
+            ).fetchall()
+            sc.close()
+            for host, gpu, util, mem, mtot, mts, gname in rows:
+                u = round(float(util or 0), 1)
+                m = int(mem or 0)
+                mt = int(mtot or 0)
+                age = max(0, int(now - mts))
+                short_name = (gname or "").replace("NVIDIA GeForce ", "").replace("NVIDIA ", "").strip()
+                # Windows 本地桌面常驻占 800-1500MB，阈值与 Linux AutoDL 区分开
+                busy = (u >= 10) or (m >= 500 if host.startswith("autodl") else m >= 2200)
+                cards.append({
+                    "host": host, "gpu": gpu, "name": short_name, "util": u, "mem_mb": m, "mem_total_mb": mt,
+                    "age_s": age, "state": "在跑" if busy else "空闲",
+                })
+                if host.startswith("autodl") and host not in online_autodl:
+                    online_autodl.append(host)
+        except Exception as e:
+            cards.append({"error": str(e)})
+
+    def _qls(h):
+        try:
+            r = subprocess.run(
+                ["timeout", "8", "ssh", "-o", "ConnectTimeout=5", "-o", "BatchMode=yes", h, 'if command -v q >/dev/null 2>&1; then q ls; elif [ -x /root/r0/autodl/q.sh ]; then /root/r0/autodl/q.sh ls; fi'],
+                capture_output=True, text=True, errors="replace", timeout=10,
+            )
+            run_l, pend_cnt, hb = [], 0, ""
+            sec = ""
+            for l in (r.stdout or "").splitlines():
+                ls = l.strip()
+                if ls.startswith("-- running"):
+                    sec = "run"; continue
+                if ls.startswith("-- pending"):
+                    sec = "pend"; continue
+                if ls.startswith("-- done"):
+                    sec = "done"; continue
+                if ls.startswith("-- runner"):
+                    hb = ls.replace("-- runner", "").strip(); sec = ""; continue
+                if sec == "run" and ls:
+                    run_l.append(ls.split()[0])
+                elif sec == "pend" and ls:
+                    pend_cnt += 1
+            return h, {"running": run_l, "pending": pend_cnt, "heartbeat": hb}
+        except Exception as e:
+            return h, {"error": str(e)[:80]}
+
+    autodl_q = {}
+    if online_autodl:
+        with ThreadPoolExecutor(max_workers=min(4, len(online_autodl))) as ex:
+            for h, info in ex.map(_qls, online_autodl):
+                autodl_q[h] = info
+
+    # ClearML 实时队列
+    clearml_q = {}
+    if os.path.exists(CLEARML_PY):
+        code = (
+            "import json; from clearml.backend_api.session.client import APIClient; c=APIClient(); "
+            "qm={q.id:q.name for q in c.queues.get_all()}; "
+            "res={qn:{'running':[],'queued':0} for qn in qm.values() if qn.startswith('gpu-') or qn in ('fhy-desk','fhy-laptop')}; "
+            "ts=c.tasks.get_all(status=['in_progress','queued'], only_fields=['name','status','execution.queue']); "
+            "[res.setdefault(qm.get(getattr(getattr(t,'execution',None),'queue',None),'?'),{'running':[],'queued':0})['running'].append(t.name) "
+            "if str(t.status)=='in_progress' else res.setdefault(qm.get(getattr(getattr(t,'execution',None),'queue',None),'?'),{'running':[],'queued':0}).__setitem__('queued', res[qm.get(getattr(getattr(t,'execution',None),'queue',None),'?')]['queued']+1) for t in ts]; "
+            "print(json.dumps(res, ensure_ascii=False))"
+        )
+        try:
+            p = subprocess.run([CLEARML_PY, "-c", code], capture_output=True, text=True, timeout=10)
+            if p.returncode == 0 and p.stdout.strip():
+                clearml_q = json.loads(p.stdout.strip().splitlines()[-1])
+        except Exception as e:
+            clearml_q = {"error": str(e)[:80]}
+
+    return {"cards": cards, "autodl_queues": autodl_q, "clearml_queues": clearml_q}
+
+
+# ---------------- 维度 2：hpc（自有设备：NAS + 工位 dell-4080，绝不连超算） ----------------
+def probe_hpc():
+    nas = {}
+    try:
+        cmd = (
+            'df -h /vol1 /vol1/1000/1号硬盘 /vol1/1000/2号硬盘 2>/dev/null | tail -n +2 | while read a b c d e f; do echo "DISK=$f=$d($e)"; done; '
+            'echo "ROLE=$(ls /vol1/1000/ssd/pipeline/role 2>/dev/null | tr \"\n\" \",\")"; '
+            'echo "PULL=$(ls -d /vol1/1000/ssd/pipeline/pull/*.lock 2>/dev/null | wc -l)"; '
+            'echo "ARCH=$(ls /vol1/1000/ssd/pipeline/arch/*.done 2>/dev/null | wc -l)"'
+        )
+        r = subprocess.run(
+            ["timeout", "8", "ssh", "-o", "ConnectTimeout=5", "-o", "BatchMode=yes", "fhy-nas", cmd],
+            capture_output=True, text=True, errors="replace", timeout=10,
+        )
+        if r.returncode == 0:
+            disks, role_s, pull_n, arch_n = [], "", 0, 0
+            for l in r.stdout.splitlines():
+                l = l.strip()
+                if l.startswith("DISK="):
+                    disks.append(l[5:])
+                elif l.startswith("ROLE="):
+                    role_s = l[5:]
+                elif l.startswith("PULL=") and l[5:].strip().isdigit():
+                    pull_n = int(l[5:].strip())
+                elif l.startswith("ARCH=") and l[5:].strip().isdigit():
+                    arch_n = int(l[5:].strip())
+            nas = {
+                "disks": disks,
+                "role_locks": [x for x in role_s.split(",") if x],
+                "pull_locks": pull_n,
+                "arch_done_count": arch_n,
+            }
+        else:
+            nas = {"error": (r.stderr or "ssh failed").strip()[:80]}
+    except Exception as e:
+        nas = {"error": str(e)[:80]}
+
+    # 工位 dell-4080（仅查磁盘和 LS-DYNA 进程，纯 ASCII 输出避免 GBK 报错）
+    dell = {}
+    try:
+        ps = (
+            "$d = Get-PSDrive C,E -ErrorAction SilentlyContinue | ForEach-Object { \"$($_.Name):$([int]($_.Free/1GB))GB_free/$([int](($_.Free+$_.Used)/1GB))GB\" }; "
+            "$p = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match '^ls-?dyna|^lsdyna' } | Select-Object -ExpandProperty ProcessName); "
+            "Write-Output (\"DISK=\" + ($d -join ',') + \"|DYNA=\" + $(if($p.Count){($p | Select-Object -Unique) -join ','}else{'none'}) + \"|DYNA_CNT=\" + $p.Count)"
+        )
+        enc = base64.b64encode(ps.encode("utf-16le")).decode("ascii")
+        r = subprocess.run(
+            ["timeout", "8", "ssh", "-o", "ConnectTimeout=5", "-o", "BatchMode=yes", "dell-4080",
+             "powershell", "-NoProfile", "-EncodedCommand", enc],
+            capture_output=True, text=True, errors="replace", timeout=10,
+        )
+        line = next((l.strip() for l in r.stdout.splitlines() if "DISK=" in l), "")
+        if line:
+            kv = dict(item.split("=", 1) for item in line.split("|") if "=" in item)
+            dell = kv
+        else:
+            dell = {"error": "无返回（可能离线）"}
+    except Exception as e:
+        dell = {"error": str(e)[:80]}
+
+    # hpc-ops 看板最近 2 条
+    recent = []
+    try:
+        lines = [l.strip() for l in open(f"{BOARD}/hpc-ops.md", encoding="utf-8", errors="replace") if l.strip().startswith("- ")]
+        recent = [l[:160] for l in lines[-2:]]
+    except OSError:
+        pass
+    return {"nas": nas, "dell_4080": dell, "recent_hpc_board": recent}
+
+
+# ---------------- 维度 3：infra（Beszel 主机 + fhy-center 磁盘/内存 + systemd 服务） ----------------
+def probe_infra():
+    hosts = []
+    try:
+        sys.path.insert(0, ROUTER_CORE)
+        import router_core
+        for s in router_core.systems():
+            hosts.append({"name": s.get("name"), "status": s.get("status")})
+    except Exception as e:
+        hosts = [{"error": str(e)[:80]}]
+
+    # 本机磁盘与内存
+    disks = {}
+    for mp in ("/", "/data"):
+        if os.path.exists(mp):
+            du = shutil.disk_usage(mp)
+            disks[mp] = f"余{du.free // (1024**3)}GB/{du.total // (1024**3)}GB({round(du.used*100/du.total)}%)"
+    mem = ""
+    try:
+        mi = dict(l.split(":", 1) for l in open("/proc/meminfo") if ":" in l)
+        tot = int(mi["MemTotal"].split()[0]) // 1024
+        avail = int(mi["MemAvailable"].split()[0]) // 1024
+        mem = f"可用{avail}MB/{tot}MB"
+    except Exception:
+        pass
+
+    svcs = {}
+    want = [
+        "clash-verge-core.service", "gpu-meter.service", "ml-train-events.service",
+        "ml-train-desk-gate.service", "fhy-router-wechat.service",
+        "fhy-router-inbox.timer", "fhy-router-watch.timer", "fhy-world-state.timer",
+    ]
+    try:
+        p = subprocess.run(["systemctl", "--user", "is-active"] + want, capture_output=True, text=True, timeout=5)
+        outs = p.stdout.strip().splitlines()
+        for w, st in zip(want, outs):
+            svcs[w.replace(".service", "")] = st
+    except Exception:
+        pass
+        mem_sync = {}
+    msf = os.path.expanduser("~/.local/state/mem-sync/status.json")
+    if os.path.exists(msf):
+        try:
+            ms = json.load(open(msf, encoding="utf-8"))
+            mem_sync = {"state": ms.get("state"), "head": ms.get("head"), "last_sync": (ms.get("last_sync_str") or "")[5:16], "conflicts": len(ms.get("open_conflicts") or [])}
+        except Exception:
+            pass
+    return {"beszel_hosts": hosts, "fhy_center_disks": disks, "fhy_center_mem": mem, "services": svcs, "mem_sync": mem_sync}
+
+
+# ---------------- 维度 4：workers（活任务 + 调度 .next + 锁 + HOLD） ----------------
+def probe_workers():
+    now = time.time()
+    live_jobs = []
+    if os.path.isdir(JOBS_DIR):
+        for j in sorted(os.listdir(JOBS_DIR)):
+            d = f"{JOBS_DIR}/{j}"
+            if os.path.exists(f"{d}/exit"):
+                continue
+            try:
+                pid = int(open(f"{d}/pid").read().strip())
+                os.kill(pid, 0)
+                m = json.load(open(f"{d}/meta.json"))
+                args = m.get("args") or []
+                model = args[args.index("--model") + 1] if "--model" in args else "默认"
+                ev = f"{d}/events.jsonl"
+                idle_s = int(now - os.path.getmtime(ev)) if os.path.exists(ev) else -1
+                dur_m = round((now - m.get("started", now)) / 60, 1)
+                live_jobs.append({
+                    "job": j, "target": m.get("target"), "model": model,
+                    "engine": "Gemini" if model.startswith("gemini-") else ("Codex" if model.startswith("gpt-") else "Claude"),
+                    "running_min": dur_m, "last_ev_ago_s": idle_s,
+                })
+            except Exception:
+                continue
+
+    nexts = {}
+    for w in ("ml-train", "hpc-ops", "overseer"):
+        sd = f"{WORKERS_DIR}/{w}/sched"
+        if not os.path.isdir(sd):
+            continue
+        wn = {}
+        for nf in sorted(glob.glob(f"{sd}/*.next")):
+            r = os.path.basename(nf)[:-5]
+            txt = open(nf, encoding="utf-8", errors="replace").readline().strip()
+            if txt and not txt.startswith("none") and (now - os.path.getmtime(nf) < 7 * 86400) and r not in ("1_dispatch", "2_collect"):
+                wn[r] = txt[:80]
+        if os.path.exists(f"{sd}/PAUSE"):
+            wn["PAUSE"] = "已暂停"
+        if wn:
+            nexts[w] = wn
+
+    hold_p = f"{WORKERS_DIR}/ml-train/sched/HOLD_NEW_AUTODL"
+    hold = open(hold_p, encoding="utf-8").read().strip()[:140] if os.path.exists(hold_p) else ""
+    locks = [p.replace(f"{WORKERS_DIR}/", "") for p in sorted(glob.glob(f"{WORKERS_DIR}/*/sched/*.lock"))]
+    return {"live_jobs": live_jobs, "next_schedule": nexts, "active_locks": locks, "hold_new_autodl": hold or None}
+
+
+# ---------------- 维度 5：research（活跃 Idea + 最新实验 + 复核单 + 科研体检） ----------------
+def probe_research():
+    res_dir = f"{WORKERS_DIR}/ml-train/tree/results"
+    ideas = []
+    try:
+        txt = open(f"{res_dir}/ideas.md", encoding="utf-8", errors="replace").read()
+        hdrs = re.findall(r"(?m)^##\s+(.+)$", txt)
+        ideas = [h.strip()[:90] for h in hdrs[-3:]]
+    except OSError:
+        pass
+
+    latest_exps = []
+    try:
+        lines = [l.strip() for l in open(f"{res_dir}/r0_summary.md", encoding="utf-8", errors="replace") if l.strip().startswith("|") and "---" not in l and "实验名" not in l]
+        for l in lines[-5:]:
+            cols = [c.strip() for c in l.strip("|").split("|")]
+            if len(cols) >= 8:
+                latest_exps.append(f"{cols[0]}({cols[1]},s={cols[4]}): rel={cols[6]}, mae={cols[7]}")
+    except OSError:
+        pass
+
+    reviews = []
+    rdir = f"{WORKERS_DIR}/ml-train/sched/review"
+    if os.path.isdir(rdir):
+        for n in sorted(os.listdir(rdir)):
+            if n.startswith(".") or n == "archive" or "selftest" in n:
+                continue
+            d = f"{rdir}/{n}"
+            if not os.path.isdir(d) or not os.path.exists(f"{d}/req.json"):
+                continue
+            try:
+                req = json.load(open(f"{d}/req.json", encoding="utf-8"))
+                dec = json.load(open(f"{d}/decision.json", encoding="utf-8")) if os.path.exists(f"{d}/decision.json") else {}
+                st = dec.get("status", "进行中")
+                if st in ("进行中", "pending_user", "revise"):
+                    reviews.append({"id": n, "gate": req.get("gate"), "status": st, "title": req.get("title", "")[:70]})
+            except Exception:
+                pass
+
+    health = ""
+    hp = f"{res_dir}/gemini_health.md"
+    if os.path.exists(hp):
+        try:
+            hl = open(hp, encoding="utf-8", errors="replace").read().splitlines()
+            hdr = hl[0] if hl else ""
+            one = next((l for l in hl[:6] if l.startswith(">")), "")
+            health = f"{hdr} | {one}".strip(" |")[:180]
+        except OSError:
+            pass
+    return {"latest_ideas": ideas, "latest_exps": latest_exps, "open_reviews": reviews, "health": health}
+
+
+# ---------------- 维度 6：models（三路模型近 6h + agy 状态 + 网关告警） ----------------
+def probe_models():
+    agy = {}
+    try:
+        p = subprocess.run([AGY_TASK, "--status"], capture_output=True, text=True, timeout=6)
+        if p.returncode == 0:
+            d = json.loads(p.stdout)
+            agy = {
+                "last_5h": f"{d['last_5h']}/{d['max_5h']}",
+                "last_24h": f"{d['last_24h']}/{d['max_day']}",
+                "interactive_5h": f"{d.get('interactive_5h', 0)}/{d.get('interactive_max_5h', 60)}",
+                "interactive_24h": f"{d.get('interactive_24h', 0)}/{d.get('interactive_max_day', 240)}",
+                "cooldown": d.get("cooldown"),
+            }
+    except Exception as e:
+        agy = {"error": str(e)[:60]}
+
+    # 近 6h jobs 简要统计
+    cutoff = time.time() - 6 * 3600
+    c_cnt, c_cost, x_cnt, fail_cnt = 0, 0.0, 0, 0
+    if os.path.isdir(JOBS_DIR):
+        for j in os.listdir(JOBS_DIR):
+            d = f"{JOBS_DIR}/{j}"
+            try:
+                m = json.load(open(f"{d}/meta.json"))
+                if m.get("started", 0) < cutoff:
+                    continue
+                args = m.get("args") or []
+                model = args[args.index("--model") + 1] if "--model" in args else "claude"
+                if model.startswith("gpt-"):
+                    x_cnt += 1
+                else:
+                    c_cnt += 1
+                ev = f"{d}/events.jsonl"
+                if os.path.exists(ev):
+                    tail_lines = open(ev, encoding="utf-8", errors="replace").readlines()[-15:]
+                    for l in reversed(tail_lines):
+                        if '"type":"result"' in l.replace(" ", ""):
+                            r = json.loads(l)
+                            c_cost += r.get("total_cost_usd") or 0
+                            if r.get("is_error"):
+                                fail_cnt += 1
+                            break
+            except Exception:
+                continue
+
+    # 近 2h 网关故障日志
+    recent_failover = []
+    if os.path.exists(FAILOVER_LOG):
+        try:
+            lines = open(FAILOVER_LOG, encoding="utf-8", errors="replace").readlines()[-8:]
+            cut_s = datetime.fromtimestamp(time.time() - 7200, TZ).strftime("%Y-%m-%d %H:%M")
+            recent_failover = [l.strip()[:120] for l in lines if l[:16] >= cut_s]
+        except OSError:
+            pass
+    return {
+        "agy_gemini": agy,
+        "jobs_6h": {"claude_runs": c_cnt, "claude_cost_usd": round(c_cost, 2), "codex_runs": x_cnt, "claude_errors": fail_cnt},
+        "gateway_alerts_2h": recent_failover,
+    }
+
+
+def render_md(state, scope="all"):
+    ts = state.get("updated_str", "")
+    age = max(0, int(time.time() - state.get("ts", time.time())))
+    out = [f"【全集群实时实况 · {ts}（{age}s前刷新，仅自有设备探针）】"]
+
+    if scope in ("all", "gpu"):
+        g = state.get("gpu") or {}
+        out.append("\n1. 算力与训练队列")
+        for c in g.get("cards", []):
+            if "error" in c:
+                out.append(f"• GPU采样异常：{c['error']}")
+            else:
+                gn = f" [{c['name']}]" if c.get("name") else ""
+                out.append(f"• {c['host']}/gpu{c['gpu']}{gn}：{c['state']}（{c['util']:.0f}%，显存 {c['mem_mb']}/{c['mem_total_mb']} MB）")
+        for h, q in (g.get("autodl_queues") or {}).items():
+            if "error" in q:
+                out.append(f"• {h} 队列异常：{q['error']}")
+            else:
+                out.append(f"• {h} 队列：在跑 {len(q['running'])}（{', '.join(q['running']) or '无'}），待跑 {q['pending']}（{q['heartbeat']}）")
+        cq = g.get("clearml_queues") or {}
+        if "error" in cq:
+            out.append(f"• ClearML 异常：{cq['error']}")
+        else:
+            parts = [f"{k}:跑{len(v['running'])}/排{v['queued']}" for k, v in sorted(cq.items()) if v["running"] or v["queued"]]
+            out.append(f"• ClearML 小卡队列：{('；'.join(parts)) if parts else '全空'}")
+
+    if scope in ("all", "hpc"):
+        h = state.get("hpc") or {}
+        out.append("\n2. 仿真与存储（自有设备，不连超算）")
+        nas = h.get("nas") or {}
+        if "error" in nas:
+            out.append(f"• NAS 异常：{nas['error']}")
+        else:
+            out.append(f"• fhy-nas 磁盘：{' | '.join(nas.get('disks', []))}")
+            out.append(f"• NAS 流水线：已归档 {nas.get('arch_done_count',0)}，pull锁 {nas.get('pull_locks',0)}，角色锁 {nas.get('role_locks') or '无'}")
+        dell = h.get("dell_4080") or {}
+        if "error" in dell:
+            out.append(f"• dell-4080：{dell['error']}")
+        else:
+            out.append(f"• dell-4080：磁盘 {dell.get('DISK','?')} | LS-DYNA 进程 {dell.get('DYNA','none')}({dell.get('DYNA_CNT','0')})")
+
+    if scope in ("all", "infra"):
+        inf = state.get("infra") or {}
+        out.append("\n3. 主机与后台服务")
+        hs = inf.get("beszel_hosts") or []
+        down = [x["name"] for x in hs if x.get("status") != "up" and "name" in x]
+        up_n = sum(1 for x in hs if x.get("status") == "up")
+        out.append(f"• Beszel 主机：{up_n}/{len(hs)} 在线" + (f"（离线：{', '.join(down)}）" if down else "（全在线）"))
+        out.append(f"• fhy-center：{' '.join(f'{k}:{v}' for k,v in (inf.get('fhy_center_disks') or {}).items())} | 内存 {inf.get('fhy_center_mem','')}")
+        bad_svc = [f"{k}={v}" for k, v in (inf.get("services") or {}).items() if v != "active"]
+        out.append(f"• 后台服务：{'全部正常' if not bad_svc else '异常：' + ', '.join(bad_svc)}")
+        ms = inf.get("mem_sync") or {}
+        if ms:
+            out.append(f"• 共享记忆同步：{ms.get('state','?')} @ {ms.get('head','?')}（{ms.get('last_sync','?')}，待审冲突 {ms.get('conflicts',0)}）")
+
+    if scope in ("all", "workers"):
+        w = state.get("workers") or {}
+        out.append("\n4. Worker 与调度实况")
+        lj = w.get("live_jobs") or []
+        if lj:
+            for j in lj:
+                out.append(f"• 在跑：{j['target']} [{j['engine']} {j['model']}] 已跑 {j['running_min']}m（{j['last_ev_ago_s']}s前有输出）")
+        else:
+            out.append("• 当前无正在运行的 worker 会话")
+        if w.get("hold_new_autodl"):
+            out.append(f"• 硬门禁冻结：{w['hold_new_autodl']}")
+        if w.get("active_locks"):
+            out.append(f"• 活跃锁：{', '.join(w['active_locks'])}")
+        for wn, nxs in (w.get("next_schedule") or {}).items():
+            out.append(f"• {wn} 下次唤醒：" + "；".join(f"{r}→{v[:22]}" for r, v in nxs.items()))
+
+    if scope in ("all", "research"):
+        r = state.get("research") or {}
+        out.append("\n5. 科研进展与监督")
+        if r.get("latest_ideas"):
+            out.append("• 最新 Idea：" + " | ".join(r["latest_ideas"]))
+        if r.get("open_reviews"):
+            out.append("• 未结复核：" + "；".join(f"{x['id']}(闸门{x['gate']}/{x['status']}):{x['title']}" for x in r["open_reviews"]))
+        else:
+            out.append("• 未结复核：无")
+        if r.get("health"):
+            out.append(f"• 最新体检：{r['health']}")
+        if r.get("latest_exps"):
+            out.append("• 最近出炉：" + "；".join(r["latest_exps"][-3:]))
+
+    if scope in ("all", "models"):
+        m = state.get("models") or {}
+        out.append("\n6. 三路模型健康")
+        ag = m.get("agy_gemini") or {}
+        j6 = m.get("jobs_6h") or {}
+        out.append(f"• Gemini(Ultra)：交互 5h {ag.get('interactive_5h','?')}/24h {ag.get('interactive_24h','?')} | 后台 5h {ag.get('last_5h','?')}/24h {ag.get('last_24h','?')}，冷却 {ag.get('cooldown') or '无'}")
+        out.append(f"• 近 6h 任务：Codex {j6.get('codex_runs',0)} 次 | Claude {j6.get('claude_runs',0)} 次(${j6.get('claude_cost_usd',0)}) | 报错 {j6.get('claude_errors',0)}")
+        ga = m.get("gateway_alerts_2h") or []
+        out.append(f"• 近 2h 网关异常：{'无' if not ga else str(len(ga)) + '条（最新：' + ga[-1][:70] + '）'}")
+
+    return "\n".join(out)
+
+
+def refresh():
+    os.makedirs(os.path.dirname(LOCK_FILE), exist_ok=True)
+    lk = open(LOCK_FILE, "w")
+    fcntl.flock(lk, fcntl.LOCK_EX)
+    t0 = time.time()
+    probes = {
+        "gpu": probe_gpu,
+        "hpc": probe_hpc,
+        "infra": probe_infra,
+        "workers": probe_workers,
+        "research": probe_research,
+        "models": probe_models,
+    }
+    state = {"ts": time.time(), "updated_str": now_str()}
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        futs = {k: ex.submit(fn) for k, fn in probes.items()}
+        for k, f in futs.items():
+            try:
+                state[k] = f.result(timeout=15)
+            except Exception as e:
+                state[k] = {"error": str(e)[:120]}
+    state["elapsed_s"] = round(time.time() - t0, 2)
+    atomic_write(JSON_OUT, json.dumps(state, ensure_ascii=False, indent=2))
+    atomic_write(MD_OUT, render_md(state, "all") + "\n")
+    return state
+
+
+def load_or_refresh(force=False):
+    if not force and os.path.exists(JSON_OUT):
+        try:
+            st = json.load(open(JSON_OUT, encoding="utf-8"))
+            if time.time() - st.get("ts", 0) <= STALE_SEC:
+                return st
+        except Exception:
+            pass
+    return refresh()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--show", nargs="?", const="all", default=None, help="显示指定维度（过旧自动刷新）")
+    ap.add_argument("--fresh", nargs="?", const="all", default=None, help="强制立即刷新并显示")
+    ap.add_argument("--json", action="store_true", help="输出 JSON")
+    a = ap.parse_args()
+
+    if a.fresh is not None:
+        st = load_or_refresh(force=True)
+        print(json.dumps(st if a.fresh == "all" else st.get(a.fresh), ensure_ascii=False, indent=2) if a.json else render_md(st, a.fresh))
+        return 0
+    if a.show is not None:
+        st = load_or_refresh(force=False)
+        print(json.dumps(st if a.show == "all" else st.get(a.show), ensure_ascii=False, indent=2) if a.json else render_md(st, a.show))
+        return 0
+    st = refresh()
+    print(f"[world-state] refreshed in {st['elapsed_s']}s at {st['updated_str']}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

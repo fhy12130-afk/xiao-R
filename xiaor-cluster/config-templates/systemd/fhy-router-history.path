@@ -1,0 +1,9 @@
+[Unit]
+Description=Refresh Router chats when WeChat writes an exchange
+
+[Path]
+PathChanged=%h/.weclaw/logs
+Unit=fhy-router-history.service
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,37 @@
+#!/bin/bash
+# 2026-11-15 以某个 worker 的身份跑一次任务：先读信箱，再启动对应的 CLI。
+#   wrun <worker> "<prompt>" [--continue]
+# 信箱内容会作为这次任务的前置消息拼进 prompt；读完即标记已读。
+set -euo pipefail
+B=${AGENTS:-/data/agents}
+if [ $# -lt 1 ]; then
+  echo '用法: wrun <worker> "<prompt>" [--continue]'
+  exit 2
+fi
+name=$1
+prompt=${2:-}
+flag=${3:-}
+w=$B/workers/$name
+if [ ! -d "$w" ]; then echo "没有这个 worker: $name"; exit 1; fi
+. "$w/worker.env"
+if [ -z "$prompt" ]; then
+  prompt="读一下你的邮箱和当前工作树，报告状态，然后待命。"
+fi
+mail=$("$HOME/opt/bin/wmsg" read "$name" | grep -vE '^(--- 共|\(没有新消息\))' || true)
+full=$prompt
+if [ -n "$mail" ]; then
+  full="【来自其他 worker 的消息】
+$mail
+
+【你自己的任务】
+$prompt"
+fi
+cd "$w/tree"
+ts=$(date +%Y%m%d-%H%M%S)
+log="$w/logs/$ts.log"
+printf '%s\n' "$full" > "$log.in"
+if [ -n "${CLAUDE_CONFIG_DIR:-}" ]; then
+  claude -p $flag 2>&1 < "$log.in" | tee "$log"
+else
+  codex exec --skip-git-repo-check - 2>&1 < "$log.in" | tee "$log"
+fi

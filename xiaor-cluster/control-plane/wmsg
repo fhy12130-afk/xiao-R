@@ -1,0 +1,105 @@
+#!/bin/bash
+# 2026-11-15 worker 之间的信箱（纯文件，无锁竞争；一条消息一个文件）
+#   wmsg send <from> <to|all> <正文...>
+#   wmsg list [<who>]        未读的
+#   wmsg read <who>          读全部未读并标记已读
+# 2026-12-05 加固：严格校验收件人（仅允许 router / all / 含 worker.env 的真实 worker），禁止按空格分词或凭空建目录
+set -euo pipefail
+B=${AGENTS:-/data/agents}
+usage() { sed -n "2,5p" "$0" >&2; exit 2; }
+is_valid_worker() {
+  local w="$1"
+  [[ "$w" =~ ^[A-Za-z0-9._-]+$ ]] && [ "$w" != "." ] && [ "$w" != ".." ] && [ -f "$B/workers/$w/worker.env" ]
+}
+valid_workers_list() {
+  local names=("router")
+  for d in "$B"/workers/*/; do
+    [ -f "${d}worker.env" ] && names+=("$(basename "$d")")
+  done
+  printf "%s " "${names[@]}"
+}
+[ $# -ge 2 ] || usage
+case "$1" in
+send)
+  if [ $# -lt 4 ]; then
+    echo "wmsg send 参数不足：需要 wmsg send <from> <to|all> <正文...>（注意别漏写 <from>）" >&2
+    exit 2
+  fi
+  from="$2"; to="$3"; shift 3; body="$*"
+  if [ -z "$from" ] || [[ "$from" =~ [[:space:]/] ]]; then
+    echo "wmsg send 非法发件人: $from" >&2
+    exit 2
+  fi
+  if [ -z "${body//[[:space:]]/}" ]; then
+    echo "wmsg send 正文不能为空" >&2
+    exit 2
+  fi
+  IFS=, read -r -a targets <<< "$to"
+  if [ ${#targets[@]} -eq 0 ]; then
+    echo "wmsg send 收件人为空" >&2
+    exit 2
+  fi
+  # 先全量校验收件人，避免部分成功或误把正文当目录名
+  for t in "${targets[@]}"; do
+    if [ "$t" != "all" ] && [ "$t" != "router" ] && ! is_valid_worker "$t"; then
+      echo "wmsg send 拒绝非法收件人: '$t'" >&2
+      echo "用法: wmsg send <from> <to|all> <正文...>（可用目标: $(valid_workers_list)all）" >&2
+      exit 2
+    fi
+  done
+  ts=$(date +%s%N)
+  for t in "${targets[@]}"; do
+    if [ "$t" = "all" ]; then
+      for d in "$B"/workers/*/; do
+        [ -f "${d}worker.env" ] || continue
+        n=$(basename "$d")
+        [ "$n" = "$from" ] && continue
+        mkdir -p "${d}mailbox/inbox"
+        printf "%s\t%s\t%s\n" "$from" "$(date -Is)" "$body" > "${d}mailbox/inbox/$ts.$from.msg"
+      done
+    else
+      if [ "$t" = "router" ]; then
+        box="$B/router/mailbox/inbox"
+      else
+        box="$B/workers/$t/mailbox/inbox"
+      fi
+      mkdir -p "$box"
+      printf "%s\t%s\t%s\n" "$from" "$(date -Is)" "$body" > "$box/$ts.$from.msg"
+    fi
+  done
+  echo "sent -> $to" ;;
+list)
+  who="${2:-${WORKER_NAME:-}}"
+  [ -n "$who" ] || { echo "要说清楚谁（或设 WORKER_NAME）" >&2; exit 2; }
+  if [ "$who" = "router" ]; then
+    base="$B/router/mailbox"
+  elif is_valid_worker "$who"; then
+    base="$B/workers/$who/mailbox"
+  else
+    echo "wmsg list 未知目标: $who" >&2
+    exit 2
+  fi
+  ls -1 "$base/inbox" 2>/dev/null | grep -v "^read-" || echo "(空)"
+  echo "--- 已读"
+  ls -1 "$base/read" 2>/dev/null || echo "(空)" ;;
+read)
+  who="${2:-}"
+  if [ "$who" = "router" ]; then
+    base="$B/router/mailbox"
+  elif is_valid_worker "$who"; then
+    base="$B/workers/$who/mailbox"
+  else
+    echo "wmsg read 未知目标: $who" >&2
+    exit 2
+  fi
+  i="$base/inbox"; r="$base/read"
+  mkdir -p "$i" "$r"; n=0
+  for f in "$i"/*.msg; do
+    [ -e "$f" ] || continue
+    cat "$f"
+    mv "$f" "$r/read-$(basename "$f")"
+    n=$((n+1))
+  done
+  [ $n -gt 0 ] && echo "--- 共 $n 条" || echo "(没有新消息)" ;;
+*) usage ;;
+esac

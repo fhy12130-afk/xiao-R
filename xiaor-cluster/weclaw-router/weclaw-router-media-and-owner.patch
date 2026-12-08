@@ -1,0 +1,801 @@
+diff --git a/internal/bridge/bridge.go b/internal/bridge/bridge.go
+index 4f61c55..6600e7e 100644
+--- a/internal/bridge/bridge.go
++++ b/internal/bridge/bridge.go
+@@ -334,7 +334,7 @@ func (b *Bridge) handleSend(w http.ResponseWriter, r *http.Request) {
+ 
+ 	if req.Text != "" {
+ 		plainText := sender.MarkdownToPlainText(req.Text)
+-		if err := b.snd.SendText(ctx, client, req.To, "", plainText); err != nil {
++		if err := b.snd.SendText(ctx, client, req.To, b.router.ReplyToken(client.UserID(), req.To), plainText); err != nil {
+ 			writeJSONError(w, "send failed: "+err.Error(), http.StatusInternalServerError)
+ 			return
+ 		}
+diff --git a/internal/ilink/cdn.go b/internal/ilink/cdn.go
+index 4d3fc85..6c0432b 100644
+--- a/internal/ilink/cdn.go
++++ b/internal/ilink/cdn.go
+@@ -1,12 +1,14 @@
+ package ilink
+ 
+ import (
++	"bytes"
+ 	"context"
+ 	"crypto/md5"
+ 	"encoding/hex"
+ 	"fmt"
+ 	"io"
+ 	"net/http"
++	"os"
+ 	"path/filepath"
+ 	"strings"
+ 	"time"
+@@ -143,3 +145,176 @@ func classifyMediaType(contentType, url string) int {
+ 	}
+ 	return MediaTypeFile
+ }
++
++// DownloadMedia fetches and decrypts an inbound iLink media attachment.
++// extraKeys may supply item-level AES keys (e.g. ImageItem.AESKey) checked before media.AESKey.
++func (c *Client) DownloadMedia(ctx context.Context, media *MediaInfo, fallbackURL string, extraKeys ...string) ([]byte, error) {
++	raw, err := c.CDNDownload(ctx, media, fallbackURL)
++	if err != nil {
++		return nil, err
++	}
++	candidates := append([]string{}, extraKeys...)
++	if media != nil && media.AESKey != "" {
++		candidates = append(candidates, media.AESKey)
++	}
++	var lastKeyErr, lastDecErr error
++	triedDecrypt := false
++	for _, cand := range candidates {
++		if strings.TrimSpace(cand) == "" {
++			continue
++		}
++		key, keyErr := ParseAESKey(cand)
++		if keyErr != nil {
++			lastKeyErr = keyErr
++			continue
++		}
++		triedDecrypt = true
++		pt, decErr := DecryptFromCDN(raw, key)
++		if decErr == nil {
++			return pt, nil
++		}
++		lastDecErr = decErr
++	}
++	// Some CDN responses (or encrypt_type == 0 / direct fallback URLs) are already plaintext.
++	if looksLikeKnownPlaintext(raw) {
++		return raw, nil
++	}
++	if !triedDecrypt && media != nil && media.EncryptType == 0 {
++		return raw, nil
++	}
++	if lastDecErr != nil {
++		return nil, fmt.Errorf("decrypt media: %w", lastDecErr)
++	}
++	if lastKeyErr != nil {
++		return nil, fmt.Errorf("parse media key: %w", lastKeyErr)
++	}
++	return nil, fmt.Errorf("parse media key: empty aes key")
++}
++
++func looksLikeKnownPlaintext(b []byte) bool {
++	if len(b) < 4 {
++		return false
++	}
++	switch {
++	case bytes.HasPrefix(b, []byte{0xFF, 0xD8, 0xFF}): // JPEG
++		return true
++	case bytes.HasPrefix(b, []byte{0x89, 'P', 'N', 'G'}): // PNG
++		return true
++	case bytes.HasPrefix(b, []byte("GIF8")): // GIF
++		return true
++	case len(b) >= 12 && bytes.HasPrefix(b, []byte("RIFF")) && bytes.Equal(b[8:12], []byte("WEBP")):
++		return true
++	case bytes.HasPrefix(b, []byte("%PDF-")): // PDF
++		return true
++	case bytes.HasPrefix(b, []byte{'P', 'K', 0x03, 0x04}): // ZIP / DOCX / XLSX / PPTX
++		return true
++	case bytes.HasPrefix(b, []byte{0xD0, 0xCF, 0x11, 0xE0}): // DOC / XLS / PPT (OLE2)
++		return true
++	case bytes.HasPrefix(b, []byte("#!AMR")), bytes.HasPrefix(b, []byte("\x02#!SILK")), bytes.HasPrefix(b, []byte("#!SILK")):
++		return true
++	case len(b) >= 8 && bytes.Equal(b[4:8], []byte("ftyp")): // MP4 / MOV
++		return true
++	}
++	return false
++}
++
++func detectExtByBytes(kind string, data []byte) string {
++	switch {
++	case bytes.HasPrefix(data, []byte{0xFF, 0xD8, 0xFF}):
++		return ".jpg"
++	case bytes.HasPrefix(data, []byte{0x89, 'P', 'N', 'G'}):
++		return ".png"
++	case bytes.HasPrefix(data, []byte("GIF8")):
++		return ".gif"
++	case len(data) >= 12 && bytes.HasPrefix(data, []byte("RIFF")) && bytes.Equal(data[8:12], []byte("WEBP")):
++		return ".webp"
++	case bytes.HasPrefix(data, []byte("%PDF-")):
++		return ".pdf"
++	case bytes.HasPrefix(data, []byte{'P', 'K', 0x03, 0x04}):
++		return ".zip"
++	case bytes.HasPrefix(data, []byte("\x02#!SILK")), bytes.HasPrefix(data, []byte("#!SILK")):
++		return ".silk"
++	case bytes.HasPrefix(data, []byte("#!AMR")):
++		return ".amr"
++	case len(data) >= 8 && bytes.Equal(data[4:8], []byte("ftyp")):
++		return ".mp4"
++	}
++	switch kind {
++	case "image":
++		return ".jpg"
++	case "voice":
++		return ".silk"
++	case "video":
++		return ".mp4"
++	default:
++		return ".bin"
++	}
++}
++
++// SanitizeFileName keeps Unicode letters (e.g. Chinese) and extensions while blocking path traversal and control chars.
++func SanitizeFileName(name string) string {
++	name = strings.ReplaceAll(name, "\\", "/")
++	name = filepath.Base(strings.TrimSpace(name))
++	if name == "" || name == "." || name == ".." || name == "/" {
++		return ""
++	}
++	var b strings.Builder
++	for _, r := range name {
++		if r < 32 || r == 127 || r == '/' || r == '\\' || r == ':' || r == '*' || r == '?' || r == '"' || r == '<' || r == '>' || r == '|' {
++			b.WriteByte('_')
++			continue
++		}
++		b.WriteRune(r)
++	}
++	cleaned := strings.Trim(b.String(), ". ")
++	if len(cleaned) > 180 {
++		ext := filepath.Ext(cleaned)
++		if len(ext) > 16 {
++			ext = ""
++		}
++		// Truncate safely on rune boundary.
++		runes := []rune(strings.TrimSuffix(cleaned, ext))
++		if len(runes) > 60 {
++			runes = runes[:60]
++		}
++		cleaned = string(runes) + ext
++	}
++	return cleaned
++}
++
++// SaveAttachment writes downloaded attachment bytes to dir with a timestamped collision-free filename.
++func SaveAttachment(dir, kind, origName string, data []byte) (string, error) {
++	if err := os.MkdirAll(dir, 0755); err != nil {
++		return "", fmt.Errorf("mkdir %s: %w", dir, err)
++	}
++	base := SanitizeFileName(origName)
++	if base == "" {
++		base = "wechat-" + kind + detectExtByBytes(kind, data)
++	} else if filepath.Ext(base) == "" && kind != "file" {
++		base += detectExtByBytes(kind, data)
++	}
++	ts := time.Now().Unix()
++	target := filepath.Join(dir, fmt.Sprintf("%d-%s", ts, base))
++	for i := 1; i <= 100; i++ {
++		f, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
++		if err == nil {
++			_, werr := f.Write(data)
++			cerr := f.Close()
++			if werr != nil {
++				_ = os.Remove(target)
++				return "", werr
++			}
++			if cerr != nil {
++				return "", cerr
++			}
++			return target, nil
++		}
++		if !os.IsExist(err) {
++			return "", err
++		}
++		ext := filepath.Ext(base)
++		stem := strings.TrimSuffix(base, ext)
++		target = filepath.Join(dir, fmt.Sprintf("%d-%s-%d%s", ts, stem, i, ext))
++	}
++	return "", fmt.Errorf("too many filename collisions for %s", base)
++}
+diff --git a/internal/ilink/client.go b/internal/ilink/client.go
+index fdf04d3..0834c1d 100644
+--- a/internal/ilink/client.go
++++ b/internal/ilink/client.go
+@@ -9,31 +9,37 @@ import (
+ 	"fmt"
+ 	"io"
+ 	"net/http"
++	"net/url"
+ 	"time"
+ )
+ 
+ const (
+-	defaultBaseURL = "https://ilinkai.weixin.qq.com"
+-	cdnBaseURL     = "https://novac2c.cdn.weixin.qq.com/c2c"
++	defaultBaseURL   = "https://ilinkai.weixin.qq.com"
++	cdnBaseURL       = "https://novac2c.cdn.weixin.qq.com/c2c"
++	maxDownloadBytes = 100 << 20 // 100 MiB safety cap for inbound WeChat attachments
+ )
+ 
+ // Client is an iLink Bot API HTTP client for a single WeChat account.
+ type Client struct {
+-	httpClient *http.Client
+-	baseURL    string
+-	botToken   string
+-	userID     string // ilink_user_id (bot's identity)
+-	xWechatUIN string // base64(decimal(random_uint32))
++	httpClient   *http.Client
++	mediaClient  *http.Client
++	cdnBaseURL   string
++	baseURL      string
++	botToken     string
++	userID       string // ilink_user_id (bot's identity)
++	xWechatUIN   string // base64(decimal(random_uint32))
+ }
+ 
+ // NewClient creates a new iLink client with credentials.
+ func NewClient(creds *Credentials) *Client {
+ 	return &Client{
+-		httpClient: &http.Client{Timeout: 45 * time.Second},
+-		baseURL:    creds.BaseURL,
+-		botToken:   creds.BotToken,
+-		userID:     creds.ILinkUserID,
+-		xWechatUIN: generateXWechatUIN(),
++		httpClient:  &http.Client{Timeout: 45 * time.Second},
++		mediaClient: &http.Client{Timeout: 180 * time.Second},
++		cdnBaseURL:  cdnBaseURL,
++		baseURL:     creds.BaseURL,
++		botToken:    creds.BotToken,
++		userID:      creds.ILinkUserID,
++		xWechatUIN:  generateXWechatUIN(),
+ 	}
+ }
+ 
+@@ -176,6 +182,9 @@ func (c *Client) GetUpdates(ctx context.Context, buf string) (*GetUpdatesRespons
+ 	if err := c.doJSON(req, &resp); err != nil {
+ 		return nil, err
+ 	}
++	if resp.Ret != 0 && resp.ErrCode == 0 {
++		resp.ErrCode = resp.Ret
++	}
+ 	if resp.ErrCode == -14 {
+ 		return nil, ErrSessionExpired
+ 	}
+@@ -195,6 +204,9 @@ func (c *Client) SendMessage(ctx context.Context, req SendMessageRequest) error
+ 	if err := c.doJSON(httpReq, &resp); err != nil {
+ 		return err
+ 	}
++	if resp.Ret != 0 && resp.ErrCode == 0 {
++		resp.ErrCode = resp.Ret
++	}
+ 	if resp.ErrCode != 0 {
+ 		return &iLinkError{code: resp.ErrCode, msg: resp.ErrMsg}
+ 	}
+@@ -278,3 +290,60 @@ func (c *Client) CDNUpload(ctx context.Context, uploadParam, fileKeyHex string,
+ 	}
+ 	return downloadParam, nil
+ }
++
++// CDNDownload fetches raw bytes for an inbound iLink MediaInfo from WeChat CDN.
++func (c *Client) CDNDownload(ctx context.Context, media *MediaInfo, fallbackURL string) ([]byte, error) {
++	var urls []string
++	if media != nil && media.FullURL != "" {
++		urls = append(urls, media.FullURL)
++	}
++	if media != nil && media.EncryptQueryParam != "" {
++		base := c.cdnBaseURL
++		if base == "" {
++			base = cdnBaseURL
++		}
++		urls = append(urls, fmt.Sprintf("%s/download?encrypted_query_param=%s", base, url.QueryEscape(media.EncryptQueryParam)))
++	}
++	if fallbackURL != "" {
++		urls = append(urls, fallbackURL)
++	}
++	if len(urls) == 0 {
++		return nil, fmt.Errorf("cdn download: missing encrypt_query_param and url")
++	}
++
++	hc := c.mediaClient
++	if hc == nil {
++		hc = c.httpClient
++	}
++
++	var lastErr error
++	for _, dlURL := range urls {
++		req, err := http.NewRequestWithContext(ctx, http.MethodGet, dlURL, nil)
++		if err != nil {
++			lastErr = fmt.Errorf("cdn download request: %w", err)
++			continue
++		}
++		resp, err := hc.Do(req)
++		if err != nil {
++			lastErr = fmt.Errorf("cdn download failed: %w", err)
++			continue
++		}
++		if resp.StatusCode != http.StatusOK {
++			snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
++			resp.Body.Close()
++			lastErr = fmt.Errorf("cdn download http %d: %s", resp.StatusCode, string(snippet))
++			continue
++		}
++		data, err := io.ReadAll(io.LimitReader(resp.Body, maxDownloadBytes+1))
++		resp.Body.Close()
++		if err != nil {
++			lastErr = fmt.Errorf("cdn download read: %w", err)
++			continue
++		}
++		if len(data) > maxDownloadBytes {
++			return nil, fmt.Errorf("cdn download exceeds %d MiB safety limit", maxDownloadBytes>>20)
++		}
++		return data, nil
++	}
++	return nil, lastErr
++}
+diff --git a/internal/ilink/crypto.go b/internal/ilink/crypto.go
+index 3a16451..7cb15ba 100644
+--- a/internal/ilink/crypto.go
++++ b/internal/ilink/crypto.go
+@@ -6,6 +6,7 @@ import (
+ 	"encoding/base64"
+ 	"encoding/hex"
+ 	"fmt"
++	"strings"
+ )
+ 
+ // MediaEncryptionKey holds a generated AES key and its various encodings
+@@ -71,3 +72,72 @@ func PaddedSize(plaintextLen int) int {
+ 	padLen := aes.BlockSize - (plaintextLen % aes.BlockSize)
+ 	return plaintextLen + padLen
+ }
++
++// ParseAESKey decodes an iLink media AES-128 key from one or more candidate strings.
++// iLink encodes keys in three forms across item types:
++//  1. 32-char hex string (e.g. image_item.aeskey) -> 16 raw bytes
++//  2. base64(16 raw bytes) (e.g. image_item.media.aes_key) -> 16 raw bytes
++//  3. base64(32-char hex ASCII string) (e.g. file_item/voice_item/video_item media.aes_key) -> 16 raw bytes
++func ParseAESKey(candidates ...string) ([]byte, error) {
++	var lastErr error
++	for _, raw := range candidates {
++		s := strings.TrimSpace(raw)
++		if s == "" {
++			continue
++		}
++		if len(s) == aes.BlockSize*2 {
++			if b, err := hex.DecodeString(s); err == nil && len(b) == aes.BlockSize {
++				return b, nil
++			}
++		}
++		decoded, err := base64.StdEncoding.DecodeString(s)
++		if err != nil {
++			decoded, err = base64.RawStdEncoding.DecodeString(s)
++		}
++		if err != nil {
++			lastErr = fmt.Errorf("base64 decode aes key: %w", err)
++			continue
++		}
++		if len(decoded) == aes.BlockSize {
++			return decoded, nil
++		}
++		if len(decoded) == aes.BlockSize*2 {
++			if b, err := hex.DecodeString(strings.TrimSpace(string(decoded))); err == nil && len(b) == aes.BlockSize {
++				return b, nil
++			}
++		}
++		lastErr = fmt.Errorf("unexpected decoded aes key length %d", len(decoded))
++	}
++	if lastErr != nil {
++		return nil, lastErr
++	}
++	return nil, fmt.Errorf("empty aes key")
++}
++
++// DecryptFromCDN decrypts AES-128-ECB ciphertext with PKCS7 padding downloaded from WeChat CDN.
++func DecryptFromCDN(ciphertext, key []byte) ([]byte, error) {
++	if len(key) != aes.BlockSize {
++		return nil, fmt.Errorf("key must be %d bytes, got %d", aes.BlockSize, len(key))
++	}
++	if len(ciphertext) == 0 || len(ciphertext)%aes.BlockSize != 0 {
++		return nil, fmt.Errorf("ciphertext length %d is not a positive multiple of %d", len(ciphertext), aes.BlockSize)
++	}
++	block, err := aes.NewCipher(key)
++	if err != nil {
++		return nil, err
++	}
++	pt := make([]byte, len(ciphertext))
++	for off := 0; off < len(ciphertext); off += aes.BlockSize {
++		block.Decrypt(pt[off:off+aes.BlockSize], ciphertext[off:off+aes.BlockSize])
++	}
++	padLen := int(pt[len(pt)-1])
++	if padLen < 1 || padLen > aes.BlockSize || padLen > len(pt) {
++		return nil, fmt.Errorf("invalid PKCS7 padding length %d", padLen)
++	}
++	for i := len(pt) - padLen; i < len(pt); i++ {
++		if pt[i] != byte(padLen) {
++			return nil, fmt.Errorf("invalid PKCS7 padding bytes")
++		}
++	}
++	return pt[:len(pt)-padLen], nil
++}
+diff --git a/internal/ilink/types.go b/internal/ilink/types.go
+index 02ffcc6..bf3b1c1 100644
+--- a/internal/ilink/types.go
++++ b/internal/ilink/types.go
+@@ -66,14 +66,23 @@ type MediaInfo struct {
+ 	EncryptQueryParam string `json:"encrypt_query_param"`
+ 	AESKey            string `json:"aes_key"`
+ 	EncryptType       int    `json:"encrypt_type"`
++	FullURL           string `json:"full_url,omitempty"`
+ }
+ 
+ // ImageItem is the content of an image message item.
+ type ImageItem struct {
+ 	Media   *MediaInfo `json:"media,omitempty"`
++	AESKey  string     `json:"aeskey,omitempty"`
++	URL     string     `json:"url,omitempty"`
+ 	MidSize int        `json:"mid_size,omitempty"`
+ }
+ 
++// VoiceItem is the content of a voice message item.
++type VoiceItem struct {
++	Media *MediaInfo `json:"media,omitempty"`
++	Text  string     `json:"text,omitempty"`
++}
++
+ // VideoItem is the content of a video message item.
+ type VideoItem struct {
+ 	Media     *MediaInfo `json:"media,omitempty"`
+@@ -84,16 +93,25 @@ type VideoItem struct {
+ type FileItem struct {
+ 	Media    *MediaInfo `json:"media,omitempty"`
+ 	FileName string     `json:"file_name,omitempty"`
++	MD5      string     `json:"md5,omitempty"`
+ 	Len      string     `json:"len,omitempty"` // plaintext size as string
+ }
+ 
++// RefMessage describes a quoted/referenced message attached to an item.
++type RefMessage struct {
++	MessageItem *MessageItem `json:"message_item,omitempty"`
++	Title       string       `json:"title,omitempty"`
++}
++
+ // MessageItem is a single item in a message's item_list.
+ type MessageItem struct {
+-	Type      int        `json:"type"`
+-	TextItem  *TextItem  `json:"text_item,omitempty"`
+-	ImageItem *ImageItem `json:"image_item,omitempty"`
+-	VideoItem *VideoItem `json:"video_item,omitempty"`
+-	FileItem  *FileItem  `json:"file_item,omitempty"`
++	Type      int         `json:"type"`
++	TextItem  *TextItem   `json:"text_item,omitempty"`
++	ImageItem *ImageItem  `json:"image_item,omitempty"`
++	VoiceItem *VoiceItem  `json:"voice_item,omitempty"`
++	VideoItem *VideoItem  `json:"video_item,omitempty"`
++	FileItem  *FileItem   `json:"file_item,omitempty"`
++	RefMsg    *RefMessage `json:"ref_msg,omitempty"`
+ }
+ 
+ // WeixinMessage is an inbound message received from iLink.
+@@ -142,6 +160,7 @@ type GetUpdatesRequest struct {
+ 
+ // GetUpdatesResponse is the response body from /getupdates.
+ type GetUpdatesResponse struct {
++	Ret           int             `json:"ret"`
+ 	ErrCode       int             `json:"errcode"`
+ 	ErrMsg        string          `json:"errmsg"`
+ 	Msgs          []WeixinMessage `json:"msgs"`
+@@ -169,6 +188,7 @@ type QRCodeStatusResponse struct {
+ 
+ // SendMessageResponse is the response from /sendmessage.
+ type SendMessageResponse struct {
++	Ret     int    `json:"ret"`
+ 	ErrCode int    `json:"errcode"`
+ 	ErrMsg  string `json:"errmsg"`
+ }
+diff --git a/internal/router/router.go b/internal/router/router.go
+index cd76894..c2fb828 100644
+--- a/internal/router/router.go
++++ b/internal/router/router.go
+@@ -2,7 +2,13 @@ package router
+ 
+ import (
+ 	"context"
++	"crypto/md5"
++	"encoding/hex"
++	"encoding/json"
++	"fmt"
+ 	"log"
++	"os"
++	"path/filepath"
+ 	"strings"
+ 	"sync"
+ 	"time"
+@@ -82,6 +88,20 @@ func (r *Router) HandleMessage(msg *ilink.WeixinMessage, accountID string, clien
+ 	contextToken := msg.ContextToken
+ 	contextKey := accountID + "|" + userID
+ 
++	// Only the paired owner may reach the local dispatcher, download attachments, or switch agents.
++	home, err := os.UserHomeDir()
++	if err != nil {
++		return
++	}
++	raw, err := os.ReadFile(filepath.Join(home, ".weclaw", "router-owner.json"))
++	var owner struct {
++		Account string
++		User    string
++	}
++	if err != nil || json.Unmarshal(raw, &owner) != nil || userID == "" || owner.User != userID || owner.Account != accountID {
++		return
++	}
++
+ 	// Store context token
+ 	r.mu.Lock()
+ 	r.contextTokens[contextKey] = contextToken
+@@ -103,78 +123,31 @@ func (r *Router) HandleMessage(msg *ilink.WeixinMessage, accountID string, clien
+ 		cmdCtx.DefaultAgent = route.EffectiveAgent
+ 	}
+ 
+-	if response, handled := HandleBuiltin(text, cmdCtx); handled {
++	if strings.EqualFold(strings.TrimSpace(text), "/status") || strings.EqualFold(strings.TrimSpace(text), "@status") {
++		response, _ := HandleBuiltin(text, cmdCtx)
+ 		if err := snd.SendText(context.Background(), client, userID, contextToken, response); err != nil {
+ 			log.Printf("[router] send builtin reply: %v", err)
+ 		}
+ 		return
+ 	}
+ 
+-	// Parse command prefix
+-	targetAgent, message, switchDefault := parseCommand(text)
+-	if isSlashLikeAgentPassthrough(text, targetAgent, r.pool) {
+-		targetAgent = ""
+-		message = strings.TrimSpace(text)
+-		switchDefault = false
+-	}
+-
+-	// Resolve default agent for this user
+-	r.mu.RLock()
+-	effectiveDefault := r.defaultAgent
+-	if route.EffectiveAgent != "" {
+-		effectiveDefault = route.EffectiveAgent
+-	} else if userDefault, ok := r.userDefaults[contextKey]; ok {
+-		effectiveDefault = userDefault
+-	}
+-	r.mu.RUnlock()
+-
+-	if targetAgent == "" {
+-		targetAgent = effectiveDefault
+-	}
+-
+-	// Handle agent switch command (no message body)
+-	if switchDefault && targetAgent != "" {
+-		if r.spaces != nil {
+-			var err error
+-			route, err = r.spaces.SetUserDefaultAgent(accountID, userID, targetAgent, r.defaultAgent)
+-			if err != nil {
+-				reply := "Could not persist default agent: " + err.Error()
+-				_ = snd.SendText(context.Background(), client, userID, contextToken, reply)
+-				return
+-			}
+-		} else {
+-			r.mu.Lock()
+-			r.userDefaults[contextKey] = targetAgent
+-			r.mu.Unlock()
+-		}
++	// Send typing indicator early so large file downloads show activity in WeChat.
++	clientID := sender.NewClientID()
++	go snd.SendTyping(context.Background(), client, userID, contextToken)
+ 
+-		var info string
+-		if a, err := r.pool.Get(targetAgent); err == nil {
+-			i := a.Info()
+-			info = i.Type
++	// Download any inbound WeChat attachments (files/images/voice/video) to /data/agents/upload.
++	attachLines := downloadInboundAttachments(context.Background(), msg, client, home)
++	if len(attachLines) > 0 {
++		attachBlock := strings.Join(attachLines, "\n")
++		if strings.TrimSpace(text) == "" {
++			text = attachBlock
+ 		} else {
+-			info = "not available"
++			text = strings.TrimSpace(text) + "\n\n" + attachBlock
+ 		}
+-		reply := "Switched to " + targetAgent + " (" + info + ")"
+-		if route.Space.Name != "" {
+-			reply += " in space " + route.Space.Name
+-		}
+-		if err := snd.SendText(context.Background(), client, userID, contextToken, reply); err != nil {
+-			log.Printf("[router] send switch reply: %v", err)
+-		}
+-		return
+ 	}
+ 
+-	// No agent available
+-	if targetAgent == "" {
+-		reply := "No agent available. Send /help for setup instructions."
+-		_ = snd.SendText(context.Background(), client, userID, contextToken, reply)
+-		return
+-	}
+-
+-	// Send typing indicator (async)
+-	clientID := sender.NewClientID()
+-	go snd.SendTyping(context.Background(), client, userID, contextToken)
++	// The owner bridge persists worker selection and dispatches every message.
++	targetAgent, message := "router", text
+ 
+ 	// Get or create agent
+ 	a, err := r.pool.Get(targetAgent)
+@@ -296,3 +269,164 @@ func isSlashLikeAgentPassthrough(text, parsedAgent string, pool *agent.Pool) boo
+ 
+ 	return true
+ }
++
++// ReplyToken reuses the paired chat context for a notification.
++func (r *Router) ReplyToken(account, user string) string {
++	r.mu.RLock()
++	defer r.mu.RUnlock()
++	return r.contextTokens[account+"|"+user]
++}
++
++func resolveUploadDir(home string) string {
++	if d := strings.TrimSpace(os.Getenv("WECLAW_UPLOAD_DIR")); d != "" {
++		return d
++	}
++	def := "/data/agents/upload"
++	if err := os.MkdirAll(def, 0755); err == nil {
++		return def
++	}
++	return filepath.Join(home, ".weclaw", "uploads")
++}
++
++func formatBytes(n int) string {
++	switch {
++	case n >= 1<<20:
++		return fmt.Sprintf("%.2f MB", float64(n)/float64(1<<20))
++	case n >= 1<<10:
++		return fmt.Sprintf("%.1f KB", float64(n)/float64(1<<10))
++	default:
++		return fmt.Sprintf("%d B", n)
++	}
++}
++
++func mediaDiag(m *ilink.MediaInfo, extraKey, extraURL string) string {
++	if m == nil {
++		return fmt.Sprintf("media=nil extra_key_len=%d has_extra_url=%t", len(strings.TrimSpace(extraKey)), extraURL != "")
++	}
++	return fmt.Sprintf("enc_type=%d has_eqp=%t has_full_url=%t media_key_len=%d extra_key_len=%d has_extra_url=%t",
++		m.EncryptType, m.EncryptQueryParam != "", m.FullURL != "", len(strings.TrimSpace(m.AESKey)), len(strings.TrimSpace(extraKey)), extraURL != "")
++}
++
++func downloadInboundAttachments(ctx context.Context, msg *ilink.WeixinMessage, client *ilink.Client, home string) []string {
++	if msg == nil || client == nil {
++		return nil
++	}
++	uploadDir := resolveUploadDir(home)
++	dlCtx, cancel := context.WithTimeout(ctx, 180*time.Second)
++	defer cancel()
++
++	var lines []string
++	processItem := func(item ilink.MessageItem, prefix string) {
++		switch item.Type {
++		case ilink.ItemTypeFile:
++			if item.FileItem == nil {
++				return
++			}
++			fi := item.FileItem
++			name := strings.TrimSpace(fi.FileName)
++			if name == "" {
++				name = "unnamed-file"
++			}
++			t0 := time.Now()
++			data, err := client.DownloadMedia(dlCtx, fi.Media, "")
++			if err != nil {
++				log.Printf("[router] download file %q failed (%s): %v", name, mediaDiag(fi.Media, "", ""), err)
++				lines = append(lines, fmt.Sprintf("[%s微信收到文件但下载失败] 文件名：%s｜错误：%v", prefix, name, err))
++				return
++			}
++			if fi.MD5 != "" {
++				sum := md5.Sum(data)
++				got := hex.EncodeToString(sum[:])
++				if !strings.EqualFold(got, strings.TrimSpace(fi.MD5)) {
++					log.Printf("[router] file %q md5 mismatch: got=%s want=%s", name, got, fi.MD5)
++				}
++			}
++			saved, err := ilink.SaveAttachment(uploadDir, "file", name, data)
++			if err != nil {
++				log.Printf("[router] save file %q failed: %v", name, err)
++				lines = append(lines, fmt.Sprintf("[%s微信收到文件但保存失败] 文件名：%s｜错误：%v", prefix, name, err))
++				return
++			}
++			log.Printf("[router] saved inbound file %q (%d B) -> %s in %s", name, len(data), saved, time.Since(t0).Round(time.Millisecond))
++			lines = append(lines, fmt.Sprintf("[%s微信收到文件] 文件名：%s｜大小：%s｜已保存路径：%s", prefix, name, formatBytes(len(data)), saved))
++
++		case ilink.ItemTypeImage:
++			if item.ImageItem == nil {
++				return
++			}
++			im := item.ImageItem
++			t0 := time.Now()
++			data, err := client.DownloadMedia(dlCtx, im.Media, im.URL, im.AESKey)
++			if err != nil {
++				log.Printf("[router] download image failed (%s): %v", mediaDiag(im.Media, im.AESKey, im.URL), err)
++				lines = append(lines, fmt.Sprintf("[%s微信收到图片但下载失败] 错误：%v", prefix, err))
++				return
++			}
++			saved, err := ilink.SaveAttachment(uploadDir, "image", "", data)
++			if err != nil {
++				log.Printf("[router] save image failed: %v", err)
++				lines = append(lines, fmt.Sprintf("[%s微信收到图片但保存失败] 错误：%v", prefix, err))
++				return
++			}
++			log.Printf("[router] saved inbound image (%d B) -> %s in %s", len(data), saved, time.Since(t0).Round(time.Millisecond))
++			lines = append(lines, fmt.Sprintf("[%s微信收到图片] 大小：%s｜已保存路径：%s", prefix, formatBytes(len(data)), saved))
++
++		case ilink.ItemTypeVoice:
++			if item.VoiceItem == nil {
++				return
++			}
++			vi := item.VoiceItem
++			parts := []string{}
++			if strings.TrimSpace(vi.Text) != "" {
++				parts = append(parts, "语音转文字："+strings.TrimSpace(vi.Text))
++			}
++			if vi.Media != nil && (vi.Media.EncryptQueryParam != "" || vi.Media.FullURL != "") {
++				data, err := client.DownloadMedia(dlCtx, vi.Media, "")
++				if err != nil {
++					log.Printf("[router] download voice failed (%s): %v", mediaDiag(vi.Media, "", ""), err)
++					if len(parts) == 0 {
++						parts = append(parts, fmt.Sprintf("下载失败：%v", err))
++					}
++				} else if saved, err := ilink.SaveAttachment(uploadDir, "voice", "", data); err == nil {
++					log.Printf("[router] saved inbound voice (%d B) -> %s", len(data), saved)
++					parts = append(parts, fmt.Sprintf("大小：%s｜已保存路径：%s", formatBytes(len(data)), saved))
++				}
++			}
++			if len(parts) > 0 {
++				lines = append(lines, fmt.Sprintf("[%s微信收到语音] %s", prefix, strings.Join(parts, "｜")))
++			}
++
++		case ilink.ItemTypeVideo:
++			if item.VideoItem == nil {
++				return
++			}
++			vi := item.VideoItem
++			t0 := time.Now()
++			data, err := client.DownloadMedia(dlCtx, vi.Media, "")
++			if err != nil {
++				log.Printf("[router] download video failed (%s): %v", mediaDiag(vi.Media, "", ""), err)
++				lines = append(lines, fmt.Sprintf("[%s微信收到视频但下载失败] 错误：%v", prefix, err))
++				return
++			}
++			saved, err := ilink.SaveAttachment(uploadDir, "video", "", data)
++			if err != nil {
++				log.Printf("[router] save video failed: %v", err)
++				lines = append(lines, fmt.Sprintf("[%s微信收到视频但保存失败] 错误：%v", prefix, err))
++				return
++			}
++			log.Printf("[router] saved inbound video (%d B) -> %s in %s", len(data), saved, time.Since(t0).Round(time.Millisecond))
++			lines = append(lines, fmt.Sprintf("[%s微信收到视频] 大小：%s｜已保存路径：%s", prefix, formatBytes(len(data)), saved))
++		}
++	}
++
++	for _, item := range msg.ItemList {
++		processItem(item, "")
++		if item.RefMsg != nil && item.RefMsg.MessageItem != nil {
++			ref := *item.RefMsg.MessageItem
++			if ref.Type != ilink.ItemTypeText {
++				processItem(ref, "引用-")
++			}
++		}
++	}
++	return lines
++}

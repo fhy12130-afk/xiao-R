@@ -1,0 +1,6 @@
+[Unit]
+Description=Let Router review unread worker reports as a batch
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /data/agents/router/core/inbox_review.py
+UMask=0077

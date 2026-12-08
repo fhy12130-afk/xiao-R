@@ -1,0 +1,9 @@
+[Unit]
+Description=Router owner WeChat bridge
+[Service]
+ExecStart=/home/fhy/opt/bin/weclaw-router start --foreground
+Restart=on-failure
+RestartSec=10
+UMask=0077
+[Install]
+WantedBy=default.target

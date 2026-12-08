@@ -1,0 +1,11 @@
+{
+  "useG1Credits": false,
+  "enableTerminalSandbox": false,
+  "permissions": {
+    "deny": [
+      "execute_url(*)",
+      "download_url(*)",
+      "mcp(*)"
+    ]
+  }
+}

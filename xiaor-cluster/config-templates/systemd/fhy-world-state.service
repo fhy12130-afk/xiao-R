@@ -1,0 +1,6 @@
+[Unit]
+Description=Refresh full-cluster live world state snapshot (own devices only)
+
+[Service]
+Type=oneshot
+ExecStart=/home/fhy/opt/bin/world-state
