@@ -93,7 +93,7 @@ def main() -> int:
 
         # 4. memory library -> document view -> delete dialog (focus on 取消, Esc closes)
         page.get_by_role("link", name="记忆").click()
-        page.locator(".list-scroll .row").first.click()
+        page.locator(".list-scroll .row").filter(has_text="周三组会").first.click()
         expect(page.locator(".doc-title")).to_be_visible()
         snap(page, "03-memory-doc")
         page.get_by_role("button", name="删除").click()
