@@ -61,8 +61,55 @@ def read_usage_records(since_sec=None):
     return out
 
 
+# 2026-12-08 每次调用的完整原始日志：runs/YYYYMMDD/HHMMSS-<name>-<pid>.{prompt.txt,ndjson,stderr.txt}
+RUNS_DIR = f"{STATE}/runs"
+RUN_LOG_KEEP_DAYS = int(os.environ.get("AGY_TASK_LOG_KEEP_DAYS", "14"))
+CURRENT_RUN_LOG = {"base": ""}
+
+
+def prune_run_logs():
+    """每天最多清理一次超过保留期的日志目录。"""
+    try:
+        os.makedirs(RUNS_DIR, exist_ok=True)
+        marker = os.path.join(RUNS_DIR, ".pruned-" + time.strftime("%Y%m%d"))
+        if os.path.exists(marker):
+            return
+        cutoff = time.strftime("%Y%m%d", time.localtime(time.time() - RUN_LOG_KEEP_DAYS * 86400))
+        for d in os.listdir(RUNS_DIR):
+            p = os.path.join(RUNS_DIR, d)
+            if d.startswith(".pruned-") and d != os.path.basename(marker):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+            elif re.fullmatch(r"\d{8}", d) and d < cutoff and os.path.isdir(p):
+                for fn in os.listdir(p):
+                    try:
+                        os.remove(os.path.join(p, fn))
+                    except OSError:
+                        pass
+                try:
+                    os.rmdir(p)
+                except OSError:
+                    pass
+        open(marker, "w").close()
+    except OSError:
+        pass
+
+
+def open_run_log(name):
+    day_dir = os.path.join(RUNS_DIR, time.strftime("%Y%m%d"))
+    os.makedirs(day_dir, mode=0o700, exist_ok=True)
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", name or "adhoc")[:40]
+    base = os.path.join(day_dir, f"{time.strftime('%H%M%S')}-{safe}-{os.getpid()}")
+    CURRENT_RUN_LOG["base"] = base
+    return base
+
+
 def append_usage(rec):
     os.makedirs(STATE, exist_ok=True)
+    if CURRENT_RUN_LOG["base"] and "log" not in rec:
+        rec["log"] = CURRENT_RUN_LOG["base"]
     with open(USAGE_LOG, "a", encoding="utf-8") as f:
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
@@ -136,7 +183,8 @@ def main():
     ap.add_argument("--schema", default="", help="JSON Schema 文件路径（强制结构化输出）")
     ap.add_argument("--prompt-file", default="", help="提示词文件（不传则从 stdin 读取）")
     ap.add_argument("--timeout", type=int, default=0, help="总时长上限秒数（-1=不限总时长仅按流式活性监测；0=用分级默认）")
-    ap.add_argument("--idle-timeout", type=int, default=150, help="流式静默卡死阈值秒数（期间无新事件则判定卡死；0=关闭）")
+    ap.add_argument("--idle-timeout", type=int, default=0, help="（旧参数，默认关闭）任意静默超过该秒数即中止；模型长思考期间本来就没有事件，不建议开启")
+    ap.add_argument("--tool-stall", type=int, default=1200, help="某个工具调用开始后超过该秒数仍无任何新事件，判定工具卡死（0=关闭）；模型自己思考时不受此限制")
     ap.add_argument("--max-repeat", type=int, default=5, help="连续相同工具调用死循环判定次数（0=关闭）")
     ap.add_argument("--out", default="", help="将结果 JSON 写入文件")
     ap.add_argument("--raw-log", default="", help="保存 agy 原始 stdout/stderr")
@@ -174,6 +222,8 @@ def main():
         timeout = default_timeout
 
     def finish(res):
+        if CURRENT_RUN_LOG["base"]:
+            res.setdefault("log", CURRENT_RUN_LOG["base"])
         if a.out:
             atomic_json(a.out, res)
         print(json.dumps(res, ensure_ascii=False))
@@ -256,9 +306,33 @@ def main():
         return bool(re.search(r"(.{40,120}?)\1{7,}", tail, re.S))
 
     cwd = os.path.abspath(a.cwd) if os.path.isdir(a.cwd) else "/tmp"
+    prune_run_logs()
+    run_base = open_run_log(a.name)
+    try:
+        with open(run_base + ".prompt.txt", "w", encoding="utf-8") as f:
+            f.write(prompt)
+        os.chmod(run_base + ".prompt.txt", 0o600)
+        nd = open(run_base + ".ndjson", "w", encoding="utf-8", buffering=1)
+        os.chmod(run_base + ".ndjson", 0o600)
+    except OSError:
+        nd = None
+
+    def ndlog(obj_or_line):
+        if nd is None:
+            return
+        try:
+            nd.write((obj_or_line if isinstance(obj_or_line, str) else json.dumps(obj_or_line, ensure_ascii=False)) + "\n")
+        except (OSError, ValueError):
+            pass
+
+    ndlog({"event": "agy_task_start", "ts": time.time(), "time": time.strftime("%F %T"), "name": a.name,
+           "lane": a.lane, "tier": a.tier, "model": model, "timeout": timeout, "tool_stall": a.tool_stall,
+           "idle_timeout": a.idle_timeout, "cwd": cwd, "cmd": cmd})
     t0 = time.time()
     last_activity = t0
     idle_limit = max(0, int(a.idle_timeout))
+    tool_stall = max(0, int(a.tool_stall))
+    tool_active = ""
     max_repeat = max(0, int(a.max_repeat))
     raw_lines = []
     stderr_chunks = []
@@ -314,6 +388,7 @@ def main():
                             if not s:
                                 continue
                             raw_lines.append(s)
+                            ndlog(s)
                             try:
                                 ev = json.loads(s)
                             except ValueError:
@@ -330,6 +405,7 @@ def main():
                                         if state == "ACTIVE":
                                             tool_total += 1
                                             tinfo = su.get("tool_info") or {}
+                                            tool_active = su.get("tool_name") or tinfo.get("name") or "?"
                                             sig = json.dumps(
                                                 [su.get("tool_name") or tinfo.get("name") or "", tinfo.get("parameters") or {}],
                                                 ensure_ascii=False, sort_keys=True,
@@ -344,12 +420,14 @@ def main():
                                                 abort_reason = f"单回合工具调用超限（{tool_total} 次），疑似死循环"
                                                 break
                                         elif state == "ERROR":
+                                            tool_active = ""
                                             consec_tool_err += 1
                                             if consec_tool_err >= 6:
                                                 abort_status = "loop"
                                                 abort_reason = f"工具连续报错 {consec_tool_err} 次，自动中止"
                                                 break
                                         elif state == "DONE":
+                                            tool_active = ""
                                             consec_tool_err = 0
                                     elif st == "agent_response":
                                         delta = su.get("text_delta") or ""
@@ -369,9 +447,14 @@ def main():
             if abort_status:
                 _kill_proc(proc)
                 break
+            if tool_stall and tool_active and (now - last_activity) > tool_stall:
+                abort_status = "stalled"
+                abort_reason = f"工具 {tool_active} 运行超过 {tool_stall}s 没有任何返回，判定卡死（总耗时 {round(now - t0, 1)}s）"
+                _kill_proc(proc)
+                break
             if idle_limit and (now - last_activity) > idle_limit:
                 abort_status = "timeout"
-                abort_reason = f"流式静默卡死超过 {idle_limit}s（总耗时 {round(now - t0, 1)}s）"
+                abort_reason = f"静默超过 {idle_limit}s（总耗时 {round(now - t0, 1)}s）"
                 _kill_proc(proc)
                 break
             if timeout and (now - t0) > timeout:
@@ -401,6 +484,20 @@ def main():
 
     stdout = "\n".join(raw_lines)
     stderr = "".join(stderr_chunks)
+    if stderr.strip():
+        try:
+            with open(run_base + ".stderr.txt", "w", encoding="utf-8") as f:
+                f.write(stderr[-200000:])
+            os.chmod(run_base + ".stderr.txt", 0o600)
+        except OSError:
+            pass
+    ndlog({"event": "agy_task_end", "time": time.strftime("%F %T"), "seconds": round(time.time() - t0, 1),
+           "abort_status": abort_status, "abort_reason": abort_reason, "exit_code": proc.returncode if proc else None})
+    if nd is not None:
+        try:
+            nd.close()
+        except OSError:
+            pass
     if abort_status:
         sec = round(time.time() - t0, 1)
         if a.raw_log:

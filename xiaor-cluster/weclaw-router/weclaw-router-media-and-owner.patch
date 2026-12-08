@@ -503,7 +503,7 @@ index 02ffcc6..bf3b1c1 100644
  	ErrMsg  string `json:"errmsg"`
  }
 diff --git a/internal/router/router.go b/internal/router/router.go
-index cd76894..c2fb828 100644
+index cd76894..ae8a183 100644
 --- a/internal/router/router.go
 +++ b/internal/router/router.go
 @@ -2,7 +2,13 @@ package router
@@ -520,7 +520,18 @@ index cd76894..c2fb828 100644
  	"strings"
  	"sync"
  	"time"
-@@ -82,6 +88,20 @@ func (r *Router) HandleMessage(msg *ilink.WeixinMessage, accountID string, clien
+@@ -14,6 +20,10 @@ import (
+ )
+ 
+ // LogFunc logs a conversation exchange.
++// deferredReplyMarker is printed by an agent that queued the message and will
++// deliver its reply asynchronously; the router then sends nothing itself.
++const deferredReplyMarker = "__XIAOR_NOREPLY__"
++
+ type LogFunc func(direction, accountID, spaceName, wechatUser, agentName, message, response string, latencyMS int64, captures []string, err error)
+ 
+ // Router handles inbound WeChat messages: parses commands, dispatches to agents, sends replies.
+@@ -82,6 +92,20 @@ func (r *Router) HandleMessage(msg *ilink.WeixinMessage, accountID string, clien
  	contextToken := msg.ContextToken
  	contextKey := accountID + "|" + userID
  
@@ -541,7 +552,7 @@ index cd76894..c2fb828 100644
  	// Store context token
  	r.mu.Lock()
  	r.contextTokens[contextKey] = contextToken
-@@ -103,78 +123,31 @@ func (r *Router) HandleMessage(msg *ilink.WeixinMessage, accountID string, clien
+@@ -103,78 +127,31 @@ func (r *Router) HandleMessage(msg *ilink.WeixinMessage, accountID string, clien
  		cmdCtx.DefaultAgent = route.EffectiveAgent
  	}
  
@@ -617,15 +628,15 @@ index cd76894..c2fb828 100644
 -			log.Printf("[router] send switch reply: %v", err)
 -		}
 -		return
- 	}
- 
+-	}
+-
 -	// No agent available
 -	if targetAgent == "" {
 -		reply := "No agent available. Send /help for setup instructions."
 -		_ = snd.SendText(context.Background(), client, userID, contextToken, reply)
 -		return
--	}
--
+ 	}
+ 
 -	// Send typing indicator (async)
 -	clientID := sender.NewClientID()
 -	go snd.SendTyping(context.Background(), client, userID, contextToken)
@@ -634,7 +645,23 @@ index cd76894..c2fb828 100644
  
  	// Get or create agent
  	a, err := r.pool.Get(targetAgent)
-@@ -296,3 +269,164 @@ func isSlashLikeAgentPassthrough(text, parsedAgent string, pool *agent.Pool) boo
+@@ -198,6 +175,15 @@ func (r *Router) HandleMessage(msg *ilink.WeixinMessage, accountID string, clien
+ 		log.Printf("[router] agent %s chat error: %v", targetAgent, agentErr)
+ 		response = "Agent error: " + agentErr.Error()
+ 	}
++	// The agent accepted the message for background processing and will push
++	// its reply later through the send API, so nothing is sent now.
++	if agentErr == nil && strings.TrimSpace(response) == deferredReplyMarker {
++		log.Printf("[router] agent %s deferred reply (%dms)", targetAgent, latency)
++		if r.logFn != nil {
++			r.logFn("inbound", accountID, route.Space.Name, userID, targetAgent, message, "", latency, nil, nil)
++		}
++		return
++	}
+ 	if strings.TrimSpace(response) == "" {
+ 		response = "[" + targetAgent + " returned empty response]"
+ 	}
+@@ -296,3 +282,164 @@ func isSlashLikeAgentPassthrough(text, parsedAgent string, pool *agent.Pool) boo
  
  	return true
  }

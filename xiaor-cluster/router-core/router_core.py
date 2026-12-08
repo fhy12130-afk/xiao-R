@@ -667,6 +667,9 @@ def ask(c, sid, text, origin, *, review=None, long=False):
     if origin == "wechat":
         from session_history import recent_wechat
         messages = recent_wechat() or messages
+        # 后台模式下 weclaw 已先把本条消息写进日志，历史末尾会出现同一句，去重避免重复
+        while messages and messages[-1]["role"] == "user" and messages[-1]["content"].strip() == text.strip():
+            messages.pop()
         if messages and messages[0]["role"] == "assistant":
             messages.insert(0, {"role": "user", "content": "（以下为先前的微信记录）"})
         sysmsg += ("\n下面是本人最近在微信实际看到的对话，含主动提醒。历史消息只用来理解指代。"
@@ -712,7 +715,7 @@ def ask(c, sid, text, origin, *, review=None, long=False):
             )
         except Exception as _gem_exc:
             print(f"[router] gemini primary fallback->claude: {type(_gem_exc).__name__}: {str(_gem_exc)[:160]}", file=sys.stderr, flush=True)
-            if not long and time.time() - _ask_t0 > 255:
+            if not long and os.environ.get("ROUTER_DEFERRED") != "1" and time.time() - _ask_t0 > 255:
                 reply = "主人，我这边刚才卡住了没想完，稍等一会儿再发我一次，或者换个说法问我。"
                 c.executemany("insert into turns(sid,role,text) values(?,?,?)", [(sid, "user", text), (sid, "assistant", reply)])
                 c.commit()
@@ -1065,8 +1068,19 @@ def mac(c, args, text):
 
 
 def main():
+    if sys.argv[1:2] == ["wechat"] and len(sys.argv) == 3 and wechat_deferred_enabled():
+        # 2026-12-08 微信改为后台长思考：立刻入队并返回“不回复”标记，想完后由后台统一发送
+        try:
+            enqueue_wechat(sys.argv[2])
+            print(WECHAT_NOREPLY)
+            return
+        except Exception as e:
+            wechat_log("enqueue_failed", error=str(e)[:240])
     c = db()
     mode = sys.argv[1]
+    if mode == "wechat-runner":
+        run_wechat_queue(c)
+        return
     if mode == "mac":
         mac(c, sys.argv[2:], sys.stdin.read())
         return
@@ -1149,6 +1163,110 @@ def main():
                 return
             with lock(sid):
                 print(handle(c, sid, msg, "terminal"))
+
+
+WECHAT_NOREPLY = "__XIAOR_NOREPLY__"
+WECHAT_QUEUE = STATE / "wechat-queue"
+
+
+def wechat_log(event, **kw):
+    """微信后台每条消息的处理日志（JSON 行）。"""
+    try:
+        path = xc.resolve_path(xc.load_config(), "router_logs_dir", "router/logs") / "wechat.log"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        rec = {"time": datetime.datetime.now().strftime("%F %T"), "event": event, **kw}
+        with path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def wechat_deferred_enabled():
+    if os.environ.get("ROUTER_DEFERRED") == "1":
+        return False
+    return bool((xc.load_config().get("channels") or {}).get("wechat_deferred", True))
+
+
+def enqueue_wechat(text):
+    for d in ("pending", "processing", "done"):
+        (WECHAT_QUEUE / d).mkdir(parents=True, exist_ok=True)
+    mid = f"{time.time_ns()}-{os.getpid()}"
+    tmp = WECHAT_QUEUE / "pending" / (mid + ".tmp")
+    tmp.write_text(json.dumps({"id": mid, "text": text, "received": time.time()}, ensure_ascii=False), encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, WECHAT_QUEUE / "pending" / (mid + ".json"))
+    wechat_log("queued", id=mid, chars=len(text), preview=text[:60])
+    runner = [sys.executable, str(Path(__file__).resolve()), "wechat-runner"]
+    try:
+        subprocess.run(
+            ["systemd-run", "--user", "--collect", "--quiet", f"--unit=xiaor-wechat-{mid}",
+             "--setenv=ROUTER_DEFERRED=1", *runner],
+            check=True, capture_output=True, timeout=20,
+        )
+    except Exception as e:
+        wechat_log("spawn_fallback", id=mid, error=str(e)[:200])
+        subprocess.Popen(runner, env={**os.environ, "ROUTER_DEFERRED": "1"}, start_new_session=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def run_wechat_queue(c):
+    """串行处理微信队列：不限思考时长，想完一条发一条。持有 wechat 锁，后启动的 runner 会排队。"""
+    os.environ["ROUTER_DEFERRED"] = "1"
+    for d in ("pending", "processing", "done"):
+        (WECHAT_QUEUE / d).mkdir(parents=True, exist_ok=True)
+    with lock("wechat"):
+        # 上一个 runner 中途被杀留下的消息：不重做（可能已有副作用），如实告诉主人
+        for f in sorted((WECHAT_QUEUE / "processing").glob("*.json")):
+            try:
+                item = json.loads(f.read_text(encoding="utf-8"))
+            except Exception:
+                item = {"id": f.stem, "text": ""}
+            msg = f"主人，刚才那条「{(item.get('text') or '')[:30]}」我想到一半被打断了，没想完。还需要的话再发我一次。"
+            try:
+                alwayson._push_wechat(msg)
+                sent = "ok"
+            except Exception as e:
+                sent = "failed: " + str(e)[:160]
+            wechat_log("interrupted", id=item.get("id"), sent=sent)
+            item.update({"status": "interrupted", "sent": sent})
+            (WECHAT_QUEUE / "done" / f.name).write_text(json.dumps(item, ensure_ascii=False), encoding="utf-8")
+            f.unlink(missing_ok=True)
+        while True:
+            files = sorted((WECHAT_QUEUE / "pending").glob("*.json"))
+            if not files:
+                break
+            proc_path = WECHAT_QUEUE / "processing" / files[0].name
+            os.replace(files[0], proc_path)
+            item = json.loads(proc_path.read_text(encoding="utf-8"))
+            t0 = time.time()
+            alwayson.AGY_LOGS.clear()
+            wechat_log("start", id=item["id"], waited=round(t0 - item.get("received", t0), 1))
+            status = "ok"
+            try:
+                save(c, "wechat-ready", "1")
+                reply = handle(c, "wechat-owner", item["text"], "wechat")
+            except Exception as e:
+                status = "error"
+                reply = f"主人，这条我没处理好：{str(e)[:160]}。过程记在日志里了，你可以再发一次。"
+            reply = (reply or "").strip() or "（这次没想出要说的话）"
+            try:
+                alwayson._push_wechat(reply)
+                sent = "ok"
+            except Exception as e:
+                sent = "failed: " + str(e)[:160]
+            secs = round(time.time() - t0, 1)
+            wechat_log("done", id=item["id"], status=status, seconds=secs, reply_chars=len(reply), sent=sent,
+                       agy_logs=list(alwayson.AGY_LOGS))
+            item.update({"status": status, "seconds": secs, "sent": sent, "reply": reply[:4000]})
+            (WECHAT_QUEUE / "done" / proc_path.name).write_text(json.dumps(item, ensure_ascii=False), encoding="utf-8")
+            proc_path.unlink(missing_ok=True)
+    cutoff = time.time() - 7 * 86400
+    for f in (WECHAT_QUEUE / "done").glob("*.json"):
+        try:
+            if f.stat().st_mtime < cutoff:
+                f.unlink()
+        except OSError:
+            pass
 
 
 if __name__ == "__main__":

@@ -743,6 +743,19 @@ def _format_history_messages(messages, max_chars=5000):
     return "\n\n".join(reversed(chunks))
 
 
+def _note_agy_log(stdout):
+    """记下本回合每次 agy-task 调用的原始日志路径，供微信后台日志关联。"""
+    try:
+        r = json.loads((stdout or "").strip().splitlines()[-1])
+        if r.get("log"):
+            AGY_LOGS.append({"log": r["log"], "status": r.get("status"), "seconds": r.get("seconds")})
+    except Exception:
+        pass
+
+
+AGY_LOGS = []
+
+
 def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, available_tools, tool_fn, workers_list, long=False):
     """用官方 agy-task (Gemini Ultra) 作为小r主对话大脑，支持最多 3 轮链式工具执行与只读文件检索。
     若在执行任何写入动作前 agy-task 忙碌/冷却/报错，则抛出 RuntimeError 供 router_core 无缝回退 Claude。
@@ -754,12 +767,18 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
     followup_model = os.environ.get("ROUTER_GEMINI_FOLLOWUP_MODEL", "gemini-4-neon-low")
     read_only = (review is not None) or text.startswith("仅讨论方案与只读查询")
     lane = "batch" if long else "interactive"
-    lock_wait = 900 if long else int(os.environ.get("ROUTER_GEMINI_LOCK_WAIT", "25"))
-    # 2026-12-08 改为流式活性看门狗：只要流式仍在思考/调工具输出就不强杀；仅在静默卡死或死循环重复时中止。
-    # 微信通道 weclaw-router 上限 300s，故交互总天花板取 285s；后台长任务 long=True 不限总时长（-1），仅看静默 240s。
-    total_budget = 0 if long else 285
-    hop_timeout = (-1, -1) if long else (275, 180)
-    idle_to = 240 if long else 150
+    deferred = (not long) and os.environ.get("ROUTER_DEFERRED") == "1"
+    lock_wait = 900 if long else (1800 if deferred else int(os.environ.get("ROUTER_GEMINI_LOCK_WAIT", "25")))
+    # 2026-12-08 允许长思考：不再按“静默时长”杀模型（长思考期间本来就没有事件），
+    # 只由 agy-task 防死循环（重复工具/重复文本）和“工具卡死”判定中止。
+    # deferred=微信后台模式（想完统一发）：单步安全上限 1 小时，总时长不设预算。
+    # long=后台 self_task：不设总时长。其他同步调用（终端/Router.app）保留 285s 以适配调用方。
+    if long:
+        total_budget, hop_timeout = 0, (-1, -1)
+    elif deferred:
+        total_budget, hop_timeout = 0, (3600, 3600)
+    else:
+        total_budget, hop_timeout = 285, (275, 180)
     allowed_names = {t["name"] for t in available_tools}
 
     ctx_pack = _compact_context_pack(c, workers_list)
@@ -813,10 +832,10 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
     # followed by 1 fast plain-text synthesis if read results still need summarizing.
     for hop in range(2):
         elapsed = time.time() - t_start
-        if hop > 0 and not long and (total_budget - elapsed) < 40:
+        if hop > 0 and total_budget and (total_budget - elapsed) < 40:
             break
         hop_model = primary_model if hop == 0 else followup_model
-        step_to = hop_timeout[hop] if long else (
+        step_to = hop_timeout[hop] if (long or not total_budget) else (
             hop_timeout[0] if hop == 0 else min(hop_timeout[1], max(35, int(total_budget - elapsed - 15)))
         )
         prior_block = ""
@@ -846,13 +865,13 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
                 "--schema", sp,
                 "--lock-wait", str(lock_wait if (hop == 0 or long) else 15),
                 "--timeout", str(step_to),
-                "--idle-timeout", str(idle_to),
             ]
             if read_only:
                 cmd += ["--no-tools", "--cwd", td]
             else:
                 cmd += ["--exec-settings", ROUTER_EXEC_SETTINGS, "--add-dir", str(xc.xiaor_home()), "--cwd", ROUTER_WORKSPACE]
             p = subprocess.run(cmd, input=prompt, capture_output=True, text=True)
+        _note_agy_log(p.stdout)
 
         try:
             res = json.loads(p.stdout.strip().splitlines()[-1])
@@ -958,13 +977,19 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
             f"=== 用户本次消息 ===\n{user_turn}\n\n"
             f"=== 全部工具真实返回结果 ===\n{json.dumps(all_results, ensure_ascii=False, indent=2)[:20000]}\n"
         )
-        synth_to = -1 if long else min(120, max(45, int(total_budget - (time.time() - t_start))))
+        if long:
+            synth_to = -1
+        elif not total_budget:
+            synth_to = 1800
+        else:
+            synth_to = min(120, max(45, int(total_budget - (time.time() - t_start))))
         with tempfile.TemporaryDirectory(prefix="rchat-fin-") as tdf:
             pf = subprocess.run(
                 [AGY_TASK, "--name", "router-chat-synth", "--lane", lane, "--model", followup_model,
                  "--no-tools", "--cwd", tdf, "--lock-wait", "15", "--timeout", str(synth_to)],
                 input=prompt_fin, capture_output=True, text=True,
             )
+        _note_agy_log(pf.stdout)
         try:
             rf = json.loads(pf.stdout.strip().splitlines()[-1])
             if rf.get("ok") and (rf.get("text") or "").strip():
