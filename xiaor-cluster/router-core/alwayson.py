@@ -768,17 +768,13 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
     read_only = (review is not None) or text.startswith("仅讨论方案与只读查询")
     lane = "batch" if long else "interactive"
     deferred = (not long) and os.environ.get("ROUTER_DEFERRED") == "1"
-    lock_wait = 900 if long else (1800 if deferred else int(os.environ.get("ROUTER_GEMINI_LOCK_WAIT", "25")))
-    # 2026-12-08 允许长思考：不再按“静默时长”杀模型（长思考期间本来就没有事件），
-    # 只由 agy-task 防死循环（重复工具/重复文本）和“工具卡死”判定中止。
-    # deferred=微信后台模式（想完统一发）：单步安全上限 1 小时，总时长不设预算。
-    # long=后台 self_task：不设总时长。其他同步调用（终端/Router.app）保留 285s 以适配调用方。
+    lock_wait = 900 if long else (1800 if deferred else int(os.environ.get("ROUTER_GEMINI_LOCK_WAIT", "600")))
+    # 2026-12-09 全入口（微信 / Router.app / Web 工作台 / 终端 / self_task）统一放开长思考：
+    # 不再按固定总时长或静默时长强杀正在思考的模型，只由 agy-task 防死循环（重复工具/重复文本）和工具卡死 1200s 守护。
     if long:
         total_budget, hop_timeout = 0, (-1, -1)
-    elif deferred:
-        total_budget, hop_timeout = 0, (3600, 3600)
     else:
-        total_budget, hop_timeout = 285, (275, 180)
+        total_budget, hop_timeout = 0, (3600, 3600)
     allowed_names = {t["name"] for t in available_tools}
 
     ctx_pack = _compact_context_pack(c, workers_list)

@@ -670,7 +670,7 @@ def _call_agy(cfg: dict, name: str, tier: str, prompt: str, schema: dict) -> dic
     agy_task = bin_dir / "agy-task"
     if not agy_task.is_file():
         return None
-    timeout_s = int((cfg.get("patrol") or {}).get("llm", {}).get("timeout_seconds", 240))
+    timeout_s = int((cfg.get("patrol") or {}).get("llm", {}).get("timeout_seconds", -1))
     with tempfile.TemporaryDirectory(prefix=f"{name}-") as td:
         sp = Path(td) / "schema.json"
         sp.write_text(json.dumps(schema, ensure_ascii=False), encoding="utf-8")
@@ -866,6 +866,105 @@ def run_patrol(cfg: dict, *, dry: bool = False, if_due: bool = False, force: boo
 
 # ---------------- Layer 4: Configurable Scheduled Briefing ----------------
 
+def _probe_hpc_readonly(cfg: dict) -> dict:
+    """按配置可选执行外部 LSF 集群只读队列查询（仅 bqueues / bjobs -w，严禁写或改动任何文件/作业）。
+    默认关闭（check_hpc_readonly: false）；启用时强制走配置的指定登录节点（如 login02）。
+    """
+    checks_cfg = ((cfg.get("patrol") or {}).get("checks") or {})
+    if not checks_cfg.get("check_hpc_readonly", False):
+        return {"enabled": False, "ok": False, "summary": ""}
+    accounts = checks_cfg.get("hpc_accounts") or []
+    if not accounts:
+        return {"enabled": True, "ok": False, "summary": "已开启超算只读检查，但未配置 hpc_accounts"}
+    login_host = str(checks_cfg.get("hpc_login_host") or "").strip()
+    queues = [str(q).strip() for q in (checks_cfg.get("hpc_queues") or ["special", "compute2"]) if str(q).strip()]
+    ignore_pat = str(checks_cfg.get("hpc_ignore_job_regex") or "").strip()
+    ignore_re = re.compile(ignore_pat) if ignore_pat else None
+
+    queue_lines: list[str] = []
+    acc_lines: list[str] = []
+    any_ok = False
+    queried_queues = False
+
+    for item in accounts:
+        if not isinstance(item, dict):
+            continue
+        alias = str(item.get("alias") or "").strip()
+        label = str(item.get("label") or alias).strip()
+        host_override = str(item.get("login_host") or login_host).strip()
+        if not alias:
+            continue
+        ssh_cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6"]
+        if host_override:
+            ssh_cmd += ["-o", f"HostName={host_override}"]
+        q_part = f"bqueues {' '.join(queues)} 2>&1; " if (queues and not queried_queues) else ""
+        remote_sh = f"bash -l -c \"{q_part}echo ---BJOBS---; bjobs -w 2>&1\""
+        ssh_cmd += [alias, remote_sh]
+        try:
+            proc = subprocess.run(ssh_cmd, capture_output=True, text=True, timeout=15)
+            out = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+        except subprocess.TimeoutExpired:
+            acc_lines.append(f"- 账号 {label}（{alias}）：连接超时（15s）")
+            continue
+        except OSError as exc:
+            acc_lines.append(f"- 账号 {label}（{alias}）：调用失败（{exc}）")
+            continue
+
+        if "---BJOBS---" not in out:
+            acc_lines.append(f"- 账号 {label}（{alias}）：未连通或环境异常（{out.strip()[:120]}）")
+            continue
+
+        any_ok = True
+        q_raw, j_raw = out.split("---BJOBS---", 1)
+        if q_part and q_raw.strip():
+            queried_queues = True
+            for ln in q_raw.strip().splitlines():
+                s = ln.strip()
+                if not s or s.startswith("QUEUE_NAME"):
+                    continue
+                parts = s.split()
+                if len(parts) >= 10:
+                    queue_lines.append(
+                        f"- 队列 {parts[0]}：状态 {parts[2]}（总 {parts[7]} / 排队 {parts[8]} / 运行 {parts[9]}）"
+                    )
+                else:
+                    queue_lines.append(f"- 队列：{s[:120]}")
+
+        jobs_kept = []
+        ignored_cnt = 0
+        for ln in j_raw.strip().splitlines():
+            s = ln.strip()
+            if not s or s.startswith("JOBID") or "No unfinished job found" in s:
+                continue
+            if ignore_re and ignore_re.search(s):
+                ignored_cnt += 1
+                continue
+            parts = s.split()
+            if len(parts) >= 7:
+                jid, _, stat, qname, _, exec_h, jname = parts[:7]
+                jobs_kept.append(f"{jid}({jname}, {stat}@{qname}/{exec_h})")
+            else:
+                jobs_kept.append(s[:100])
+        ign_note = f"（已按规忽略独立作业 {ignored_cnt} 个）" if ignored_cnt else ""
+        if jobs_kept:
+            acc_lines.append(f"- 账号 {label}：{len(jobs_kept)} 个在途作业 -> " + "；".join(jobs_kept[:8]) + ign_note)
+        else:
+            acc_lines.append(f"- 账号 {label}：当前无未完结流水线作业{ign_note}")
+
+    summary_parts = []
+    if queue_lines:
+        summary_parts.extend(queue_lines)
+    if acc_lines:
+        summary_parts.extend(acc_lines)
+    return {
+        "enabled": True,
+        "ok": any_ok,
+        "queues": queue_lines,
+        "accounts": acc_lines,
+        "summary": "\n".join(summary_parts).strip(),
+    }
+
+
 def _collect_briefing_snapshot(cfg: dict, slot: str) -> dict:
     tz = xc.get_tz(cfg)
     now_dt = datetime.datetime.now(tz)
@@ -941,6 +1040,7 @@ def _collect_briefing_snapshot(cfg: dict, slot: str) -> dict:
     usage_24h = collect_usage(cfg, hours=24.0)
     checks = _run_zero_token_checks(cfg)
     recent_hist = _recent_history(cfg, limit=10)
+    hpc_live = _probe_hpc_readonly(cfg)
 
     return {
         "now_str": now_dt.strftime("%Y-%m-%d %H:%M"),
@@ -948,6 +1048,7 @@ def _collect_briefing_snapshot(cfg: dict, slot: str) -> dict:
         "node": xc.node_name(cfg),
         "live_md": live_md,
         "live_json": live_json,
+        "hpc_live": hpc_live,
         "open_decisions": open_dec,
         "open_decisions_mtime": open_dec_mtime,
         "confirmed_facts": confirmed_facts,
@@ -992,6 +1093,11 @@ def _deterministic_briefing(cfg: dict, snap: dict) -> dict:
     if gpu_cards:
         gpu_txt = "；".join(f"{c.get('host')} {c.get('name', '')} {c.get('state', '')}" for c in gpu_cards[:4])
         wechat_lines.append(f"自有显卡：{gpu_txt}。")
+
+    hpc_live = snap.get("hpc_live") or {}
+    if hpc_live.get("enabled") and hpc_live.get("summary"):
+        hpc_flat = "；".join(ln.lstrip("- ").strip() for ln in hpc_live["summary"].splitlines()[:3])
+        wechat_lines.append(f"超算实时只读：{hpc_flat}。")
 
     ms = ((snap.get("live_json") or {}).get("infra") or {}).get("mem_sync") or {}
     if ms:
@@ -1040,8 +1146,9 @@ def _deterministic_briefing(cfg: dict, snap: dict) -> dict:
         md.append("| (无重型 Worker) | - | 单机轻量模式 |")
     md.extend([
         "",
-        "## 3. 实时实况摘录（自有设备）",
+        "## 3. 实时实况摘录（自有设备与可选超算只读队列）",
         snap["live_md"][:2400],
+        *(["", "### 超算实时只读实况", hpc_live["summary"]] if (hpc_live.get("enabled") and hpc_live.get("summary")) else []),
         "",
         "## 4. 近 24h 模型与会话用量",
         usage["markdown"],
@@ -1114,9 +1221,18 @@ def run_briefing(cfg: dict, *, dry: bool = False, if_due: bool = False, force: b
         persona = xc.resolve_identity_file(cfg, "persona_path", "persona.md").read_text(encoding="utf-8", errors="replace")
         max_b = int((cfg.get("patrol") or {}).get("max_wechat_bytes", 1500))
         slot_label = "午间简报" if slot < "16:00" else "睡前简报"
-        snap_text = "\n\n".join([
+        hpc_live = snap.get("hpc_live") or {}
+        hpc_block = (
+            f"=== 超算实时只读队列实况（刚刚只读实测，优先级高于旧看板与旧 OPEN-DECISIONS 中的排队记录） ===\n{hpc_live.get('summary') or '(未连通)'}"
+            if hpc_live.get("enabled") else ""
+        )
+        snap_parts = [
             f"当前时间：{snap['now_str']}（简报时段：{slot} · {slot_label}）",
             f"=== LIVE-STATE.md ===\n{snap['live_md']}",
+        ]
+        if hpc_block:
+            snap_parts.append(hpc_block)
+        snap_parts.extend([
             f"=== 主人已确认/已消账事实（confirmed_facts，优先级高于旧看板与旧待决；已结案项严禁再催） ===\n"
             + (json.dumps(snap.get("confirmed_facts") or [], ensure_ascii=False)[:2200] if snap.get("confirmed_facts") else "(无)"),
             f"=== OPEN-DECISIONS.md（文件更新时间：{snap.get('open_decisions_mtime', '未知')}） ===\n{snap['open_decisions']}",
@@ -1129,9 +1245,10 @@ def run_briefing(cfg: dict, *, dry: bool = False, if_due: bool = False, force: b
             f"=== 0-token 巡检健康 ===\n{json.dumps({'high': snap['checks']['high_issues'], 'decision': snap['checks']['decision_issues'], 'info': snap['checks']['info_notes']}, ensure_ascii=False)}",
             f"=== 近期巡检记录 ===\n{json.dumps(snap['recent_patrol'][-5:], ensure_ascii=False)}",
         ])
+        snap_text = "\n\n".join(snap_parts)
         prompt = (
             f"{persona.strip()}\n\n"
-            f"请基于下面真实快照，为主人写一份 {slot} {slot_label}（严禁编造任何数字、不碰超算；凡 confirmed_facts 已确认结案/消账的事项严禁再提；超过 6 小时未更新的旧看板或旧待决必须标明记录时间如‘凌晨记录，可能已变化’，绝不冒充此刻最新状态）：\n"
+            f"请基于下面真实快照，为主人写一份 {slot} {slot_label}（严禁编造任何数字；若下方已提供超算实时只读队列实况，必须以该实时结果为准、不要再复读旧看板里已恢复的排队告警；凡 confirmed_facts 已确认结案/消账的事项严禁再提；超过 6 小时未更新的旧看板或旧待决必须标明记录时间，绝不冒充此刻最新状态）：\n"
             f"1. wechat_text：温柔清爽的小r 口语，纯文本自然分段（绝不用 **、#、Markdown 表格或后台黑话），总长度严格 ≤ {max_b} UTF-8 字节；"
             "讲清最要紧的现状（有没有卡空浪费）、各生产线简况、待主人拍板事项（涉及 ml-train 带 Idea 编号+白话），最后贴合时段温和收尾。\n"
             "2. summary_md：完整结构化 Markdown 版《全集群简报》，保留 7 节（一句话现状、各 worker、算力/存储、24h 花费与用量、巡检健康、待主人决定、本轮动作）。\n"

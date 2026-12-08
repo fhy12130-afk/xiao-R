@@ -58,9 +58,17 @@ AGY_STATE = os.path.expanduser("~/.local/state/agy-task")
 AGY_LOCK = f"{AGY_STATE}/.lock"
 AGY_USAGE = f"{AGY_STATE}/usage.jsonl"
 AGY_COOLDOWN = f"{AGY_STATE}/cooldown.json"
-AGY_MAX_5H = int(os.environ.get("AGY_TASK_MAX_5H", "40"))
-AGY_MAX_DAY = int(os.environ.get("AGY_TASK_MAX_DAY", "150"))
-AGY_EXEC_TIMEOUT = int(os.environ.get("AGY_EXEC_TIMEOUT", "2400"))
+AGY_MAX_5H = int(os.environ.get("AGY_TASK_MAX_5H", "80"))
+AGY_MAX_DAY = int(os.environ.get("AGY_TASK_MAX_DAY", "300"))
+AGY_EXEC_TIMEOUT = int(os.environ.get("AGY_EXEC_TIMEOUT", "0"))  # 0 = 不限长思考总时长（传 --print-timeout 0s）
+AGY_RUNS_DIR = f"{AGY_STATE}/runs"
+
+
+def _agy_open_run_log(target_name):
+    day_dir = os.path.join(AGY_RUNS_DIR, time.strftime("%Y%m%d"))
+    os.makedirs(day_dir, mode=0o700, exist_ok=True)
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", f"agentctl-{target_name}")[:44]
+    return os.path.join(day_dir, f"{time.strftime('%H%M%S')}-{safe}-{os.getpid()}")
 
 
 def _agy_get_cooldown():
@@ -1079,6 +1087,19 @@ def cmd_send(args, fifo=None):
         print(json.dumps({"type": "error", "message": "no such target"}))
         return 1
     cwd, cfg, kind = d
+    orig_cfg, orig_kind = cfg, kind
+    # 若调用方未显式传 --model，读取该 worker.env 中配置的默认 WORKER_MODEL
+    if not model and name != "router":
+        we = f"{AGENTS}/workers/{name}/worker.env"
+        if os.path.isfile(we):
+            try:
+                for ln in open(we, encoding="utf-8"):
+                    if ln.startswith("export WORKER_MODEL="):
+                        val = ln.split("=", 1)[1].strip().strip('"').strip("'")
+                        if val:
+                            model = val
+            except OSError:
+                pass
     # 2026-12-02 用户定三权分立：claude worker 的某个角色指定 gpt-* 模型时，改用同一工作树下的 ctx/codex 跑 Codex（API）
     # 2026-12-05 新增：指定 gemini-* 模型时，走用户 Gemini Ultra 订阅（~/opt/bin/agy + 会话级执行配置）
     switched = False
@@ -1111,7 +1132,36 @@ def cmd_send(args, fifo=None):
     agy_lock_fh = None
     agy_t0 = time.time()
     agy_last_res = None
+    agy_run_base = ""
+    agy_nd_fh = None
     env = _cli_env()
+
+    if kind == "gemini":
+        import fcntl, tempfile
+        os.makedirs(AGY_STATE, exist_ok=True)
+        agy_lock_fh = open(AGY_LOCK, "w")
+        fcntl.flock(agy_lock_fh, fcntl.LOCK_EX)
+        cd = _agy_get_cooldown()
+        c5, c24 = _agy_usage_counts()
+        throttle_msg = ""
+        throttle_st = ""
+        if cd:
+            throttle_st = "cooldown"
+            throttle_msg = f"Gemini 处于冷却期至 {cd.get('until_str')}（{cd.get('reason','')[:120]}）"
+        elif c5 >= AGY_MAX_5H or c24 >= AGY_MAX_DAY:
+            throttle_st = "rate_limited"
+            throttle_msg = f"达到本地防失控配额上限：5h {c5}/{AGY_MAX_5H}，24h {c24}/{AGY_MAX_DAY}"
+        if throttle_st:
+            _agy_append_usage({"ts": time.time(), "name": f"agentctl:{name}", "tier": "exec",
+                               "model": model, "status": throttle_st, "seconds": 0, "error": throttle_msg})
+            agy_lock_fh.close()
+            agy_lock_fh = None
+            if switched:
+                sys.stderr.write(f"[agentctl] {throttle_msg}，自动回退 {orig_kind} 继续执行\n")
+                kind, cfg, model = orig_kind, orig_cfg, None
+            else:
+                print(json.dumps({"event": "result", "result": {"status": "ERROR", "error": throttle_msg}}, ensure_ascii=False))
+                return 1
 
     if kind == "claude":
         env["CLAUDE_CONFIG_DIR"] = cfg
@@ -1137,26 +1187,18 @@ def cmd_send(args, fifo=None):
             prompt += ("\n\n【附件】以下文件已上传到本机，需要时用 Read 工具打开"
                        "（图片也可以直接 Read）：\n" + listed)
     elif kind == "gemini":
-        import fcntl, tempfile
-        os.makedirs(AGY_STATE, exist_ok=True)
-        agy_lock_fh = open(AGY_LOCK, "w")
-        fcntl.flock(agy_lock_fh, fcntl.LOCK_EX)
-        cd = _agy_get_cooldown()
-        if cd:
-            msg = f"Gemini 处于冷却期至 {cd.get('until_str')}（{cd.get('reason','')[:120]}），已礼貌退让"
-            _agy_append_usage({"ts": time.time(), "name": f"agentctl:{name}", "tier": "exec",
-                               "model": model, "status": "cooldown", "seconds": 0, "error": msg})
-            print(json.dumps({"event": "result", "result": {"status": "ERROR", "error": msg}}, ensure_ascii=False))
-            agy_lock_fh.close()
-            return 1
-        c5, c24 = _agy_usage_counts()
-        if c5 >= AGY_MAX_5H or c24 >= AGY_MAX_DAY:
-            msg = f"达到本地防失控配额上限：5h {c5}/{AGY_MAX_5H}，24h {c24}/{AGY_MAX_DAY}"
-            _agy_append_usage({"ts": time.time(), "name": f"agentctl:{name}", "tier": "exec",
-                               "model": model, "status": "rate_limited", "seconds": 0, "error": msg})
-            print(json.dumps({"event": "result", "result": {"status": "ERROR", "error": msg}}, ensure_ascii=False))
-            agy_lock_fh.close()
-            return 1
+        import tempfile
+        # 注入该 worker 的长期指令文件（AGENTS.md / CLAUDE.md），确保切到 agy 后完整保留连接方式、红线与记忆目录
+        w_base = f"{AGENTS}/workers/{name}"
+        cand_docs = [p for p in (f"{w_base}/ctx/codex/AGENTS.md", f"{w_base}/ctx/claude/CLAUDE.md") if os.path.isfile(p)]
+        if cand_docs and not resume:
+            cand_docs.sort(key=os.path.getmtime, reverse=True)
+            try:
+                w_rules = open(cand_docs[0], encoding="utf-8", errors="replace").read().strip()
+                if w_rules:
+                    prompt = f"=== Worker 长期规范（来自 {cand_docs[0]}） ===\n{w_rules}\n\n=== 本次任务 ===\n{prompt}"
+            except OSError:
+                pass
         if images:
             listed = "\n".join(f"- {p}" for p in images)
             prompt += "\n\n【附件】以下文件已上传到本机，需要时直接读取：\n" + listed
@@ -1165,16 +1207,33 @@ def cmd_send(args, fifo=None):
         pf.close()
         env["AGY_PROMPT_FILE"] = pf.name
         agy_settings = f"{AGENTS}/agy-exec-settings.json"
+        pt = f"{AGY_EXEC_TIMEOUT}s" if AGY_EXEC_TIMEOUT > 0 else "0s"
         cmd = [f"{HOME}/opt/bin/agy", "--output-format", "stream-json", "--model", model,
-               "--add-dir", AGENTS, "--print-timeout", f"{AGY_EXEC_TIMEOUT}s"]
+               "--add-dir", AGENTS, "--print-timeout", pt]
         if os.path.exists(agy_settings):
             cmd += ["--settings", agy_settings]
         if perm == "bypassPermissions":
             cmd += ["--dangerously-skip-permissions"]
-        if effort:
-            cmd += ["--effort", {"extra": "xhigh"}.get(effort, effort)]
+        elif perm == "plan":
+            cmd += ["--mode", "plan", "--sandbox"]
+        # agy 模型名已自带档位后缀（-low/-medium/-high/-xhigh）时不能再叠传 --effort，否则会报 conflicts with --effort
+        if effort and not any((model or "").endswith(sfx) for sfx in ("-low", "-medium", "-high", "-xhigh")):
+            cmd += ["--effort", {"extra": "xhigh", "max": "xhigh"}.get(effort, effort)]
         if resume:
             cmd += ["--resume", resume]
+        try:
+            agy_run_base = _agy_open_run_log(name)
+            with open(agy_run_base + ".prompt.txt", "w", encoding="utf-8") as f:
+                f.write(prompt)
+            os.chmod(agy_run_base + ".prompt.txt", 0o600)
+            agy_nd_fh = open(agy_run_base + ".ndjson", "w", encoding="utf-8", buffering=1)
+            os.chmod(agy_run_base + ".ndjson", 0o600)
+            agy_nd_fh.write(json.dumps({
+                "event": "agentctl_agy_start", "time": time.strftime("%F %T"),
+                "target": name, "model": model, "cwd": cwd, "print_timeout": pt,
+            }, ensure_ascii=False) + "\n")
+        except OSError:
+            agy_nd_fh = None
     else:
         env["CODEX_HOME"] = cfg
         # 该 worker 自己的 key 优先，否则用全局 ~/.config/aaaapi/codex.env
@@ -1247,6 +1306,11 @@ def cmd_send(args, fifo=None):
         for line in p.stdout:
             sys.stdout.write(line)
             sys.stdout.flush()
+            if agy_nd_fh is not None:
+                try:
+                    agy_nd_fh.write(line if line.endswith("\n") else line + "\n")
+                except OSError:
+                    pass
             if kind == "gemini" and '"event":"result"' in line.replace(" ", ""):
                 try:
                     agy_last_res = json.loads(line).get("result")
@@ -1288,6 +1352,20 @@ def cmd_send(args, fifo=None):
             except OSError:
                 pass
         sec = round(time.time() - agy_t0, 1)
+        if agy_nd_fh is not None:
+            try:
+                agy_nd_fh.write(json.dumps({"event": "agentctl_agy_end", "time": time.strftime("%F %T"),
+                                            "seconds": sec, "exit_code": p.returncode}, ensure_ascii=False) + "\n")
+                agy_nd_fh.close()
+            except OSError:
+                pass
+        if agy_run_base and err.strip():
+            try:
+                with open(agy_run_base + ".stderr.txt", "w", encoding="utf-8") as f:
+                    f.write(err[-200000:])
+                os.chmod(agy_run_base + ".stderr.txt", 0o600)
+            except OSError:
+                pass
         res_obj = agy_last_res or {}
         ok = (p.returncode == 0 and res_obj.get("status") == "SUCCESS")
         err_msg = str(res_obj.get("error") or err.strip()[-300:] or "")
@@ -1296,12 +1374,15 @@ def cmd_send(args, fifo=None):
             st = "cooldown"
         else:
             st = "ok" if ok else "error"
-        _agy_append_usage({
+        rec_u = {
             "ts": time.time(), "name": f"agentctl:{name}", "tier": "exec",
             "model": model, "status": st, "seconds": sec,
             "usage": res_obj.get("usage") or {},
             "error": "" if ok else err_msg[:300],
-        })
+        }
+        if agy_run_base:
+            rec_u["log"] = agy_run_base
+        _agy_append_usage(rec_u)
         if agy_lock_fh is not None:
             try:
                 agy_lock_fh.close()

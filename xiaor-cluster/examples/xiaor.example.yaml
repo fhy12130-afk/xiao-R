@@ -32,6 +32,7 @@ paths:
 channels:
   # 未接入微信网关（单机 Web/PWA 模式）时保持 false
   wechat_enabled: false
+  wechat_deferred: true
   wechat_api: "http://127.0.0.1:18012/api/send"
 
 # 全局免打扰时段（HH:MM，支持跨午夜如 23:30 -> 08:30）
@@ -71,12 +72,19 @@ patrol:
     check_mem_sync: true
     check_gpu_idle: false
     gpu_meter_path: ""
+    # 可选外部 LSF 超算队列只读实况查询（默认关闭；启用后仅在简报快照时执行只读 bqueues/bjobs）
+    check_hpc_readonly: false
+    hpc_login_host: ""
+    hpc_queues:
+      - "special"
+    hpc_ignore_job_regex: ""
+    hpc_accounts: []
     # 需要巡检的 systemd --user 关键单元名称列表（按实际环境填写）
     services: []
   llm:
     patrol_tier: "fast"
     briefing_tier: "fast"
-    timeout_seconds: 240
+    timeout_seconds: -1
 
 # 两层能力声明：轻量自身 Skill + 可选重装备卡
 skills:

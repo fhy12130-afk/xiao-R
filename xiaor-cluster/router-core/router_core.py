@@ -715,7 +715,8 @@ def ask(c, sid, text, origin, *, review=None, long=False):
             )
         except Exception as _gem_exc:
             print(f"[router] gemini primary fallback->claude: {type(_gem_exc).__name__}: {str(_gem_exc)[:160]}", file=sys.stderr, flush=True)
-            if not long and os.environ.get("ROUTER_DEFERRED") != "1" and time.time() - _ask_t0 > 255:
+            # 2026-12-09 全入口允许长思考：不再设 255s 硬截断；若 Gemini 真报错，仅当已耗时超 1800s 才直接告知用户，否则正常回退 Claude 兜底
+            if not long and time.time() - _ask_t0 > 1800:
                 reply = "主人，我这边刚才卡住了没想完，稍等一会儿再发我一次，或者换个说法问我。"
                 c.executemany("insert into turns(sid,role,text) values(?,?,?)", [(sid, "user", text), (sid, "assistant", reply)])
                 c.commit()
