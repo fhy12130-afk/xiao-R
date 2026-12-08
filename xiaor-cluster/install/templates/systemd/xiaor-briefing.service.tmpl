@@ -1,0 +1,12 @@
+[Unit]
+Description=Xiaor optional scheduled briefing (controlled by xiaor.yaml patrol.briefing_times)
+After=network-online.target
+
+[Service]
+Type=oneshot
+Environment="XIAOR_HOME=${XIAOR_HOME}"
+Environment="XIAOR_CONFIG=${XIAOR_CONFIG}"
+Environment="AGENTS=${XIAOR_HOME}"
+ExecStart=${PYTHON_BIN} ${XIAOR_HOME}/router/core/patrol.py briefing --if-due --config ${XIAOR_CONFIG}
+TimeoutStartSec=120
+UMask=0077

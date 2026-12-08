@@ -1,0 +1,20 @@
+[Unit]
+Description=Local mcp_agent_mail Bus (Standalone WSL2, loopback only)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=${MAIL_DIR}
+Environment="XIAOR_HOME=${XIAOR_HOME}"
+Environment="HTTP_HOST=127.0.0.1"
+Environment="HTTP_PORT=${MAIL_PORT}"
+Environment="HTTP_PATH=/mcp/"
+Environment="DATABASE_URL=sqlite+aiosqlite:///${MAIL_DIR}/storage.sqlite3"
+Environment="STORAGE_ROOT=${MAIL_DIR}/archive"
+ExecStart=${MAIL_VENV}/bin/python3 -m mcp_agent_mail.cli serve-http --host 127.0.0.1 --port ${MAIL_PORT}
+Restart=on-failure
+RestartSec=8
+UMask=0077
+
+[Install]
+WantedBy=default.target

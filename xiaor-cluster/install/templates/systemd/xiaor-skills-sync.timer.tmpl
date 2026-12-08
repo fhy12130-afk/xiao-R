@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodic Xiaor central skills sync (every 5 minutes)
+
+[Timer]
+OnBootSec=45s
+OnUnitActiveSec=5min
+AccuracySec=30s
+Unit=xiaor-skills-sync.service
+
+[Install]
+WantedBy=timers.target

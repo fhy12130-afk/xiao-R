@@ -8,6 +8,7 @@ from pathlib import Path
 import uuid
 
 from router_core import HOME, SESSION_DIR, db, lock, read_json
+import xiaor_config as xc
 
 NAMESPACE = uuid.UUID("767f7496-5a36-48b4-af31-babd059de7ba")
 
@@ -95,7 +96,7 @@ def owner_messages(record, owner):
 
 def recent_wechat():
     """Read delivered exchanges in append order, including notifications between replies."""
-    directory = HOME / ".weclaw"
+    directory = xc.resolve_path(None, "weclaw_dir", "~/.weclaw")
     recent = []
     remaining = 32000
     try:
@@ -129,7 +130,7 @@ def recent_wechat():
 
 
 def sync_wechat(c):
-    directory = HOME / ".weclaw"
+    directory = xc.resolve_path(None, "weclaw_dir", "~/.weclaw")
     owner = json.loads((directory / "router-owner.json").read_text())
     with lock("wechat-history"):
         for path in sorted((directory / "logs").glob("????-??-??.jsonl")):
@@ -154,7 +155,7 @@ def sync_wechat(c):
                         stamp = r["ts"]
                         day = (
                             dt.datetime.fromisoformat(stamp)
-                            .astimezone(dt.timezone(dt.timedelta(hours=8)))
+                            .astimezone(xc.get_tz())
                             .date()
                             .isoformat()
                         )
@@ -267,10 +268,11 @@ if __name__ == "__main__":
 
 
 # 2026-11-29 主会话：主 key 报错（11-29 晚 aaaapishop 返回 502 Upstream access forbidden / 400 Upstream rejected）时，
-#   用 /data/agents/secrets/backup_settings.json 的备用 key 重试一次（用户 11-28 定：备用 key 只在主 key 不行时用）。
+#   主 key 报错时用 ${XIAOR_HOME}/secrets/backup_settings.json 的备用 key 重试一次。
 #   还原：session_history.py.bak-20261129-failover。
-_BACKUP = Path("/data/agents/secrets/backup_settings.json")
-_FAILLOG = Path("/data/agents/secrets/key_failover.log")
+_SECRETS = xc.resolve_path(None, "secrets_dir", "secrets")
+_BACKUP = _SECRETS / "backup_settings.json"
+_FAILLOG = _SECRETS / "key_failover.log"
 
 
 def _backup_key(headers, body, timeout, first):
@@ -290,8 +292,7 @@ def _backup_key(headers, body, timeout, first):
     return _model_post(url, h, body, timeout)
 
 
-# 2026-11-29 主会话（用户要求「小r请求也要走代理加速」）：模型请求走 fhy-center 本机代理 127.0.0.1:7890（和 worker 的
-#   settings.json 一致）；代理连不上（不是 HTTP 错误）时退回直连一次。只管模型请求，beszel、weclaw 等本地调用不变。
+# 模型请求可通过 ROUTER_MODEL_PROXY 走本机代理；代理连不上（非 HTTP 错误）时回退直连一次。
 _MODEL_PROXY = os.environ.get("ROUTER_MODEL_PROXY", "http://127.0.0.1:7890")
 
 

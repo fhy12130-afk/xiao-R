@@ -1,0 +1,11 @@
+[Unit]
+Description=Run Xiaor 0-token patrol every 15 minutes (actual cadence gated by xiaor.yaml)
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=15min
+AccuracySec=30s
+Unit=xiaor-router-patrol.service
+
+[Install]
+WantedBy=timers.target

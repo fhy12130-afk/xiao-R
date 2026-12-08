@@ -1,0 +1,27 @@
+[Unit]
+Description=Xiaor Unified 6-Tab Web Workbench (Standalone)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=${WORKBENCH_DIR}
+Environment="XIAOR_HOME=${XIAOR_HOME}"
+Environment="XIAOR_CONFIG=${XIAOR_CONFIG}"
+Environment="AGENTS=${XIAOR_HOME}"
+Environment="WORKBENCH_MODE=standalone"
+Environment="WORKBENCH_HOST=${WORKBENCH_HOST}"
+Environment="WORKBENCH_PORT=${WORKBENCH_PORT}"
+Environment="WORKBENCH_STATIC_DIR=${WORKBENCH_STATIC_DIR}"
+Environment="AGENT_MAIL_URL=${AGENT_MAIL_URL}"
+Environment="MEM_SYNC_BIN=${BIN_DIR}/mem-sync"
+Environment="MEM_SYNC_CONFIG=${MEM_SYNC_CONFIG}"
+Environment="SKILLS_SYNC_BIN=${BIN_DIR}/skills-sync"
+Environment="SKILLS_SYNC_CONFIG=${SKILLS_SYNC_CONFIG}"
+Environment="PATH=${BIN_DIR}:/usr/local/bin:/usr/bin:/bin"
+ExecStart=${WORKBENCH_EXEC}
+Restart=on-failure
+RestartSec=5
+UMask=0077
+
+[Install]
+WantedBy=default.target

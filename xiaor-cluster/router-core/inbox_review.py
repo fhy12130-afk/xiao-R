@@ -4,8 +4,7 @@ import json
 import sys
 import urllib.error
 import uuid
-from datetime import datetime
-from zoneinfo import ZoneInfo
+import xiaor_config as xc
 
 from router_core import (
     CONF,
@@ -198,9 +197,10 @@ MAX_SENDS = 3
 
 
 def send(text):
-    owner = json.loads((HOME / ".weclaw/router-owner.json").read_text())
+    weclaw_dir = xc.resolve_path(None, "weclaw_dir", "~/.weclaw")
+    owner = json.loads((weclaw_dir / "router-owner.json").read_text())
     return read_json(
-        "http://127.0.0.1:18012/api/send",
+        xc.get_wechat_api(),
         {"Content-Type": "application/json"},
         {"to": owner["User"], "text": text},
         timeout=18,
@@ -209,7 +209,7 @@ def send(text):
 
 def run(c):
     collect(c)
-    if datetime.now(ZoneInfo("Asia/Shanghai")).hour < 9 or not setting(
+    if xc.in_quiet_hours() or not setting(
         c, "wechat-ready"
     ):
         return
@@ -247,7 +247,7 @@ def run(c):
                 "update inbox_batch set state=?,message=?,detail='' where id=?",
                 ("outbox" if text else "quiet", text, sid),
             )
-    if not text or datetime.now(ZoneInfo("Asia/Shanghai")).hour < 9:
+    if not text or xc.in_quiet_hours():
         return
     with c:
         c.execute(

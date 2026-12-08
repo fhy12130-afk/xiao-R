@@ -3,5 +3,7 @@ Description=Publish new WeChat exchanges to Router chat history
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/python3 /data/agents/router/core/session_history.py
+Environment=XIAOR_HOME=%h/.xiaor
+Environment=XIAOR_CONFIG=%h/.xiaor/router/xiaor.yaml
+ExecStart=/usr/bin/python3 ${XIAOR_HOME}/router/core/session_history.py
 UMask=0077

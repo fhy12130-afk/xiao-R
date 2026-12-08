@@ -1,0 +1,180 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Lightweight router CLI for WSL2 client / standalone mode.
+# Matches Router Web Workbench API_SPEC v1 endpoints.
+
+DEFAULT_CLIENT_ENV="${CLIENT_ENV}"
+DEFAULT_HUB_URL="${HUB_URL}"
+DEFAULT_HUB_SSH="${HUB_SSH}"
+DEFAULT_MODE="${INSTALL_MODE}"
+
+ACTIVE_CLIENT_ENV="${XIAOR_CLIENT_ENV:-${DEFAULT_CLIENT_ENV}}"
+if [[ -f "${ACTIVE_CLIENT_ENV}" ]]; then
+  # shellcheck disable=SC1090
+  source "${ACTIVE_CLIENT_ENV}"
+fi
+
+ACTIVE_HUB_URL="${XIAOR_HUB_URL:-${DEFAULT_HUB_URL}}"
+ACTIVE_HUB_SSH="${XIAOR_HUB_SSH:-${DEFAULT_HUB_SSH}}"
+ACTIVE_MODE="${XIAOR_MODE:-${DEFAULT_MODE}}"
+
+usage() {
+  cat <<EOF
+router — 小r 轻量终端客户端 (${ACTIVE_MODE} 模式)
+
+用法:
+  router status                     查看工作台健康与能力状态
+  router targets                    列出可用目标（小r 与已挂载 Worker）
+  router send <消息>                向默认目标（router）发送消息（SSE 流式输出）
+  router send -t <目标> <消息>       向指定目标发送消息
+  router pause <目标> [原因]        暂停指定 Worker 自动调度
+  router resume <目标>              恢复指定 Worker 自动调度
+  router url                        打印浏览器/PWA 访问地址
+  router ssh [cmd...]               通过 SSH 连接到中枢（仅 client 模式）
+  router help                       显示本帮助
+
+环境变量覆盖:
+  XIAOR_HUB_URL=${ACTIVE_HUB_URL}
+  XIAOR_HUB_SSH=${ACTIVE_HUB_SSH:-<未配置>}
+EOF
+}
+
+http_get() {
+  local path="$1"
+  local url="${ACTIVE_HUB_URL%/}${path}"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsS --connect-timeout 5 "${url}"
+  else
+    python3 - "${url}" <<'PY'
+import sys, urllib.request
+with urllib.request.urlopen(sys.argv[1], timeout=5) as r:
+    sys.stdout.write(r.read().decode("utf-8", errors="replace"))
+PY
+  fi
+}
+
+cmd="${1:-help}"
+shift || true
+
+case "${cmd}" in
+  url)
+    printf '%s\n' "${ACTIVE_HUB_URL}"
+    ;;
+  status)
+    echo "Mode: ${ACTIVE_MODE}"
+    echo "Workbench URL: ${ACTIVE_HUB_URL}"
+    if [[ -n "${ACTIVE_HUB_SSH}" ]]; then
+      echo "Hub SSH: ${ACTIVE_HUB_SSH}"
+    fi
+    if out="$(http_get "/api/health" 2>/dev/null)"; then
+      echo "API: reachable"
+      printf '%s\n' "${out}"
+    else
+      echo "API: unreachable (${ACTIVE_HUB_URL})" >&2
+      exit 1
+    fi
+    ;;
+  targets)
+    http_get "/api/chat/targets"
+    echo
+    ;;
+  send)
+    target="router"
+    resume_sid=""
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        -t|--target)
+          target="${2:?missing target name}"
+          shift 2
+          ;;
+        -r|--resume)
+          resume_sid="${2:?missing session id}"
+          shift 2
+          ;;
+        --)
+          shift
+          break
+          ;;
+        *)
+          break
+          ;;
+      esac
+    done
+    if [[ $# -eq 0 ]]; then
+      echo "用法: router send [-t <target>] [-r <session_id>] <消息>" >&2
+      exit 2
+    fi
+    message="$*"
+    python3 - "${ACTIVE_HUB_URL%/}" "${target}" "${message}" "${resume_sid}" <<'PY'
+import json, sys, urllib.parse, urllib.request
+base, target, prompt, resume = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+body = {"prompt": prompt}
+if resume:
+    body["resume"] = resume
+url = f"{base}/api/chat/targets/{urllib.parse.quote(target, safe='')}/send"
+req = urllib.request.Request(
+    url,
+    data=json.dumps(body).encode("utf-8"),
+    headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
+    method="POST",
+)
+event_type = ""
+with urllib.request.urlopen(req, timeout=180) as resp:
+    for raw in resp:
+        line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+        if line.startswith("event:"):
+            event_type = line[6:].strip()
+        elif line.startswith("data:"):
+            payload_str = line[5:].strip()
+            try:
+                data = json.loads(payload_str)
+            except Exception:
+                continue
+            if event_type == "delta" and data.get("kind") == "text":
+                sys.stdout.write(data.get("text", ""))
+                if not data.get("append", True):
+                    sys.stdout.write("\n")
+                sys.stdout.flush()
+            elif event_type == "done":
+                if data.get("error"):
+                    sys.stderr.write(f"\n[ERR] {data['error']}\n")
+                else:
+                    sys.stdout.write("\n")
+                sys.stdout.flush()
+PY
+    ;;
+  pause|resume)
+    target="${1:?用法: router ${cmd} <target> [reason]}"
+    shift
+    reason="${*:-}"
+    python3 - "${ACTIVE_HUB_URL%/}" "${target}" "${cmd}" "${reason}" <<'PY'
+import json, sys, urllib.parse, urllib.request
+base, target, action, reason = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+url = f"{base}/api/chat/targets/{urllib.parse.quote(target, safe='')}/schedule"
+req = urllib.request.Request(
+    url,
+    data=json.dumps({"action": action, "reason": reason}).encode("utf-8"),
+    headers={"Content-Type": "application/json"},
+    method="POST",
+)
+with urllib.request.urlopen(req, timeout=15) as resp:
+    sys.stdout.write(resp.read().decode("utf-8", errors="replace") + "\n")
+PY
+    ;;
+  ssh)
+    if [[ -z "${ACTIVE_HUB_SSH}" ]]; then
+      echo "当前为 standalone 模式或未配置 XIAOR_HUB_SSH。" >&2
+      exit 1
+    fi
+    exec ssh "${ACTIVE_HUB_SSH}" "$@"
+    ;;
+  help|-h|--help)
+    usage
+    ;;
+  *)
+    echo "未知子命令: ${cmd}" >&2
+    usage >&2
+    exit 2
+    ;;
+esac

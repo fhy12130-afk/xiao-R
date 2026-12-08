@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodic Xiaor shared memory sync (every 2 minutes)
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=2min
+AccuracySec=15s
+Unit=xiaor-mem-sync.service
+
+[Install]
+WantedBy=timers.target

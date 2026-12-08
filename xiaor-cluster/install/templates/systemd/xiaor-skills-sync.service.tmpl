@@ -1,0 +1,12 @@
+[Unit]
+Description=Xiaor central skills sync (skills-sync)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment="XIAOR_HOME=${XIAOR_HOME}"
+Environment="SKILLS_SYNC_CONFIG=${SKILLS_SYNC_CONFIG}"
+ExecStart=${BIN_DIR}/skills-sync --config ${SKILLS_SYNC_CONFIG} sync --quiet
+TimeoutStartSec=45
+UMask=0077

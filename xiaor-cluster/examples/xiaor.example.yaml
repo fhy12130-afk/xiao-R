@@ -1,0 +1,108 @@
+# Xiaor 主配置文件模板（复制为 ${XIAOR_HOME}/router/xiaor.yaml 后按需修改）
+# 环境变量：
+#   XIAOR_HOME   工作根目录（单机 WSL2 默认 ~/.xiaor；24/7 中枢可设为专用数据目录）
+#   XIAOR_CONFIG 配置文件路径（默认 ${XIAOR_HOME}/router/xiaor.yaml）
+version: 2
+
+identity:
+  name: "小r"
+  # 节点显示名（留空时自动读取宿主机 hostname）
+  node: ""
+  timezone: "Asia/Shanghai"
+  # 相对路径均以 XIAOR_HOME 为基准；可替换为个人私有人设文件（私有文件不入库）
+  persona_path: "router/core/persona.md"
+  instructions_path: "router/core/instructions.md"
+
+paths:
+  workspace: "router/workspace"
+  skills_dir: "router/skills"
+  reports_dir: "router/reports"
+  logs_dir: "router/logs"
+  board_dir: "board"
+  workers_dir: "workers"
+  jobs_dir: "jobs"
+  secrets_dir: "secrets"
+  memory_dir: "router/memory"
+  session_dir: "router/sessions"
+  exec_settings: "router/agy-router-settings.json"
+  bin_dir: "~/.local/bin"
+  conf_dir: "~/.config/xiaor"
+  weclaw_dir: "~/.weclaw"
+
+channels:
+  # 未接入微信网关（单机 Web/PWA 模式）时保持 false
+  wechat_enabled: false
+  wechat_api: "http://127.0.0.1:18012/api/send"
+
+# 全局免打扰时段（HH:MM，支持跨午夜如 23:30 -> 08:30）
+quiet_hours:
+  start: "00:00"
+  end: "09:00"
+
+# 可开关后台巡检与定时简报（收编原 overseer）
+# - 个人 24/7 中枢可设为 enabled: true，开启 0-token 守护 + 分级告警 + 每日简报
+# - WSL2 单机或其他用户默认 false（完全静音、零巡检、零 Token 消耗），也可在 Web 工作台第 6 页签随时开关
+patrol:
+  enabled: false
+  interval_minutes: 20
+  briefing_enabled: true
+  # 自定义每日简报触发时间点（支持增删任意 HH:MM，例如 ["11:50", "23:00"]）
+  briefing_times:
+    - "11:50"
+    - "23:00"
+  briefing_window_minutes: 12
+  update_summary_md: true
+  max_wechat_bytes: 1500
+  quiet_hours:
+    start: "00:00"
+    end: "09:00"
+  alert_levels:
+    auto_heal: "silent"   # 可安全自愈项（如确认无活进程的陈旧 .lock）静默处理并记账
+    high: "wechat"        # 高危故障通知通道（wechat / silent）
+    decision: "wechat"    # 待主人拍板事项通知通道（wechat / silent）
+  checks:
+    deadlock_minutes: 30
+    stalled_oneshot_min_minutes: 20
+    stalled_oneshot_max_hours: 48
+    stale_inbox_min_minutes: 45
+    stale_inbox_max_hours: 24
+    disk_warn_percent: 88
+    check_wechat_delivery: false
+    check_mem_sync: true
+    check_gpu_idle: false
+    gpu_meter_path: ""
+    # 需要巡检的 systemd --user 关键单元名称列表（按实际环境填写）
+    services: []
+  llm:
+    patrol_tier: "fast"
+    briefing_tier: "fast"
+    timeout_seconds: 240
+
+# 两层能力声明：轻量自身 Skill + 可选重装备卡
+skills:
+  core:
+    - "patrol-briefing"
+    - "obsidian-notes"
+    - "project-tracker"
+    - "daily-reminder"
+  equip: []
+
+# 可选重型 Worker 挂载清单（单机轻量使用可保持为空 {}）
+# 示例：
+# heavy_workers:
+#   hpc-ops:
+#     enabled: true
+#     skill: "equip-hpc-ops"
+#     role: "长程仿真与数据回传流水线"
+#   ml-train:
+#     enabled: true
+#     skill: "equip-ml-train"
+#     role: "模型训练与复核流水线"
+heavy_workers: {}
+
+# 可选 Beszel 主机监控入口（未部署时留空）
+beszel:
+  url: ""
+  api_url: "http://127.0.0.1:8090"
+  db_path: ""
+  embed_allowed: false

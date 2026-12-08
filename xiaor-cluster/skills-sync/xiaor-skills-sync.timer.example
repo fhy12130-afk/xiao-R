@@ -1,0 +1,10 @@
+[Unit]
+Description=Sync central skills-hub every 5 minutes
+
+[Timer]
+OnBootSec=45s
+OnUnitActiveSec=5min
+AccuracySec=20s
+
+[Install]
+WantedBy=timers.target

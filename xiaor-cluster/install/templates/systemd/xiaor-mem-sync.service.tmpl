@@ -1,0 +1,12 @@
+[Unit]
+Description=Xiaor shared memory sync (mem-sync)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment="XIAOR_HOME=${XIAOR_HOME}"
+Environment="MEM_SYNC_CONFIG=${MEM_SYNC_CONFIG}"
+ExecStart=${BIN_DIR}/mem-sync --config ${MEM_SYNC_CONFIG} sync --quiet
+TimeoutStartSec=45
+UMask=0077

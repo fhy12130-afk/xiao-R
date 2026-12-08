@@ -1,0 +1,49 @@
+{
+  "id": "/",
+  "name": "小r 集群工作台",
+  "short_name": "小r工作台",
+  "description": "多端 Agent 集群控制台：总览驾驶舱、对话与 Worker、共享通信、共享记忆、Skills & MCP、唤醒与巡检。",
+  "lang": "zh-CN",
+  "start_url": "/#overview",
+  "scope": "/",
+  "display": "standalone",
+  "display_override": ["window-controls-overlay", "standalone", "minimal-ui"],
+  "background_color": "#0e1015",
+  "theme_color": "#4f46e5",
+  "orientation": "any",
+  "categories": ["productivity", "developer", "utilities"],
+  "icons": [
+    {
+      "src": "/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "对话与 Worker",
+      "short_name": "对话",
+      "url": "/#chat",
+      "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192" }]
+    },
+    {
+      "name": "共享通信面板",
+      "short_name": "通信",
+      "url": "/#mail",
+      "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192" }]
+    },
+    {
+      "name": "共享记忆中心",
+      "short_name": "记忆",
+      "url": "/#memory",
+      "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192" }]
+    }
+  ]
+}

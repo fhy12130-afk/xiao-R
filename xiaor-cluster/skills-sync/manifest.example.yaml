@@ -1,0 +1,84 @@
+# skills-hub 中央技能分发清单模板（脱敏示例）
+# 路径支持 ~ 与 ${XIAOR_HOME}（由环境变量或本机 ~/.config/skills-sync/config.json 的 path_vars 注入）。
+version: 1
+categories:
+  - core
+  - equip
+  - academic
+  - tools
+  - _archive
+groups:
+  xiaor-core:
+    - core/patrol-briefing
+    - core/obsidian-notes
+    - core/project-tracker
+    - core/daily-reminder
+  xiaor-equip:
+    - equip/equip-hpc-ops
+    - equip/equip-ml-train
+  academic-writing:
+    - academic/latex-paper-en
+    - academic/latex-thesis-zh
+    - academic/paper-audit
+    - academic/cover-letter
+    - academic/review-response
+    - academic/citation-verification
+    - academic/academic-humanizer
+    - academic/shuorenhua
+  academic-figures:
+    - academic/academic-figure-skill
+    - academic/academic-figure-prompt
+    - academic/paperfit
+  ml-tools:
+    - tools/autoresearch
+    - tools/colab-l4-sweep
+nodes:
+  my-workstation:
+    description: "日常工作站（Mac / WSL2）"
+    targets:
+      agy:
+        cli: agy
+        label: "my-workstation · Antigravity (agy)"
+        path: ~/.gemini/config/skills
+        groups:
+          - academic-writing
+          - academic-figures
+        skills:
+          - tools/colab-operator
+        disabled: []
+      claude:
+        cli: claude
+        label: "my-workstation · Claude Code"
+        path: ~/.claude/skills
+        groups:
+          - academic-writing
+          - academic-figures
+        skills: []
+        disabled: []
+      codex:
+        cli: codex
+        label: "my-workstation · Codex"
+        path: ~/.codex/skills
+        groups:
+          - academic-writing
+        skills: []
+        disabled: []
+  hub-server:
+    description: "24/7 控制中枢（或 WSL2 单机独立模式）"
+    targets:
+      router:
+        cli: router
+        label: "hub-server · 小r (router)"
+        path: "${XIAOR_HOME}/router/skills"
+        groups:
+          - xiaor-core
+        skills: []
+        disabled: []
+      router-claude:
+        cli: claude
+        label: "hub-server · 小r (Claude)"
+        path: "${XIAOR_HOME}/router/ctx/claude/skills"
+        groups:
+          - xiaor-core
+        skills: []
+        disabled: []

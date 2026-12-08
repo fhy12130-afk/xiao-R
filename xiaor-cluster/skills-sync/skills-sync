@@ -1,0 +1,1988 @@
+#!/usr/bin/env python3
+"""skills-sync: 跨端中央 Skills 星型同步与软链分发工具（零第三方依赖）。
+
+设计原则（与 mem-sync 保持一致）：
+  1. 单一真相：所有 Skill 集中托管在中央裸库（如 ssh://<hub>/data/skills-hub.git 或本地裸库），
+     按四层 + 归档目录组织：core/、equip/、academic/、tools/、_archive/。
+  2. 声明式分发：manifest.yaml 声明分组（groups）及各节点 × 目标 CLI（nodes.<node>.targets.<target>）
+     所启用的分组/技能/显式排除项。
+  3. 安全软链：apply 通过符号链接将启用技能映射到目标目录，自动清理托管断链与退订软链；
+     绝不触碰点文件/系统目录（如 .system），绝不裸删已有实体目录（切软链前先完整备份）。
+  4. 零硬编码与零依赖：仅使用 Python 3.9+ 标准库与 git，支持 macOS / Linux / WSL2，
+     内置轻量 YAML 读写与 --json 输出接口，供 Web 工作台与自动化脚本直接调用。
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from abc import ABC, abstractmethod
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+DEFAULT_CATEGORIES = ["core", "equip", "academic", "tools", "_archive"]
+ACTIVE_CATEGORIES = ["core", "equip", "academic", "tools"]
+
+
+def default_config_path() -> Path:
+    env = os.environ.get("SKILLS_SYNC_CONFIG", "").strip()
+    if env:
+        return Path(env).expanduser()
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = Path(xdg).expanduser() if xdg else (Path.home() / ".config")
+    return base / "skills-sync" / "config.json"
+
+
+def default_state_dir() -> Path:
+    env = os.environ.get("SKILLS_SYNC_STATE_DIR", "").strip()
+    if env:
+        return Path(env).expanduser()
+    xdg = os.environ.get("XDG_STATE_HOME", "").strip()
+    base = Path(xdg).expanduser() if xdg else (Path.home() / ".local" / "state")
+    return base / "skills-sync"
+
+
+def now_iso() -> str:
+    return dt.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def atomic_json(path: Path, obj: Any) -> None:
+    atomic_write_text(path, json.dumps(obj, ensure_ascii=False, indent=2) + "\n")
+
+
+# ---------------------------------------------------------------------------
+# Minimal Zero-Dependency YAML Loader & Dumper (subset sufficient for
+# manifest.yaml & SKILL.md YAML frontmatter, valid YAML 1.2)
+# ---------------------------------------------------------------------------
+
+def _strip_yaml_comment(line: str) -> str:
+    in_s = False
+    in_d = False
+    esc = False
+    for i, ch in enumerate(line):
+        if esc:
+            esc = False
+            continue
+        if in_d:
+            if ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_d = False
+            continue
+        if in_s:
+            if ch == "'":
+                in_s = False
+            continue
+        if ch == '"':
+            in_d = True
+        elif ch == "'":
+            in_s = True
+        elif ch == "#" and (i == 0 or line[i - 1].isspace()):
+            return line[:i].rstrip()
+    return line.rstrip()
+
+
+def _split_top_level(s: str, sep: str = ",") -> List[str]:
+    parts: List[str] = []
+    buf: List[str] = []
+    in_s = False
+    in_d = False
+    esc = False
+    depth = 0
+    for ch in s:
+        if esc:
+            buf.append(ch)
+            esc = False
+            continue
+        if in_d:
+            buf.append(ch)
+            if ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_d = False
+            continue
+        if in_s:
+            buf.append(ch)
+            if ch == "'":
+                in_s = False
+            continue
+        if ch == '"':
+            in_d = True
+            buf.append(ch)
+        elif ch == "'":
+            in_s = True
+            buf.append(ch)
+        elif ch in "[{":
+            depth += 1
+            buf.append(ch)
+        elif ch in "]}":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif ch == sep and depth == 0:
+            parts.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _find_mapping_colon(s: str) -> int:
+    in_s = False
+    in_d = False
+    esc = False
+    depth = 0
+    for i, ch in enumerate(s):
+        if esc:
+            esc = False
+            continue
+        if in_d:
+            if ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_d = False
+            continue
+        if in_s:
+            if ch == "'":
+                in_s = False
+            continue
+        if ch == '"':
+            in_d = True
+        elif ch == "'":
+            in_s = True
+        elif ch in "[{":
+            depth += 1
+        elif ch in "]}":
+            depth = max(0, depth - 1)
+        elif ch == ":" and depth == 0:
+            if i + 1 == len(s) or s[i + 1].isspace():
+                return i
+    return -1
+
+
+def _parse_scalar(val: str) -> Any:
+    s = val.strip()
+    if s == "" or s in ("null", "Null", "NULL", "~"):
+        return None
+    if s in ("true", "True", "TRUE"):
+        return True
+    if s in ("false", "False", "FALSE"):
+        return False
+    if (s.startswith('"') and s.endswith('"') and len(s) >= 2):
+        try:
+            return json.loads(s)
+        except Exception:
+            return s[1:-1]
+    if (s.startswith("'") and s.endswith("'") and len(s) >= 2):
+        return s[1:-1].replace("''", "'")
+    if s.startswith("[") and s.endswith("]"):
+        inner = s[1:-1].strip()
+        if not inner:
+            return []
+        return [_parse_scalar(p) for p in _split_top_level(inner, ",")]
+    if s.startswith("{") and s.endswith("}"):
+        inner = s[1:-1].strip()
+        if not inner:
+            return {}
+        out: Dict[str, Any] = {}
+        for item in _split_top_level(inner, ","):
+            ci = _find_mapping_colon(item)
+            if ci != -1:
+                k = str(_parse_scalar(item[:ci]))
+                v = _parse_scalar(item[ci + 1 :])
+                out[k] = v
+        return out
+    if re.fullmatch(r"-?[0-9]+", s):
+        return int(s)
+    if re.fullmatch(r"-?[0-9]+\.[0-9]+", s):
+        return float(s)
+    return s
+
+
+def simple_yaml_load(text: str) -> Any:
+    """Zero-dependency YAML loader for manifest.yaml and SKILL.md frontmatter."""
+    raw_lines = text.splitlines()
+    # Keep (indent, stripped_without_comment, raw_line) for non-empty lines,
+    # while also keeping raw_lines indexed for block scalars.
+    n = len(raw_lines)
+
+    def next_nonempty(idx: int) -> int:
+        while idx < n:
+            cleaned = _strip_yaml_comment(raw_lines[idx])
+            if cleaned.strip() != "":
+                return idx
+            idx += 1
+        return n
+
+    def line_indent(idx: int) -> int:
+        ln = raw_lines[idx]
+        return len(ln) - len(ln.lstrip(" "))
+
+    def parse_block_scalar(start_idx: int, parent_indent: int, style: str) -> Tuple[str, int]:
+        lines: List[str] = []
+        idx = start_idx
+        block_indent: Optional[int] = None
+        while idx < n:
+            ln = raw_lines[idx]
+            if ln.strip() == "":
+                lines.append("")
+                idx += 1
+                continue
+            ind = len(ln) - len(ln.lstrip(" "))
+            if ind <= parent_indent:
+                break
+            if block_indent is None:
+                block_indent = ind
+            lines.append(ln[block_indent:] if len(ln) >= block_indent else ln.lstrip(" "))
+            idx += 1
+        while lines and lines[-1] == "":
+            lines.pop()
+        if style.startswith(">"):
+            # Folded scalar: join non-empty lines with space, keep blank lines as newline
+            out_parts: List[str] = []
+            cur: List[str] = []
+            for ln in lines:
+                if ln == "":
+                    if cur:
+                        out_parts.append(" ".join(cur))
+                        cur = []
+                    out_parts.append("")
+                else:
+                    cur.append(ln.strip())
+            if cur:
+                out_parts.append(" ".join(cur))
+            res = "\n".join(out_parts)
+        else:
+            res = "\n".join(lines)
+        if not style.endswith("-") and res:
+            res += "\n"
+        return res, idx
+
+    def parse_block(idx: int, min_indent: int) -> Tuple[Any, int]:
+        idx = next_nonempty(idx)
+        if idx >= n:
+            return {}, idx
+        ind = line_indent(idx)
+        if ind < min_indent:
+            return {}, idx
+        cleaned = _strip_yaml_comment(raw_lines[idx]).strip()
+        if cleaned == "-" or cleaned.startswith("- "):
+            return parse_list(idx, ind)
+        return parse_dict(idx, ind)
+
+    def parse_list(idx: int, indent: int) -> Tuple[List[Any], int]:
+        items: List[Any] = []
+        while idx < n:
+            idx = next_nonempty(idx)
+            if idx >= n:
+                break
+            ind = line_indent(idx)
+            if ind != indent:
+                break
+            cleaned = _strip_yaml_comment(raw_lines[idx]).strip()
+            if not (cleaned == "-" or cleaned.startswith("- ")):
+                break
+            rest = cleaned[1:].strip()
+            idx += 1
+            if rest == "":
+                nxt = next_nonempty(idx)
+                if nxt < n and line_indent(nxt) > indent:
+                    val, idx = parse_block(nxt, indent + 1)
+                    items.append(val)
+                else:
+                    items.append(None)
+                continue
+            if rest in ("|", "|-", "|+", ">", ">-", ">+"):
+                val, idx = parse_block_scalar(idx, indent, rest)
+                items.append(val)
+                continue
+            ci = _find_mapping_colon(rest)
+            if ci != -1:
+                # Inline dict item in list: "- key: val"
+                k = str(_parse_scalar(rest[:ci]))
+                v_str = rest[ci + 1 :].strip()
+                item_dict: Dict[str, Any] = {}
+                if v_str == "":
+                    nxt = next_nonempty(idx)
+                    if nxt < n and line_indent(nxt) > indent:
+                        val, idx = parse_block(nxt, indent + 1)
+                        item_dict[k] = val
+                    else:
+                        item_dict[k] = None
+                elif v_str in ("|", "|-", "|+", ">", ">-", ">+"):
+                    val, idx = parse_block_scalar(idx, indent + 2, v_str)
+                    item_dict[k] = val
+                else:
+                    item_dict[k] = _parse_scalar(v_str)
+                # Read additional keys indented under this list item
+                nxt = next_nonempty(idx)
+                if nxt < n and line_indent(nxt) > indent:
+                    extra, idx = parse_dict(nxt, line_indent(nxt))
+                    if isinstance(extra, dict):
+                        item_dict.update(extra)
+                items.append(item_dict)
+            else:
+                items.append(_parse_scalar(rest))
+        return items, idx
+
+    def parse_dict(idx: int, indent: int) -> Tuple[Dict[str, Any], int]:
+        data: Dict[str, Any] = {}
+        while idx < n:
+            idx = next_nonempty(idx)
+            if idx >= n:
+                break
+            ind = line_indent(idx)
+            if ind != indent:
+                break
+            cleaned = _strip_yaml_comment(raw_lines[idx]).strip()
+            if cleaned == "-" or cleaned.startswith("- "):
+                break
+            ci = _find_mapping_colon(cleaned)
+            if ci == -1:
+                idx += 1
+                continue
+            k = str(_parse_scalar(cleaned[:ci]))
+            v_str = cleaned[ci + 1 :].strip()
+            idx += 1
+            if v_str == "":
+                nxt = next_nonempty(idx)
+                if nxt < n and line_indent(nxt) > indent:
+                    val, idx = parse_block(nxt, indent + 1)
+                    data[k] = val
+                else:
+                    data[k] = None
+            elif v_str in ("|", "|-", "|+", ">", ">-", ">+"):
+                val, idx = parse_block_scalar(idx, indent, v_str)
+                data[k] = val
+            else:
+                # Handle multiline inline list spanning lines (common in SKILL.md frontmatter)
+                if v_str.startswith("[") and not v_str.endswith("]"):
+                    buf = [v_str]
+                    while idx < n:
+                        seg = _strip_yaml_comment(raw_lines[idx]).strip()
+                        buf.append(seg)
+                        idx += 1
+                        if seg.endswith("]"):
+                            break
+                    v_str = " ".join(buf)
+                data[k] = _parse_scalar(v_str)
+        return data, idx
+
+    val, _ = parse_block(0, 0)
+    return val
+
+
+_YAML_SAFE_STR_RE = re.compile(r"^[A-Za-z0-9._/@~${}\-+]+$")
+_YAML_RESERVED = {"true", "false", "null", "yes", "no", "on", "off", "~"}
+
+
+def _format_yaml_scalar(val: Any) -> str:
+    if val is None:
+        return "null"
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, (int, float)):
+        return str(val)
+    s = str(val)
+    if (
+        s != ""
+        and s.lower() not in _YAML_RESERVED
+        and _YAML_SAFE_STR_RE.match(s)
+        and not s.startswith(("-", "{", "[", "*", "&", "!", "%", "@", "`"))
+        and not re.fullmatch(r"-?[0-9]+(\.[0-9]+)?", s)
+    ):
+        return s
+    return json.dumps(s, ensure_ascii=False)
+
+
+def simple_yaml_dump(obj: Any, indent: int = 0) -> str:
+    """Emit clean, deterministic, standard YAML 1.2."""
+    pad = " " * indent
+    if isinstance(obj, dict):
+        if not obj:
+            return "{}"
+        lines: List[str] = []
+        for k, v in obj.items():
+            ks = _format_yaml_scalar(str(k))
+            if isinstance(v, dict):
+                if not v:
+                    lines.append(f"{pad}{ks}: {{}}")
+                else:
+                    lines.append(f"{pad}{ks}:")
+                    lines.append(simple_yaml_dump(v, indent + 2))
+            elif isinstance(v, list):
+                if not v:
+                    lines.append(f"{pad}{ks}: []")
+                else:
+                    lines.append(f"{pad}{ks}:")
+                    lines.append(simple_yaml_dump(v, indent + 2))
+            else:
+                lines.append(f"{pad}{ks}: {_format_yaml_scalar(v)}")
+        return "\n".join(lines)
+    if isinstance(obj, list):
+        if not obj:
+            return "[]"
+        lines = []
+        for item in obj:
+            if isinstance(item, dict) and item:
+                sub = simple_yaml_dump(item, indent + 2).splitlines()
+                lines.append(f"{pad}- {sub[0].lstrip()}")
+                lines.extend(sub[1:])
+            elif isinstance(item, list) and item:
+                lines.append(f"{pad}-")
+                lines.append(simple_yaml_dump(item, indent + 2))
+            else:
+                lines.append(f"{pad}- {_format_yaml_scalar(item)}")
+        return "\n".join(lines)
+    return f"{pad}{_format_yaml_scalar(obj)}"
+
+
+def parse_skill_frontmatter(skill_md: Path) -> Tuple[Dict[str, Any], str]:
+    """Extract YAML frontmatter dict and body from a SKILL.md file."""
+    text = skill_md.read_text(encoding="utf-8", errors="replace")
+    m = re.match(r"^---\s*\n(.*?)\n---\s*(?:\n|$)", text, flags=re.DOTALL)
+    if not m:
+        return {}, text
+    fm_raw = m.group(1)
+    body = text[m.end() :]
+    try:
+        fm = simple_yaml_load(fm_raw)
+        if not isinstance(fm, dict):
+            fm = {}
+    except Exception:
+        fm = {}
+    return fm, body
+
+
+# ---------------------------------------------------------------------------
+# Cross-platform FileLock (mirrors mem-sync)
+# ---------------------------------------------------------------------------
+
+class FileLock:
+    """跨平台非阻塞文件锁（POSIX 用 fcntl，Windows 退回原子锁文件）。"""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self._fh = None
+        self._acquired = False
+
+    def acquire(self) -> bool:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            import fcntl
+
+            self._fh = open(self.path, "w", encoding="utf-8")
+            fcntl.flock(self._fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self._fh.write(f"{os.getpid()} {now_iso()}\n")
+            self._fh.flush()
+            self._acquired = True
+            return True
+        except ImportError:
+            if self.path.exists() and (time.time() - self.path.stat().st_mtime) > 600:
+                try:
+                    self.path.unlink()
+                except OSError:
+                    pass
+            try:
+                fd = os.open(str(self.path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write(f"{os.getpid()} {now_iso()}\n")
+                self._acquired = True
+                return True
+            except FileExistsError:
+                return False
+        except BlockingIOError:
+            if self._fh:
+                self._fh.close()
+                self._fh = None
+            return False
+
+    def release(self) -> None:
+        if not self._acquired:
+            return
+        if self._fh is not None:
+            try:
+                import fcntl
+
+                fcntl.flock(self._fh.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
+            try:
+                self._fh.close()
+            except Exception:
+                pass
+            self._fh = None
+        else:
+            try:
+                self.path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        self._acquired = False
+
+
+# ---------------------------------------------------------------------------
+# Pluggable Sync Backend (GitSyncBackend)
+# ---------------------------------------------------------------------------
+
+class SyncBackend(ABC):
+    def __init__(self, cfg: dict):
+        self.cfg = cfg
+        self.node = cfg["node"]
+        self.role = cfg.get("role", "client")
+        repo_env = os.environ.get("SKILLS_HUB_DIR", "").strip()
+        self.repo = Path(repo_env or cfg["repo"]).expanduser().resolve()
+        self.remote = cfg["remote"]
+        self.branch = cfg.get("branch", "main")
+
+    @abstractmethod
+    def init(self, create_hub: bool = False) -> dict: ...
+
+    @abstractmethod
+    def pull(self) -> dict: ...
+
+    @abstractmethod
+    def push(self) -> dict: ...
+
+    @abstractmethod
+    def sync(self) -> dict: ...
+
+    @abstractmethod
+    def git_status(self) -> dict: ...
+
+
+class GitSyncBackend(SyncBackend):
+    def _is_ssh_remote(self) -> bool:
+        if self.remote.startswith("ssh://"):
+            return True
+        head = self.remote.split("/", 1)[0]
+        return ":" in head and not re.match(r"^[A-Za-z]:$", head)
+
+    def _env(self) -> dict:
+        env = dict(os.environ)
+        if self._is_ssh_remote():
+            env.setdefault(
+                "GIT_SSH_COMMAND",
+                "ssh -o BatchMode=yes -o ConnectTimeout=8 -o ServerAliveInterval=5 -o ServerAliveCountMax=2",
+            )
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        return env
+
+    def _git(self, *args: str, check: bool = True, timeout: int = 60) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            ["git", "-C", str(self.repo), *args],
+            capture_output=True,
+            text=True,
+            env=self._env(),
+            timeout=timeout,
+            check=check,
+        )
+
+    def _head(self) -> str:
+        r = self._git("rev-parse", "--short", "HEAD", check=False)
+        return r.stdout.strip() if r.returncode == 0 else ""
+
+    def _open_conflicts(self) -> List[str]:
+        cdir = self.repo / "conflicts"
+        if not cdir.is_dir():
+            return []
+        return sorted(p.name for p in cdir.glob("*.conflict.*"))
+
+    def _recover_interrupted_merge(self) -> None:
+        if (self.repo / ".git" / "MERGE_HEAD").exists():
+            self._git("merge", "--abort", check=False)
+
+    def _ensure_identity(self) -> None:
+        self._git("config", "user.name", self.node, check=False)
+        self._git("config", "user.email", f"{self.node}@skills-hub.local", check=False)
+
+    def _commit_local_if_dirty(self) -> Tuple[bool, str]:
+        st = self._git("status", "--porcelain", check=True).stdout.rstrip("\n")
+        if not st.strip():
+            return False, ""
+        files: List[str] = []
+        for ln in st.splitlines():
+            if len(ln) < 4:
+                continue
+            part = ln[3:].strip()
+            if " -> " in part:
+                part = part.split(" -> ", 1)[1]
+            files.append(part)
+        summary = ", ".join(files[:3]) + (f" (+{len(files) - 3})" if len(files) > 3 else "")
+        self._git("add", "-A", check=True)
+        diff_chk = self._git("diff", "--cached", "--quiet", check=False)
+        if diff_chk.returncode == 0:
+            return False, ""
+        ts_short = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
+        msg = f"skills-sync({self.node}): {ts_short} {summary}"
+        self._git("commit", "-m", msg, check=True)
+        return True, summary
+
+    def _fetch(self) -> Tuple[bool, str]:
+        r = self._git("fetch", "origin", self.branch, check=False, timeout=30)
+        if r.returncode != 0:
+            err = (r.stderr or r.stdout or "fetch failed").strip()
+            return False, err[:240]
+        return True, ""
+
+    def _ahead_behind(self) -> Tuple[int, int]:
+        ref = f"origin/{self.branch}"
+        chk = self._git("rev-parse", "--verify", ref, check=False)
+        if chk.returncode != 0:
+            head_chk = self._git("rev-parse", "--verify", "HEAD", check=False)
+            return (1 if head_chk.returncode == 0 else 0), 0
+        r = self._git("rev-list", "--left-right", "--count", f"HEAD...{ref}", check=True)
+        parts = r.stdout.strip().split()
+        return int(parts[0]), int(parts[1])
+
+    def _archive_and_resolve_conflicts(self) -> List[str]:
+        u = self._git("status", "--porcelain", check=True).stdout.splitlines()
+        unmerged: List[Tuple[str, str]] = []
+        for ln in u:
+            xy = ln[:2]
+            if xy in ("UU", "AA", "DD", "AU", "UA", "DU", "UD"):
+                unmerged.append((xy, ln[3:].strip()))
+        if not unmerged:
+            return []
+
+        cdir = self.repo / "conflicts"
+        cdir.mkdir(parents=True, exist_ok=True)
+        stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+        created: List[str] = []
+
+        for xy, rel in unmerged:
+            safe = re.sub(r"[^A-Za-z0-9._\-\u4e00-\u9fff]+", "_", rel)
+            snap_name = f"{stamp}-{self.node}-{safe}.conflict.md"
+            snap_path = cdir / snap_name
+            cur_path = self.repo / rel
+            marked = (
+                cur_path.read_text(encoding="utf-8", errors="replace")
+                if cur_path.is_file()
+                else "(本地已删除)"
+            )
+            remote_show = self._git("show", f"origin/{self.branch}:{rel}", check=False)
+            remote_txt = remote_show.stdout if remote_show.returncode == 0 else "(远端无此文件)"
+
+            if xy == "DU":
+                winner = f"origin/{self.branch} (保留修改端)"
+                self._git("checkout", "--theirs", "--", rel, check=True)
+                self._git("add", "--", rel, check=True)
+            else:
+                winner = f"{self.node} (后同步至中心胜出 · hub-order LWW)"
+                self._git("checkout", "--ours", "--", rel, check=True)
+                self._git("add", "--", rel, check=True)
+
+            snap_body = (
+                f"# skills-hub 同步冲突归档：{rel}\n\n"
+                f"- **发生时间**：{now_iso()}\n"
+                f"- **执行节点**：`{self.node}`（{self.role}）\n"
+                f"- **冲突类型**：`{xy}`\n"
+                f"- **自动裁决**：{winner}\n\n"
+                f"## 一、合并冲突标记原文\n\n````\n{marked}\n````\n\n"
+                f"## 二、远端对照版本（`origin/{self.branch}:{rel}`）\n\n````\n{remote_txt}\n````\n"
+            )
+            snap_path.write_text(snap_body, encoding="utf-8")
+            self._git("add", "--", str(snap_path.relative_to(self.repo)), check=True)
+            created.append(snap_name)
+
+        self._git(
+            "commit",
+            "-m",
+            f"skills-sync({self.node}): resolve {len(created)} conflict(s) (hub-order LWW, archived)",
+            check=True,
+        )
+        return created
+
+    def _seed_empty_hub(self) -> None:
+        for cat in DEFAULT_CATEGORIES:
+            d = self.repo / cat
+            d.mkdir(parents=True, exist_ok=True)
+            keep = d / ".gitkeep"
+            if not any(d.iterdir()):
+                keep.write_text("", encoding="utf-8")
+        gitignore = self.repo / ".gitignore"
+        if not gitignore.exists():
+            gitignore.write_text(".DS_Store\n__pycache__/\n*.pyc\n.pytest_cache/\n", encoding="utf-8")
+        manifest = self.repo / "manifest.yaml"
+        if not manifest.exists():
+            starter = {
+                "version": 1,
+                "categories": list(DEFAULT_CATEGORIES),
+                "groups": {},
+                "nodes": {
+                    self.node: {
+                        "description": f"{self.node} workstation",
+                        "targets": {},
+                    }
+                },
+            }
+            manifest.write_text(simple_yaml_dump(starter) + "\n", encoding="utf-8")
+        self._ensure_identity()
+        self._git("add", "-A", check=True)
+        self._git("commit", "-m", f"skills-sync({self.node}): initialize skills-hub structure", check=True)
+        self._git("push", "-u", "origin", self.branch, check=True)
+
+    def init(self, create_hub: bool = False) -> dict:
+        if create_hub and not self._is_ssh_remote():
+            bare = Path(self.remote).expanduser().resolve()
+            if not bare.exists():
+                bare.parent.mkdir(parents=True, exist_ok=True)
+                subprocess.run(
+                    ["git", "init", "--bare", "-b", self.branch, str(bare)],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                try:
+                    os.chmod(bare, 0o700)
+                except OSError:
+                    pass
+            self.remote = str(bare)
+
+        if (self.repo / ".git").exists():
+            self._ensure_identity()
+            r = self._git("remote", "get-url", "origin", check=False)
+            if r.returncode == 0:
+                self._git("remote", "set-url", "origin", self.remote, check=True)
+            else:
+                self._git("remote", "add", "origin", self.remote, check=True)
+            return {"ok": True, "action": "reconfigured", "repo": str(self.repo), "head": self._head()}
+
+        backup_path = ""
+        if self.repo.exists() and any(self.repo.iterdir()):
+            bak = self.repo.with_name(f"{self.repo.name}.bak-pre-skillssync-{dt.datetime.now():%Y%m%d%H%M%S}")
+            shutil.copytree(self.repo, bak)
+            shutil.rmtree(self.repo)
+            backup_path = str(bak)
+
+        self.repo.parent.mkdir(parents=True, exist_ok=True)
+        cl = subprocess.run(
+            ["git", "clone", "-b", self.branch, self.remote, str(self.repo)],
+            capture_output=True,
+            text=True,
+            env=self._env(),
+            check=False,
+        )
+        if cl.returncode != 0:
+            # Handle cloning an empty bare repository
+            cl2 = subprocess.run(
+                ["git", "clone", self.remote, str(self.repo)],
+                capture_output=True,
+                text=True,
+                env=self._env(),
+                check=True,
+            )
+            _ = cl2
+            self._git("checkout", "-B", self.branch, check=False)
+        self._ensure_identity()
+        head = self._head()
+        if not head and create_hub:
+            self._seed_empty_hub()
+            head = self._head()
+        res: Dict[str, Any] = {
+            "ok": True,
+            "action": "cloned_with_backup" if backup_path else "cloned",
+            "repo": str(self.repo),
+            "head": head,
+        }
+        if backup_path:
+            res["backup"] = backup_path
+        return res
+
+    def pull(self) -> dict:
+        self._ensure_identity()
+        self._recover_interrupted_merge()
+        ok, err = self._fetch()
+        if not ok:
+            return {"ok": False, "state": "offline", "action": "pull_offline", "error": err, "head": self._head()}
+        ahead, behind = self._ahead_behind()
+        if behind == 0:
+            return {"ok": True, "state": "synced", "action": "up_to_date", "head": self._head(), "open_conflicts": self._open_conflicts()}
+        if ahead == 0:
+            self._git("merge", "--ff-only", f"origin/{self.branch}", check=True)
+            return {"ok": True, "state": "synced", "action": "pulled", "head": self._head(), "open_conflicts": self._open_conflicts()}
+        return self.sync()
+
+    def push(self) -> dict:
+        self._ensure_identity()
+        self._recover_interrupted_merge()
+        self._commit_local_if_dirty()
+        r = self._git("push", "origin", self.branch, check=False, timeout=45)
+        if r.returncode != 0:
+            return self.sync()
+        return {"ok": True, "state": "synced", "action": "pushed", "head": self._head(), "open_conflicts": self._open_conflicts()}
+
+    def sync(self) -> dict:
+        self._ensure_identity()
+        self._recover_interrupted_merge()
+        committed, summary = self._commit_local_if_dirty()
+
+        ok, err = self._fetch()
+        if not ok:
+            # Handle pushing first commit into an empty bare repo
+            if "couldn't find remote ref" in err.lower() and self._head():
+                pr = self._git("push", "-u", "origin", self.branch, check=False, timeout=45)
+                if pr.returncode == 0:
+                    return {
+                        "ok": True,
+                        "state": "synced",
+                        "action": "pushed_initial",
+                        "committed": summary,
+                        "conflicts_created": [],
+                        "head": self._head(),
+                        "open_conflicts": self._open_conflicts(),
+                    }
+            return {
+                "ok": False,
+                "state": "offline",
+                "action": "committed_local_offline" if committed else "offline",
+                "committed": summary,
+                "error": err,
+                "head": self._head(),
+                "open_conflicts": self._open_conflicts(),
+            }
+
+        conflicts_created: List[str] = []
+        action = "up_to_date"
+        for attempt in range(2):
+            ahead, behind = self._ahead_behind()
+            if ahead == 0 and behind == 0:
+                action = "up_to_date"
+                break
+            elif ahead == 0 and behind > 0:
+                self._git("merge", "--ff-only", f"origin/{self.branch}", check=True)
+                action = "pulled"
+                break
+            elif ahead > 0 and behind == 0:
+                pr = self._git("push", "origin", self.branch, check=False, timeout=45)
+                if pr.returncode == 0:
+                    action = "pushed"
+                    break
+                if attempt == 0:
+                    ok2, err2 = self._fetch()
+                    if not ok2:
+                        return {"ok": False, "state": "offline", "action": "push_retry_offline", "error": err2, "head": self._head()}
+                    continue
+                return {"ok": False, "state": "error", "action": "push_failed", "error": (pr.stderr or pr.stdout)[:240], "head": self._head()}
+            else:
+                mr = self._git("merge", "--no-edit", f"origin/{self.branch}", check=False)
+                if mr.returncode == 0:
+                    action = "merged_and_pushed"
+                else:
+                    conflicts_created.extend(self._archive_and_resolve_conflicts())
+                    action = "conflict_resolved_and_pushed"
+                pr = self._git("push", "origin", self.branch, check=False, timeout=45)
+                if pr.returncode == 0:
+                    break
+                if attempt == 0:
+                    ok2, err2 = self._fetch()
+                    if not ok2:
+                        return {"ok": False, "state": "offline", "action": "push_after_merge_offline", "error": err2, "head": self._head()}
+                    continue
+                return {"ok": False, "state": "error", "action": "push_after_merge_failed", "error": (pr.stderr or pr.stdout)[:240], "head": self._head()}
+
+        return {
+            "ok": True,
+            "state": "synced",
+            "action": action,
+            "committed": summary,
+            "conflicts_created": conflicts_created,
+            "head": self._head(),
+            "open_conflicts": self._open_conflicts(),
+        }
+
+    def git_status(self) -> dict:
+        if not (self.repo / ".git").exists():
+            return {"ok": False, "state": "uninitialized", "node": self.node, "repo": str(self.repo), "hub_dir": str(self.repo)}
+        dirty_raw = self._git("status", "--porcelain", check=False).stdout.rstrip("\n")
+        dirty = len([ln for ln in dirty_raw.splitlines() if ln.strip()])
+        ahead, behind = self._ahead_behind()
+        return {
+            "ok": True,
+            "node": self.node,
+            "role": self.role,
+            "backend": "git",
+            "hub_dir": str(self.repo),
+            "repo": str(self.repo),
+            "remote": self.remote,
+            "head": self._head(),
+            "dirty_files": dirty,
+            "ahead": ahead,
+            "behind": behind,
+            "open_conflicts": self._open_conflicts(),
+        }
+
+
+BACKENDS = {"git": GitSyncBackend}
+
+
+# ---------------------------------------------------------------------------
+# Hub Catalog, Manifest Resolution & Safe Symlink Engine
+# ---------------------------------------------------------------------------
+
+def expand_target_path(raw_path: str, cfg: dict) -> Path:
+    """Expand ~ and ${VAR} / ${VAR:-default} using env + cfg.path_vars."""
+    vars_map: Dict[str, str] = {}
+    vars_map["HOME"] = str(Path.home())
+    vars_map["XIAOR_HOME"] = str(Path.home() / ".xiaor")
+    for k, v in (cfg.get("path_vars") or {}).items():
+        if v is not None:
+            vars_map[str(k)] = str(v)
+    for k, v in os.environ.items():
+        vars_map[k] = v
+
+    def _repl(m: re.Match) -> str:
+        name = m.group(1)
+        default_val = m.group(2)
+        val = vars_map.get(name, "")
+        if val:
+            return val
+        return default_val if default_val is not None else ""
+
+    expanded = re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}", _repl, raw_path)
+    return Path(expanded).expanduser()
+
+
+def load_manifest(repo: Path) -> Dict[str, Any]:
+    mpath = repo / "manifest.yaml"
+    if not mpath.is_file():
+        return {"version": 1, "categories": list(DEFAULT_CATEGORIES), "groups": {}, "nodes": {}}
+    data = simple_yaml_load(mpath.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"manifest.yaml 格式错误：{mpath}")
+    data.setdefault("version", 1)
+    data.setdefault("categories", list(DEFAULT_CATEGORIES))
+    if not isinstance(data.get("groups"), dict):
+        data["groups"] = {}
+    if not isinstance(data.get("nodes"), dict):
+        data["nodes"] = {}
+    return data
+
+
+def save_manifest(repo: Path, manifest: Dict[str, Any]) -> Path:
+    mpath = repo / "manifest.yaml"
+    header = (
+        "# skills-hub 中央技能分发清单（由 skills-sync 读写维护）\n"
+        "# 路径支持 ~ 与 ${XIAOR_HOME}（可由环境变量或本机 config.json path_vars 注入）。\n"
+    )
+    atomic_write_text(mpath, header + simple_yaml_dump(manifest) + "\n")
+    return mpath
+
+
+def scan_hub_skills(repo: Path, categories: Optional[List[str]] = None) -> Dict[str, Dict[str, Any]]:
+    """Scan repo/<category>/<skill_name> and return dict keyed by '<category>/<name>'."""
+    cats = categories or list(DEFAULT_CATEGORIES)
+    catalog: Dict[str, Dict[str, Any]] = {}
+    for cat in cats:
+        cdir = repo / cat
+        if not cdir.is_dir():
+            continue
+        for entry in sorted(cdir.iterdir(), key=lambda p: p.name):
+            if entry.name.startswith(".") or not entry.is_dir():
+                continue
+            sid = f"{cat}/{entry.name}"
+            skill_md = entry / "SKILL.md"
+            has_md = skill_md.is_file()
+            fm: Dict[str, Any] = {}
+            if has_md:
+                fm, _ = parse_skill_frontmatter(skill_md)
+            file_count = 0
+            size_bytes = 0
+            for root, _dirs, files in os.walk(entry):
+                for fn in files:
+                    if fn == ".DS_Store":
+                        continue
+                    fp = Path(root) / fn
+                    file_count += 1
+                    try:
+                        size_bytes += fp.stat().st_size
+                    except OSError:
+                        pass
+            desc = fm.get("description") or ""
+            if isinstance(desc, str):
+                desc = " ".join(desc.split())
+            else:
+                desc = str(desc)
+            meta = fm.get("metadata") if isinstance(fm.get("metadata"), dict) else {}
+            version = fm.get("version") or meta.get("version") or ""
+            catalog[sid] = {
+                "id": sid,
+                "name": entry.name,
+                "category": cat,
+                "title": str(fm.get("title") or fm.get("name") or entry.name),
+                "version": str(version),
+                "description": desc,
+                "rel_path": f"{sid}/SKILL.md",
+                "skill_dir": str(entry),
+                "has_skill_md": has_md,
+                "archived": cat == "_archive",
+                "file_count": file_count,
+                "size_bytes": size_bytes,
+                "frontmatter": fm,
+            }
+    return catalog
+
+
+def resolve_skill_ref(ref: str, catalog: Dict[str, Dict[str, Any]]) -> str:
+    """Resolve 'category/name' or bare 'name' into canonical '<category>/<name>'."""
+    ref = ref.strip().strip("/")
+    if ref in catalog:
+        return ref
+    if "/" in ref:
+        raise KeyError(f"技能不存在：{ref}")
+    matches = [sid for sid, info in catalog.items() if info["name"] == ref]
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        active = [m for m in matches if not m.startswith("_archive/")]
+        if len(active) == 1:
+            return active[0]
+        raise ValueError(f"技能名存在多个匹配，请使用完整 ID（如 category/name）：{ref} -> {matches}")
+    raise KeyError(f"未在 skills-hub 中找到技能：{ref}")
+
+
+def resolve_target_skills(
+    target_cfg: Dict[str, Any],
+    groups: Dict[str, List[str]],
+    catalog: Dict[str, Dict[str, Any]],
+) -> Tuple[List[str], List[str], List[str]]:
+    """Return (enabled_canonical_ids, missing_skills, missing_groups)."""
+    ordered: List[str] = []
+    seen: set = set()
+    missing_skills: List[str] = []
+    missing_groups: List[str] = []
+
+    def _add(raw_ref: str) -> None:
+        try:
+            cid = resolve_skill_ref(raw_ref, catalog)
+        except KeyError:
+            missing_skills.append(raw_ref)
+            return
+        if cid not in seen:
+            seen.add(cid)
+            ordered.append(cid)
+
+    for g in target_cfg.get("groups") or []:
+        if g not in groups:
+            missing_groups.append(g)
+            continue
+        for s in groups.get(g) or []:
+            _add(str(s))
+    for s in target_cfg.get("skills") or []:
+        _add(str(s))
+
+    disabled_set: set = set()
+    for d in (target_cfg.get("disabled") or []) + (target_cfg.get("disable") or []) + (target_cfg.get("exclude") or []):
+        try:
+            disabled_set.add(resolve_skill_ref(str(d), catalog))
+        except KeyError:
+            disabled_set.add(str(d))
+
+    enabled = [sid for sid in ordered if sid not in disabled_set and sid.split("/", 1)[-1] not in disabled_set]
+    return enabled, missing_skills, missing_groups
+
+
+def _managed_state_file(state_dir: Path, node: str, target_name: str) -> Path:
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", f"{node}__{target_name}")
+    return state_dir / "managed" / f"{safe}.json"
+
+
+def _load_managed_names(state_dir: Path, node: str, target_name: str) -> set:
+    p = _managed_state_file(state_dir, node, target_name)
+    if not p.is_file():
+        return set()
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return set(data.get("links") or [])
+    except Exception:
+        return set()
+
+
+def _save_managed_names(state_dir: Path, node: str, target_name: str, links: Dict[str, str]) -> None:
+    p = _managed_state_file(state_dir, node, target_name)
+    atomic_json(
+        p,
+        {
+            "node": node,
+            "target": target_name,
+            "updated_at": now_iso(),
+            "links": sorted(links.keys()),
+            "targets": links,
+        },
+    )
+
+
+def _is_managed_symlink(entry: Path, repo: Path, recorded_names: set) -> bool:
+    if not entry.is_symlink():
+        return False
+    try:
+        raw_target = os.readlink(entry)
+    except OSError:
+        return False
+    repo_str = str(repo.resolve())
+    abs_target = raw_target if os.path.isabs(raw_target) else os.path.normpath(str(entry.parent / raw_target))
+    real_target = os.path.realpath(abs_target)
+    for cand in (abs_target, real_target):
+        if cand == repo_str or cand.startswith(repo_str + os.sep):
+            return True
+    if entry.name in recorded_names:
+        return True
+    return False
+
+
+def inspect_local_target(
+    node: str,
+    target_name: str,
+    target_cfg: Dict[str, Any],
+    repo: Path,
+    cfg: dict,
+    state_dir: Path,
+    enabled_skills: List[str],
+) -> Dict[str, Any]:
+    overrides = cfg.get("target_overrides") or {}
+    raw_path = str(overrides.get(target_name) or target_cfg.get("path") or "")
+    target_dir = expand_target_path(raw_path, cfg) if raw_path else Path("")
+    recorded = _load_managed_names(state_dir, node, target_name)
+    desired_by_name = {sid.split("/", 1)[1]: str((repo / sid).resolve()) for sid in enabled_skills}
+
+    active_links: List[str] = []
+    broken_links: List[Dict[str, str]] = []
+    stale_links: List[str] = []
+    unmanaged: List[str] = []
+    missing_links: List[str] = []
+
+    present_valid_names: set = set()
+    if raw_path and target_dir.is_dir():
+        for entry in sorted(target_dir.iterdir(), key=lambda p: p.name):
+            if entry.name.startswith("."):
+                continue
+            if entry.is_symlink():
+                managed = _is_managed_symlink(entry, repo, recorded)
+                raw_dst = os.readlink(entry)
+                if not entry.exists():
+                    broken_links.append({"name": entry.name, "target": raw_dst, "managed": str(managed).lower()})
+                    continue
+                if managed:
+                    resolved = str(entry.resolve())
+                    if entry.name in desired_by_name and resolved == desired_by_name[entry.name]:
+                        active_links.append(entry.name)
+                        present_valid_names.add(entry.name)
+                    else:
+                        stale_links.append(entry.name)
+                else:
+                    unmanaged.append(entry.name)
+            else:
+                unmanaged.append(entry.name)
+
+    for name in sorted(desired_by_name.keys()):
+        if name not in present_valid_names:
+            missing_links.append(name)
+
+    return {
+        "dir": str(target_dir) if raw_path else "",
+        "raw_path": raw_path,
+        "exists": bool(raw_path and target_dir.is_dir()),
+        "active_links": active_links,
+        "broken_links": broken_links,
+        "stale_links": stale_links,
+        "missing_links": missing_links,
+        "unmanaged": unmanaged,
+    }
+
+
+def apply_target(
+    node: str,
+    target_name: str,
+    target_cfg: Dict[str, Any],
+    repo: Path,
+    cfg: dict,
+    state_dir: Path,
+    groups: Dict[str, List[str]],
+    catalog: Dict[str, Dict[str, Any]],
+    dry_run: bool = False,
+) -> Dict[str, Any]:
+    enabled_skills, missing_skills, missing_groups = resolve_target_skills(target_cfg, groups, catalog)
+    overrides = cfg.get("target_overrides") or {}
+    raw_path = str(overrides.get(target_name) or target_cfg.get("path") or "")
+    if not raw_path:
+        return {"ok": False, "target": target_name, "error": "target 缺少 path 配置"}
+    target_dir = expand_target_path(raw_path, cfg)
+    recorded = _load_managed_names(state_dir, node, target_name)
+
+    # Map basename -> canonical skill id; check collisions
+    desired: Dict[str, Path] = {}
+    collisions: List[str] = []
+    for sid in enabled_skills:
+        sname = sid.split("/", 1)[1]
+        src = (repo / sid).resolve()
+        if not src.is_dir():
+            missing_skills.append(sid)
+            continue
+        if sname in desired:
+            collisions.append(f"{sname}: {desired[sname]} vs {src}")
+            continue
+        desired[sname] = src
+
+    created: List[str] = []
+    updated: List[str] = []
+    unchanged: List[str] = []
+    removed: List[str] = []
+    pruned_broken: List[str] = []
+    backed_up: List[Dict[str, str]] = []
+    unmanaged_kept: List[str] = []
+
+    if not dry_run:
+        target_dir.mkdir(parents=True, exist_ok=True)
+
+    # Step 1: scan existing entries, prune stale/broken managed links, keep unmanaged intact
+    if target_dir.is_dir():
+        for entry in sorted(target_dir.iterdir(), key=lambda p: p.name):
+            if entry.name.startswith("."):
+                continue
+            if entry.is_symlink():
+                managed = _is_managed_symlink(entry, repo, recorded)
+                if not entry.exists():
+                    if managed:
+                        if not dry_run:
+                            entry.unlink()
+                        pruned_broken.append(entry.name)
+                    else:
+                        unmanaged_kept.append(entry.name)
+                elif managed and entry.name not in desired:
+                    if not dry_run:
+                        entry.unlink()
+                    removed.append(entry.name)
+                elif not managed and entry.name not in desired:
+                    unmanaged_kept.append(entry.name)
+            else:
+                if entry.name not in desired:
+                    unmanaged_kept.append(entry.name)
+
+    # Step 2: create/update desired symlinks (backing up any existing real directory/file first!)
+    backup_stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    final_managed: Dict[str, str] = {}
+    for sname, src in sorted(desired.items()):
+        dst = target_dir / sname
+        final_managed[sname] = str(src)
+        if dst.is_symlink():
+            if dst.exists() and dst.resolve() == src:
+                unchanged.append(sname)
+                continue
+            if not dry_run:
+                dst.unlink()
+                os.symlink(str(src), str(dst))
+            updated.append(sname)
+        elif dst.exists():
+            # Existing real dir or file -> NEVER delete directly; move to state backup dir!
+            bdir = state_dir / "backups" / node / target_name / backup_stamp
+            bdst = bdir / sname
+            if not dry_run:
+                bdir.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(dst), str(bdst))
+                os.symlink(str(src), str(dst))
+            backed_up.append({"name": sname, "backup": str(bdst)})
+            created.append(sname)
+        else:
+            if not dry_run:
+                os.symlink(str(src), str(dst))
+            created.append(sname)
+
+    if not dry_run:
+        _save_managed_names(state_dir, node, target_name, final_managed)
+
+    return {
+        "ok": not missing_skills and not missing_groups and not collisions,
+        "target": f"{node}/{target_name}",
+        "dir": str(target_dir),
+        "dry_run": dry_run,
+        "enabled_count": len(desired),
+        "created": created,
+        "updated": updated,
+        "unchanged": unchanged,
+        "removed": removed,
+        "pruned_broken": pruned_broken,
+        "backed_up": backed_up,
+        "unmanaged_kept": unmanaged_kept,
+        "missing_skills": missing_skills,
+        "missing_groups": missing_groups,
+        "collisions": collisions,
+    }
+
+
+def build_matrix(repo: Path, cfg: dict, state_dir: Path) -> Dict[str, Any]:
+    manifest = load_manifest(repo)
+    categories = list(manifest.get("categories") or DEFAULT_CATEGORIES)
+    groups = manifest.get("groups") or {}
+    nodes = manifest.get("nodes") or {}
+    catalog = scan_hub_skills(repo, categories)
+    current_node = cfg["node"]
+
+    enabled_on: Dict[str, List[str]] = {sid: [] for sid in catalog}
+    targets_out: List[Dict[str, Any]] = []
+
+    for node_name, node_cfg in nodes.items():
+        if not isinstance(node_cfg, dict):
+            continue
+        tmap = node_cfg.get("targets") or {}
+        if not isinstance(tmap, dict):
+            continue
+        for tname, tcfg in tmap.items():
+            if not isinstance(tcfg, dict):
+                continue
+            tid = f"{node_name}/{tname}"
+            enabled_skills, missing_skills, missing_groups = resolve_target_skills(tcfg, groups, catalog)
+            for sid in enabled_skills:
+                if sid in enabled_on:
+                    enabled_on[sid].append(tid)
+            is_local = node_name == current_node
+            live = (
+                inspect_local_target(node_name, tname, tcfg, repo, cfg, state_dir, enabled_skills)
+                if is_local
+                else {
+                    "dir": str(tcfg.get("path") or ""),
+                    "raw_path": str(tcfg.get("path") or ""),
+                    "exists": None,
+                    "active_links": [],
+                    "broken_links": [],
+                    "stale_links": [],
+                    "missing_links": [],
+                    "unmanaged": [],
+                }
+            )
+            targets_out.append(
+                {
+                    "id": tid,
+                    "node": node_name,
+                    "target": tname,
+                    "cli": str(tcfg.get("cli") or tname),
+                    "label": str(tcfg.get("label") or f"{node_name} · {tname}"),
+                    "dir": live["dir"],
+                    "raw_path": live["raw_path"],
+                    "is_local": is_local,
+                    "groups": list(tcfg.get("groups") or []),
+                    "skills": list(tcfg.get("skills") or []),
+                    "disabled": list(tcfg.get("disabled") or []),
+                    "enabled_skills": enabled_skills,
+                    "active_links": live["active_links"],
+                    "broken_links": live["broken_links"],
+                    "stale_links": live["stale_links"],
+                    "missing_links": live["missing_links"],
+                    "unmanaged": live["unmanaged"],
+                    "missing_skills": missing_skills,
+                    "missing_groups": missing_groups,
+                }
+            )
+
+    skills_out: List[Dict[str, Any]] = []
+    for sid, info in catalog.items():
+        item = {k: v for k, v in info.items() if k != "frontmatter"}
+        item["enabled_on"] = enabled_on.get(sid, [])
+        skills_out.append(item)
+
+    return {
+        "ok": True,
+        "categories": categories,
+        "groups": groups,
+        "skills": skills_out,
+        "targets": targets_out,
+        "manifest_path": str(repo / "manifest.yaml"),
+    }
+
+
+def parse_target_spec(spec: str, default_node: str) -> Tuple[str, str]:
+    if "/" in spec:
+        node, target = spec.split("/", 1)
+        return node.strip(), target.strip()
+    return default_node, spec.strip()
+
+
+def mutate_target_membership(
+    repo: Path,
+    cfg: dict,
+    target_spec: str,
+    items: List[str],
+    enable: bool,
+    as_group: bool = False,
+) -> Dict[str, Any]:
+    manifest = load_manifest(repo)
+    categories = list(manifest.get("categories") or DEFAULT_CATEGORIES)
+    groups = manifest.get("groups") or {}
+    catalog = scan_hub_skills(repo, categories)
+
+    node_name, target_name = parse_target_spec(target_spec, cfg["node"])
+    nodes = manifest.setdefault("nodes", {})
+    if node_name not in nodes or target_name not in (nodes[node_name].get("targets") or {}):
+        raise KeyError(f"manifest.yaml 中未找到目标：{node_name}/{target_name}")
+
+    tcfg = nodes[node_name]["targets"][target_name]
+    t_groups: List[str] = list(tcfg.get("groups") or [])
+    t_skills: List[str] = list(tcfg.get("skills") or [])
+    t_disabled: List[str] = list(tcfg.get("disabled") or [])
+
+    changed_items: List[str] = []
+    for raw in items:
+        is_grp = as_group or raw.startswith("@")
+        val = raw[1:] if raw.startswith("@") else raw
+        if is_grp:
+            if val not in groups:
+                raise KeyError(f"manifest.yaml 中未找到分组：{val}")
+            if enable:
+                if val not in t_groups:
+                    t_groups.append(val)
+                    changed_items.append(f"@{val}")
+            else:
+                if val in t_groups:
+                    t_groups.remove(val)
+                    changed_items.append(f"@{val}")
+            continue
+
+        cid = resolve_skill_ref(val, catalog)
+        sname = cid.split("/", 1)[1]
+        in_group = any(
+            cid == resolve_skill_ref(gs, catalog)
+            for g in t_groups
+            if g in groups
+            for gs in (groups.get(g) or [])
+            if gs in catalog or any(k.endswith("/" + gs) for k in catalog)
+        )
+        if enable:
+            # Remove from disabled if present
+            before_d = len(t_disabled)
+            t_disabled = [d for d in t_disabled if d not in (cid, sname)]
+            if len(t_disabled) != before_d:
+                changed_items.append(cid)
+            if not in_group and cid not in t_skills and sname not in t_skills:
+                t_skills.append(cid)
+                if cid not in changed_items:
+                    changed_items.append(cid)
+        else:
+            before_s = len(t_skills)
+            t_skills = [s for s in t_skills if s not in (cid, sname)]
+            if len(t_skills) != before_s:
+                changed_items.append(cid)
+            if in_group and cid not in t_disabled and sname not in t_disabled:
+                t_disabled.append(cid)
+                if cid not in changed_items:
+                    changed_items.append(cid)
+
+    tcfg["groups"] = t_groups
+    tcfg["skills"] = t_skills
+    tcfg["disabled"] = t_disabled
+    save_manifest(repo, manifest)
+
+    enabled_skills, _, _ = resolve_target_skills(tcfg, groups, catalog)
+    return {
+        "ok": True,
+        "action": "enable" if enable else "disable",
+        "target_id": f"{node_name}/{target_name}",
+        "node": node_name,
+        "target": target_name,
+        "changed": bool(changed_items),
+        "changed_items": changed_items,
+        "enabled_skills": enabled_skills,
+        "manifest_path": str(repo / "manifest.yaml"),
+    }
+
+
+def run_audit(repo: Path, cfg: dict, state_dir: Path) -> Dict[str, Any]:
+    manifest = load_manifest(repo)
+    categories = list(manifest.get("categories") or DEFAULT_CATEGORIES)
+    catalog = scan_hub_skills(repo, categories)
+    matrix = build_matrix(repo, cfg, state_dir)
+
+    errors: List[str] = []
+    warnings: List[str] = []
+
+    skills_without_md: List[str] = []
+    frontmatter_issues: List[str] = []
+    dangling_relative_refs: List[Dict[str, str]] = []
+    name_map: Dict[str, List[str]] = {}
+
+    for sid, info in catalog.items():
+        if not info["archived"]:
+            name_map.setdefault(info["name"], []).append(sid)
+        if not info["has_skill_md"]:
+            skills_without_md.append(sid)
+            errors.append(f"缺少 SKILL.md: {sid}")
+            continue
+        fm = info["frontmatter"]
+        if not fm.get("name"):
+            frontmatter_issues.append(f"{sid}: frontmatter 缺少 name")
+            warnings.append(f"{sid}: frontmatter 缺少 name")
+        if not fm.get("description"):
+            frontmatter_issues.append(f"{sid}: frontmatter 缺少 description")
+            warnings.append(f"{sid}: frontmatter 缺少 description")
+        # Scan for relative ../ references that do not exist
+        md_path = Path(info["skill_dir"]) / "SKILL.md"
+        body_text = md_path.read_text(encoding="utf-8", errors="replace")
+        for ref in sorted(set(re.findall(r"`(\.\./[A-Za-z0-9._/\-]+)`", body_text))):
+            resolved = (Path(info["skill_dir"]) / ref).resolve()
+            if not resolved.exists():
+                dangling_relative_refs.append({"skill": sid, "ref": ref, "archived": str(info["archived"]).lower()})
+                if not info["archived"]:
+                    warnings.append(f"{sid}: 引用了不存在的相对路径 `{ref}`")
+
+    duplicate_names = {k: v for k, v in name_map.items() if len(v) > 1}
+    for k, v in duplicate_names.items():
+        errors.append(f"活跃层存在重名技能 {k}: {v}")
+
+    broken_links_all: List[Dict[str, str]] = []
+    missing_manifest_refs: List[str] = []
+    drift_targets: List[Dict[str, Any]] = []
+    unmanaged_entries: Dict[str, List[str]] = {}
+
+    for t in matrix["targets"]:
+        for ms in t["missing_skills"]:
+            msg = f"{t['id']}: manifest 引用了不存在的技能 {ms}"
+            missing_manifest_refs.append(msg)
+            errors.append(msg)
+        for mg in t["missing_groups"]:
+            msg = f"{t['id']}: manifest 引用了不存在的分组 {mg}"
+            missing_manifest_refs.append(msg)
+            errors.append(msg)
+        if t["is_local"]:
+            for bl in t["broken_links"]:
+                item = {"target": t["id"], **bl}
+                broken_links_all.append(item)
+                errors.append(f"{t['id']}: 存在断链 {bl['name']} -> {bl['target']}")
+            if t["missing_links"] or t["stale_links"]:
+                drift_targets.append(
+                    {
+                        "target": t["id"],
+                        "missing_links": t["missing_links"],
+                        "stale_links": t["stale_links"],
+                    }
+                )
+                warnings.append(
+                    f"{t['id']}: 软链与 manifest 存在漂移（未链接={len(t['missing_links'])}, 待清理={len(t['stale_links'])}），请运行 skills-sync apply"
+                )
+            if t["unmanaged"]:
+                unmanaged_entries[t["id"]] = t["unmanaged"]
+
+    return {
+        "ok": len(errors) == 0,
+        "hub_dir": str(repo),
+        "manifest_path": str(repo / "manifest.yaml"),
+        "skills_total": len(catalog),
+        "skills_active": sum(1 for v in catalog.values() if not v["archived"]),
+        "skills_archived": sum(1 for v in catalog.values() if v["archived"]),
+        "broken_links_count": len(broken_links_all),
+        "broken_links": broken_links_all,
+        "missing_manifest_refs": missing_manifest_refs,
+        "skills_without_skill_md": skills_without_md,
+        "duplicate_skill_names": duplicate_names,
+        "frontmatter_issues": frontmatter_issues,
+        "dangling_relative_refs": dangling_relative_refs,
+        "drift_targets": drift_targets,
+        "unmanaged_entries": unmanaged_entries,
+        "errors": errors,
+        "warnings": warnings,
+    }
+
+
+# ---------------------------------------------------------------------------
+# CLI Entrypoint
+# ---------------------------------------------------------------------------
+
+def load_config(cfg_path: Path) -> dict:
+    if not cfg_path.exists():
+        raise FileNotFoundError(f"配置文件不存在：{cfg_path}（请先运行 skills-sync init）")
+    return json.loads(cfg_path.read_text(encoding="utf-8"))
+
+
+def make_backend(cfg: dict) -> SyncBackend:
+    name = cfg.get("backend", "git")
+    cls = BACKENDS.get(name)
+    if not cls:
+        raise ValueError(f"不支持的同步后端：{name}")
+    return cls(cfg)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description="跨端中央 Skills 星型同步与软链分发工具（skills-sync）")
+    ap.add_argument("--config", default=str(default_config_path()), help="配置文件路径")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_init = sub.add_parser("init", help="初始化或接入一台设备到中央 skills-hub")
+    p_init.add_argument("--node", required=True, help="设备节点名，如 mac-primary / hub-server / win-wsl")
+    p_init.add_argument("--remote", required=True, help="中心裸库地址，如 ssh://<hub>/data/skills-hub.git 或本地裸库路径")
+    p_init.add_argument("--repo", default=str(Path.home() / ".skills-hub"), help="本地 skills-hub 工作区目录")
+    p_init.add_argument("--role", choices=["primary", "hub", "client"], default="client")
+    p_init.add_argument("--branch", default="main")
+    p_init.add_argument("--backend", default="git", choices=list(BACKENDS))
+    p_init.add_argument("--path-var", action="append", default=[], help="路径变量注入 KEY=VALUE（如 XIAOR_HOME=~/.xiaor）")
+    p_init.add_argument("--create-hub", action="store_true", help="若 remote 为本地路径且不存在，自动创建 0700 裸库并初始化结构")
+    p_init.add_argument("--no-auto-apply", action="store_true", help="sync 后默认不自动 apply 软链")
+    p_init.add_argument("--json", action="store_true")
+
+    p_sync = sub.add_parser("sync", help="执行双向增量同步（默认同步后按配置执行 apply）")
+    p_sync.add_argument("--apply", dest="do_apply", action="store_true", default=None, help="同步后立即应用软链")
+    p_sync.add_argument("--no-apply", dest="do_apply", action="store_false", help="仅同步仓库，不更新本地软链")
+    p_sync.add_argument("--quiet", action="store_true", help="无变更且正常时静默输出；离线不返回非零码")
+    p_sync.add_argument("--json", action="store_true")
+
+    p_pull = sub.add_parser("pull", help="仅拉取远端增量")
+    p_pull.add_argument("--apply", dest="do_apply", action="store_true", default=False)
+    p_pull.add_argument("--json", action="store_true")
+
+    p_push = sub.add_parser("push", help="仅提交并推送本地增量")
+    p_push.add_argument("--json", action="store_true")
+
+    p_apply = sub.add_parser("apply", help="按 manifest.yaml 将启用技能以软链精准分发到本地各 CLI 目标目录")
+    p_apply.add_argument("--target", default="", help="仅应用指定目标（如 agy 或 mac-primary/agy）")
+    p_apply.add_argument("--dry-run", action="store_true", help="仅预览变更，不落盘修改")
+    p_apply.add_argument("--json", action="store_true")
+
+    p_st = sub.add_parser("status", help="查看当前节点同步状态与软链健康度")
+    p_st.add_argument("--json", action="store_true")
+
+    p_ls = sub.add_parser("list", help="列出 skills-hub 全部技能与节点×CLI 启用矩阵")
+    p_ls.add_argument("--category", default="", help="按分类过滤（core/equip/academic/tools/_archive）")
+    p_ls.add_argument("--target", default="", help="按目标过滤（如 mac-primary/agy）")
+    p_ls.add_argument("--json", action="store_true")
+
+    p_en = sub.add_parser("enable", help="在 manifest.yaml 中为指定目标启用技能或分组")
+    p_en.add_argument("args", nargs="+", help="用法：<node/target> <skill|@group...> 或 <skill|@group...> --target <node/target>")
+    p_en.add_argument("--target", dest="target_opt", default="", help="目标标识（可选具名写法，与位置写法等效）")
+    p_en.add_argument("--group", action="store_true", help="将参数按分组名处理")
+    p_en.add_argument("--apply", action="store_true", help="若为本机目标，立刻应用软链")
+    p_en.add_argument("--sync", action="store_true", help="更新后立刻同步至中心裸库")
+    p_en.add_argument("--json", action="store_true")
+
+    p_dis = sub.add_parser("disable", help="在 manifest.yaml 中为指定目标禁用技能或分组")
+    p_dis.add_argument("args", nargs="+", help="用法：<node/target> <skill|@group...> 或 <skill|@group...> --target <node/target>")
+    p_dis.add_argument("--target", dest="target_opt", default="", help="目标标识（可选具名写法，与位置写法等效）")
+    p_dis.add_argument("--group", action="store_true", help="将参数按分组名处理")
+    p_dis.add_argument("--apply", action="store_true", help="若为本机目标，立刻应用软链")
+    p_dis.add_argument("--sync", action="store_true", help="更新后立刻同步至中心裸库")
+    p_dis.add_argument("--json", action="store_true")
+
+    p_au = sub.add_parser("audit", help="校验全库 SKILL.md 完整性、manifest 一致性与软链断链")
+    p_au.add_argument("--strict", action="store_true", help="存在 warnings 时也返回非零退出码")
+    p_au.add_argument("--json", action="store_true")
+
+    args = ap.parse_args(argv)
+    cfg_path = Path(args.config).expanduser()
+    state_dir = default_state_dir()
+    status_file = state_dir / "status.json"
+    lock_file = state_dir / "sync.lock"
+
+    if args.cmd == "init":
+        pvars: Dict[str, str] = {}
+        for kv in args.path_var:
+            if "=" not in kv:
+                print(f"无效的 --path-var 格式（应为 KEY=VALUE）：{kv}", file=sys.stderr)
+                return 2
+            k, v = kv.split("=", 1)
+            pvars[k.strip()] = v.strip()
+        cfg = {
+            "node": args.node,
+            "role": args.role,
+            "repo": str(Path(args.repo).expanduser()),
+            "remote": args.remote,
+            "branch": args.branch,
+            "backend": args.backend,
+            "auto_apply": not args.no_auto_apply,
+            "path_vars": pvars,
+            "target_overrides": {},
+        }
+        atomic_json(cfg_path, cfg)
+        res = make_backend(cfg).init(create_hub=args.create_hub)
+        atomic_json(
+            status_file,
+            {**res, "node": cfg["node"], "role": cfg["role"], "last_sync_ts": int(time.time()), "last_sync_str": now_iso()},
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+
+    try:
+        cfg = load_config(cfg_path)
+    except Exception as e:
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False, indent=2))
+        else:
+            print(str(e), file=sys.stderr)
+        return 1
+
+    be = make_backend(cfg)
+
+    if args.cmd == "status":
+        live = be.git_status()
+        saved = json.loads(status_file.read_text(encoding="utf-8")) if status_file.exists() else {}
+        matrix = build_matrix(be.repo, cfg, state_dir) if live.get("ok") else {"skills": [], "targets": []}
+        local_targets = [t for t in matrix["targets"] if t.get("is_local")]
+        broken_total = sum(len(t["broken_links"]) for t in local_targets)
+        drift_total = sum(len(t["missing_links"]) + len(t["stale_links"]) for t in local_targets)
+        out = {
+            **live,
+            "ok": bool(live.get("ok")) and broken_total == 0,
+            "broken_links": broken_total,
+            "drift_count": drift_total,
+            "targets_count": len(local_targets),
+            "all_targets_count": len(matrix["targets"]),
+            "skills_count": len(matrix["skills"]),
+            "targets": local_targets,
+            "last_sync_ts": saved.get("last_sync_ts"),
+            "last_sync_str": saved.get("last_sync_str"),
+            "last_action": saved.get("action"),
+            "last_state": saved.get("state"),
+            "last_error": saved.get("error", ""),
+        }
+        if args.json:
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+        else:
+            print(f"节点: {out['node']} ({out.get('role','-')}) | 后端: {out.get('backend','git')} | HEAD: {out.get('head','?')}")
+            print(f"仓库: {out['repo']} -> {out.get('remote','-')}")
+            print(f"本地未提交: {out.get('dirty_files',0)} | 超前: {out.get('ahead',0)} | 落后: {out.get('behind',0)} | 全库技能: {out['skills_count']}")
+            print(f"本机目标: {out['targets_count']} | 断链: {broken_total} | 待应用漂移: {drift_total}")
+            for t in local_targets:
+                st_tag = "OK" if (not t["broken_links"] and not t["missing_links"] and not t["stale_links"]) else "DRIFT/BROKEN"
+                print(
+                    f"  - {t['id']} [{st_tag}] dir={t['dir']} "
+                    f"active={len(t['active_links'])}/{len(t['enabled_skills'])} "
+                    f"broken={len(t['broken_links'])} unmanaged={len(t['unmanaged'])}"
+                )
+            print(f"最近同步: {out.get('last_sync_str') or '未同步'} ({out.get('last_state') or '-'} / {out.get('last_action') or '-'})")
+            if out.get("last_error"):
+                print(f"最近错误: {out['last_error']}")
+        return 0 if out["ok"] else 1
+
+    if args.cmd == "list":
+        matrix = build_matrix(be.repo, cfg, state_dir)
+        skills = matrix["skills"]
+        targets = matrix["targets"]
+        if args.category:
+            skills = [s for s in skills if s["category"] == args.category]
+        if args.target:
+            n_spec, t_spec = parse_target_spec(args.target, cfg["node"])
+            tid = f"{n_spec}/{t_spec}"
+            targets = [t for t in targets if t["id"] == tid]
+            skills = [s for s in skills if tid in s["enabled_on"]]
+        out = {
+            **matrix,
+            "skills": skills,
+            "targets": targets,
+        }
+        if args.json:
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+        else:
+            print(f"skills-hub 技能总览（共 {len(skills)} 项，manifest={out['manifest_path']}）")
+            by_cat: Dict[str, List[dict]] = {}
+            for s in skills:
+                by_cat.setdefault(s["category"], []).append(s)
+            for cat in out["categories"]:
+                items = by_cat.get(cat) or []
+                if not items:
+                    continue
+                print(f"\n[{cat}] ({len(items)})")
+                for s in items:
+                    en = ", ".join(s["enabled_on"]) if s["enabled_on"] else "-"
+                    desc = (s["description"][:68] + "...") if len(s["description"]) > 70 else s["description"]
+                    print(f"  • {s['id']}  [{en}]")
+                    if desc:
+                        print(f"    {desc}")
+        return 0
+
+    if args.cmd == "audit":
+        res = run_audit(be.repo, cfg, state_dir)
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            status_lbl = "PASS" if res["ok"] else "FAIL"
+            print(
+                f"skills-sync audit [{status_lbl}] | active={res['skills_active']} "
+                f"archived={res['skills_archived']} broken_links={res['broken_links_count']} "
+                f"errors={len(res['errors'])} warnings={len(res['warnings'])}"
+            )
+            for e in res["errors"]:
+                print(f"  [ERROR] {e}")
+            for w in res["warnings"]:
+                print(f"  [WARN]  {w}")
+        if not res["ok"]:
+            return 1
+        if args.strict and res["warnings"]:
+            return 1
+        return 0
+
+    if args.cmd == "apply":
+        manifest = load_manifest(be.repo)
+        categories = list(manifest.get("categories") or DEFAULT_CATEGORIES)
+        groups = manifest.get("groups") or {}
+        catalog = scan_hub_skills(be.repo, categories)
+        node_cfg = (manifest.get("nodes") or {}).get(cfg["node"]) or {}
+        tmap = node_cfg.get("targets") or {}
+        selected = list(tmap.keys())
+        if args.target:
+            n_spec, t_spec = parse_target_spec(args.target, cfg["node"])
+            if n_spec != cfg["node"]:
+                msg = f"无法在本机 ({cfg['node']}) 直接 apply 远端节点 {n_spec} 的软链"
+                if args.json:
+                    print(json.dumps({"ok": False, "error": msg}, ensure_ascii=False, indent=2))
+                else:
+                    print(msg, file=sys.stderr)
+                return 1
+            if t_spec not in tmap:
+                msg = f"本机节点 {cfg['node']} 下未配置目标：{t_spec}"
+                if args.json:
+                    print(json.dumps({"ok": False, "error": msg}, ensure_ascii=False, indent=2))
+                else:
+                    print(msg, file=sys.stderr)
+                return 1
+            selected = [t_spec]
+
+        results = [
+            apply_target(cfg["node"], tn, tmap[tn], be.repo, cfg, state_dir, groups, catalog, dry_run=args.dry_run)
+            for tn in selected
+        ]
+        all_ok = all(r.get("ok") for r in results)
+        out = {"ok": all_ok, "node": cfg["node"], "dry_run": args.dry_run, "results": results}
+        if args.json:
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+        else:
+            prefix = "[dry-run] " if args.dry_run else ""
+            for r in results:
+                print(
+                    f"{prefix}{r['target']} -> {r['dir']} | enabled={r.get('enabled_count',0)} "
+                    f"created={len(r.get('created',[]))} updated={len(r.get('updated',[]))} "
+                    f"removed={len(r.get('removed',[]))} pruned_broken={len(r.get('pruned_broken',[]))} "
+                    f"backed_up={len(r.get('backed_up',[]))}"
+                )
+                for b in r.get("backed_up") or []:
+                    print(f"    backup: {b['name']} -> {b['backup']}")
+                for ms in r.get("missing_skills") or []:
+                    print(f"    [MISSING SKILL] {ms}")
+        return 0 if all_ok else 1
+
+    if args.cmd in ("enable", "disable"):
+        if args.target_opt:
+            target_arg = args.target_opt
+            items_arg = list(args.args)
+        else:
+            if len(args.args) < 2:
+                msg = f"用法：skills-sync {args.cmd} <target> <skill...> 或 skills-sync {args.cmd} <skill...> --target <target>"
+                if args.json:
+                    print(json.dumps({"ok": False, "error": msg}, ensure_ascii=False, indent=2))
+                else:
+                    print(msg, file=sys.stderr)
+                return 2
+            target_arg = args.args[0]
+            items_arg = list(args.args[1:])
+        try:
+            res = mutate_target_membership(
+                be.repo, cfg, target_arg, items_arg, enable=(args.cmd == "enable"), as_group=args.group
+            )
+        except Exception as e:
+            if args.json:
+                print(json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False, indent=2))
+            else:
+                print(str(e), file=sys.stderr)
+            return 1
+
+        if args.apply and res["node"] == cfg["node"]:
+            manifest = load_manifest(be.repo)
+            groups = manifest.get("groups") or {}
+            catalog = scan_hub_skills(be.repo, list(manifest.get("categories") or DEFAULT_CATEGORIES))
+            tcfg = manifest["nodes"][res["node"]]["targets"][res["target"]]
+            res["applied"] = True
+            res["apply_result"] = apply_target(
+                res["node"], res["target"], tcfg, be.repo, cfg, state_dir, groups, catalog, dry_run=False
+            )
+        else:
+            res["applied"] = False
+
+        if args.sync:
+            lk = FileLock(lock_file)
+            if lk.acquire():
+                try:
+                    res["sync_result"] = be.sync()
+                finally:
+                    lk.release()
+            else:
+                res["sync_result"] = {"ok": True, "state": "busy", "action": "skipped_busy"}
+
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"{res['action']} {res['target_id']}: changed={res['changed']} items={res['changed_items']} "
+                f"enabled_total={len(res['enabled_skills'])} applied={res['applied']}"
+            )
+        return 0
+
+    # sync / pull / push (locked)
+    lk = FileLock(lock_file)
+    if not lk.acquire():
+        res = {"ok": True, "state": "busy", "action": "skipped_busy", "node": cfg["node"]}
+        if not getattr(args, "quiet", False):
+            print(json.dumps(res, ensure_ascii=False))
+        return 0
+
+    try:
+        if args.cmd == "sync":
+            res = be.sync()
+        elif args.cmd == "pull":
+            res = be.pull()
+        else:
+            res = be.push()
+    except Exception as e:
+        res = {"ok": False, "state": "error", "action": f"{args.cmd}_exception", "error": str(e)[:240]}
+    finally:
+        lk.release()
+
+    apply_results = None
+    do_apply = getattr(args, "do_apply", None)
+    if args.cmd == "sync" and do_apply is None:
+        do_apply = bool(cfg.get("auto_apply", True))
+    if do_apply and res.get("ok"):
+        manifest = load_manifest(be.repo)
+        groups = manifest.get("groups") or {}
+        catalog = scan_hub_skills(be.repo, list(manifest.get("categories") or DEFAULT_CATEGORIES))
+        tmap = ((manifest.get("nodes") or {}).get(cfg["node"]) or {}).get("targets") or {}
+        apply_results = [
+            apply_target(cfg["node"], tn, tmap[tn], be.repo, cfg, state_dir, groups, catalog, dry_run=False)
+            for tn in tmap
+        ]
+
+    record: Dict[str, Any] = {
+        **res,
+        "node": cfg["node"],
+        "role": cfg.get("role", "client"),
+        "last_sync_ts": int(time.time()),
+        "last_sync_str": now_iso(),
+    }
+    if apply_results is not None:
+        record["apply_results"] = apply_results
+    atomic_json(status_file, record)
+
+    quiet = getattr(args, "quiet", False)
+    as_json = getattr(args, "json", False)
+    if as_json:
+        print(json.dumps(record, ensure_ascii=False, indent=2))
+    elif not quiet or res.get("action") not in ("up_to_date",) or res.get("conflicts_created"):
+        print(
+            f"[{record['last_sync_str']}] skills-sync({cfg['node']}): {res.get('state')} / {res.get('action')}"
+            + (f" | head={res.get('head')}" if res.get("head") else "")
+            + (f" | conflicts={res.get('conflicts_created')}" if res.get("conflicts_created") else "")
+            + (f" | err={res.get('error')}" if res.get("error") else "")
+        )
+    if res.get("state") == "offline" and quiet:
+        return 0
+    return 0 if res.get("ok") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

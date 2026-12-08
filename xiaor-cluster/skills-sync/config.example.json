@@ -1,0 +1,13 @@
+{
+  "node": "my-workstation",
+  "role": "client",
+  "repo": "~/.skills-hub",
+  "remote": "ssh://hub-server/data/skills-hub.git",
+  "branch": "main",
+  "backend": "git",
+  "auto_apply": true,
+  "path_vars": {
+    "XIAOR_HOME": "~/.xiaor"
+  },
+  "target_overrides": {}
+}

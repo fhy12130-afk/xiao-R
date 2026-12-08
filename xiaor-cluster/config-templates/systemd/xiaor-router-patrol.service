@@ -1,0 +1,9 @@
+[Unit]
+Description=Xiaor 0-token background patrol daemon (controlled by xiaor.yaml patrol.enabled)
+
+[Service]
+Type=oneshot
+Environment=XIAOR_HOME=%h/.xiaor
+Environment=XIAOR_CONFIG=%h/.xiaor/router/xiaor.yaml
+ExecStart=/usr/bin/python3 ${XIAOR_HOME}/router/core/patrol.py patrol --if-due
+UMask=0077

@@ -7,7 +7,7 @@ import tempfile
 from pathlib import Path
 import time
 from datetime import datetime
-from zoneinfo import ZoneInfo
+import xiaor_config as xc
 
 
 def initialize(c):
@@ -24,7 +24,7 @@ def initialize(c):
 
 
 def stamp(ts):
-    return datetime.fromtimestamp(ts, ZoneInfo("Asia/Shanghai")).date().isoformat() if ts else ""
+    return datetime.fromtimestamp(ts, xc.get_tz()).date().isoformat() if ts else ""
 
 
 def write(c, rule, source, session, quote, num=None, previous=None):
@@ -83,7 +83,7 @@ def record_fact(c, subject, quote, source, recorded=None):
     subject, quote = subject.strip(), quote.strip()
     if not subject or not quote or len(subject)>160 or len(quote)>600:
         raise ValueError("事实需要明确主题和简短的用户原话")
-    recorded = recorded or datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(timespec="seconds")
+    recorded = recorded or datetime.now(xc.get_tz()).isoformat(timespec="seconds")
     with c:
         c.execute("insert or ignore into confirmed_facts(subject,quote,source,recorded) values(?,?,?,?)",
                   (subject,quote,source,recorded))

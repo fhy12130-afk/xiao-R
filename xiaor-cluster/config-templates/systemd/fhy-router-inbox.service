@@ -1,6 +1,9 @@
 [Unit]
 Description=Let Router review unread worker reports as a batch
+
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/python3 /data/agents/router/core/inbox_review.py
+Environment=XIAOR_HOME=%h/.xiaor
+Environment=XIAOR_CONFIG=%h/.xiaor/router/xiaor.yaml
+ExecStart=/usr/bin/python3 ${XIAOR_HOME}/router/core/inbox_review.py
 UMask=0077

@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>小r 集群工作台</title>
+  <meta name="description" content="一体化 6 页签 Router Web 工作台：总览驾驶舱、对话与 Worker、共享通信面板、共享记忆中心、Skills & MCP 中心、唤醒与巡检中心。" />
+  <meta name="theme-color" content="#f8f9fb" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#0e1015" media="(prefers-color-scheme: dark)" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="小r工作台" />
+
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="icon" type="image/png" sizes="32x32" href="/icons/favicon-32.png" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon.png" />
+
+  <script>
+    // 首屏防闪烁：同步应用用户偏好主题或系统主题
+    (function () {
+      try {
+        var saved = localStorage.getItem('xiaor.theme');
+        var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+        var theme = saved === 'dark' || saved === 'light' ? saved : (prefersDark ? 'dark' : 'light');
+        document.documentElement.setAttribute('data-theme', theme);
+      } catch (e) {}
+    })();
+  </script>
+
+  <link rel="stylesheet" href="/css/tokens.css" />
+  <link rel="stylesheet" href="/css/layout.css" />
+  <link rel="stylesheet" href="/css/components.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- 左侧主导航栏 -->
+    <aside id="nav-rail" class="nav-rail" aria-label="主导航">
+      <div class="nav-brand">
+        <div class="nav-brand-left">
+          <img class="brand-avatar" src="/icons/avatar-64.png" alt="小r" width="30" height="30" />
+          <div class="brand-meta">
+            <div class="brand-title">小r 工作台</div>
+            <div class="brand-sub" id="hub-mode-label">集群中枢</div>
+          </div>
+        </div>
+        <button id="btn-collapse-nav" class="icon-btn subtle" title="收起/展开导航栏" aria-label="收起/展开导航栏"></button>
+      </div>
+
+      <nav class="nav-list" id="nav-tabs" role="tablist">
+        <button class="nav-item active" data-tab="overview" role="tab" aria-selected="true" title="总览驾驶舱 (Alt+1)">
+          <span class="nav-icon" data-icon="dashboard"></span>
+          <span class="nav-label">总览驾驶舱</span>
+          <span class="nav-badge hidden" id="badge-overview"></span>
+        </button>
+        <button class="nav-item" data-tab="chat" role="tab" aria-selected="false" title="对话与 Worker (Alt+2)">
+          <span class="nav-icon" data-icon="messageSquare"></span>
+          <span class="nav-label">对话与 Worker</span>
+          <span class="nav-badge dot hidden" id="badge-chat"></span>
+        </button>
+        <button class="nav-item" data-tab="mail" role="tab" aria-selected="false" title="共享通信面板 (Alt+3)">
+          <span class="nav-icon" data-icon="mail"></span>
+          <span class="nav-label">共享通信面板</span>
+          <span class="nav-badge hidden" id="badge-mail"></span>
+        </button>
+        <button class="nav-item" data-tab="memory" role="tab" aria-selected="false" title="共享记忆中心 (Alt+4)">
+          <span class="nav-icon" data-icon="brain"></span>
+          <span class="nav-label">共享记忆中心</span>
+          <span class="nav-badge warn hidden" id="badge-memory"></span>
+        </button>
+        <button class="nav-item" data-tab="skills" role="tab" aria-selected="false" title="Skills & MCP 中心 (Alt+5)">
+          <span class="nav-icon" data-icon="puzzle"></span>
+          <span class="nav-label">Skills &amp; MCP</span>
+          <span class="nav-badge hidden" id="badge-skills"></span>
+        </button>
+        <button class="nav-item" data-tab="patrol" role="tab" aria-selected="false" title="唤醒与巡检中心 (Alt+6)">
+          <span class="nav-icon" data-icon="bellRing"></span>
+          <span class="nav-label">唤醒与巡检</span>
+          <span class="nav-badge hidden" id="badge-patrol"></span>
+        </button>
+      </nav>
+
+      <div class="nav-footer">
+        <div class="conn-pill" id="conn-pill" title="中枢后端连接状态">
+          <span class="status-dot" id="conn-dot"></span>
+          <span class="conn-text" id="conn-text">连接中…</span>
+        </div>
+
+        <div class="nav-footer-actions">
+          <button id="btn-install-pwa" class="nav-action-btn hidden" title="安装为独立桌面应用 (PWA)">
+            <span class="nav-icon" data-icon="download"></span>
+            <span class="nav-label">安装桌面版</span>
+          </button>
+          <button id="btn-theme-toggle" class="nav-action-btn" title="切换浅色 / 深色主题">
+            <span class="nav-icon" id="theme-icon" data-icon="moon"></span>
+            <span class="nav-label" id="theme-label">深色外观</span>
+          </button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- 窄屏抽屉遮罩 -->
+    <div id="nav-backdrop" class="nav-backdrop hidden"></div>
+
+    <!-- 主工作区 -->
+    <div class="main-stage">
+      <!-- 窄屏顶部条 -->
+      <header class="mobile-topbar">
+        <button id="btn-mobile-menu" class="icon-btn" aria-label="打开菜单"></button>
+        <div class="mobile-title" id="mobile-tab-title">总览驾驶舱</div>
+        <button id="btn-mobile-refresh" class="icon-btn" title="刷新当前页" aria-label="刷新当前页"></button>
+      </header>
+
+      <!-- 6 页签面板容器（切换时不销毁 /mail/ iframe 等状态） -->
+      <main id="tab-viewport" class="tab-viewport">
+        <section id="panel-overview" class="tab-panel active" data-panel="overview"></section>
+        <section id="panel-chat" class="tab-panel" data-panel="chat"></section>
+        <section id="panel-mail" class="tab-panel" data-panel="mail"></section>
+        <section id="panel-memory" class="tab-panel" data-panel="memory"></section>
+        <section id="panel-skills" class="tab-panel" data-panel="skills"></section>
+        <section id="panel-patrol" class="tab-panel" data-panel="patrol"></section>
+      </main>
+    </div>
+  </div>
+
+  <!-- 通用模态框与抽屉挂载点 -->
+  <div id="modal-root" class="modal-root hidden" role="dialog" aria-modal="true"></div>
+  <div id="toast-root" class="toast-root" aria-live="polite"></div>
+
+  <script src="/vendor/marked.min.js"></script>
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

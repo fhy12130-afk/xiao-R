@@ -1,0 +1,7 @@
+[Unit]
+Description=Sync central skills-hub and apply symlinks
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/skills-sync sync --apply --quiet
+TimeoutStartSec=90

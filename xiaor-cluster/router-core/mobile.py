@@ -10,11 +10,11 @@ from router_core import ROOT, BOARD, CONF, PERSONA, dispatch, lock, read_json, w
 
 def structured(system, payload):
     import datetime as _dt, os as _os, sys as _sys
-    from zoneinfo import ZoneInfo as _ZI
     import alwayson as _alwayson
+    import xiaor_config as _xc
 
     enriched = dict(payload)
-    enriched["当前北京时间"] = _dt.datetime.now(_ZI("Asia/Shanghai")).strftime("%Y-%m-%d %H:%M CST")
+    enriched["当前时间"] = _dt.datetime.now(_xc.get_tz()).strftime("%Y-%m-%d %H:%M %Z")
     title = "待办发送前核实" if "现场资料" in enriched else "待决通知整理"
     question = enriched.get("text") or enriched.get("message") or title
     if _os.environ.get("ROUTER_BACKEND", "gemini").strip().lower() != "claude":
@@ -348,7 +348,7 @@ def ordinal_number(value):
 
 
 def mute_monitor(c, host, choice=None, reply=None):
-    # Use the full host field: fhy-mac must not match fhy-mac-mini.
+    # Use the full host field: host-a must not match host-a-mini.
     prefix = "monitor:" + host + ":"
     with c:
         if choice is not None:
@@ -383,7 +383,7 @@ def apply_choice(c, item, text, fact=False):
             policy = text.strip()
             # A reason can precede the opt-out when it identifies this machine.
             reason = re.fullmatch(r"(?:第[一二三]|[123][、. ]?)?\s*(.+?)是我随身携带的主机不参加掉线[ ，,。]*(.*)", policy)
-            if reason and reason[1].strip().lower() in {host.lower(), host.lower().removeprefix("fhy-")}:
+            if reason and reason[1].strip().lower() in {host.lower(), host.lower().split("-", 1)[-1]}:
                 policy = reason[2]
             optout = re.fullmatch(
                 r"(?:以后|今后)(?:不要再?|不用再?|不再|别再?|不)(?:给我)?(?:汇报|提醒|通知|报)"

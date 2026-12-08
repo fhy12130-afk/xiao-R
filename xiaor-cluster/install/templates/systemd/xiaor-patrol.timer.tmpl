@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodic Xiaor patrol guard timer (enable only when patrol.enabled=true)
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=15min
+AccuracySec=30s
+Unit=xiaor-patrol.service
+
+[Install]
+WantedBy=timers.target

@@ -1,6 +1,8 @@
 [Unit]
-Description=Refresh full-cluster live world state snapshot (own devices only)
+Description=Refresh cluster live world state snapshot (own devices only)
 
 [Service]
 Type=oneshot
-ExecStart=/home/fhy/opt/bin/world-state
+Environment=XIAOR_HOME=%h/.xiaor
+Environment=XIAOR_CONFIG=%h/.xiaor/router/xiaor.yaml
+ExecStart=%h/opt/bin/world-state

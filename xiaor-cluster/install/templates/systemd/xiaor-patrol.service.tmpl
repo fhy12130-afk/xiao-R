@@ -1,0 +1,12 @@
+[Unit]
+Description=Xiaor optional 0-token patrol guard (controlled by xiaor.yaml patrol.enabled)
+After=network-online.target
+
+[Service]
+Type=oneshot
+Environment="XIAOR_HOME=${XIAOR_HOME}"
+Environment="XIAOR_CONFIG=${XIAOR_CONFIG}"
+Environment="AGENTS=${XIAOR_HOME}"
+ExecStart=${PYTHON_BIN} ${XIAOR_HOME}/router/core/patrol.py patrol --if-due --config ${XIAOR_CONFIG}
+TimeoutStartSec=90
+UMask=0077

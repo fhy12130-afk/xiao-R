@@ -1,0 +1,97 @@
+# Xiaor Standalone Configuration (WSL2 / Ubuntu · schema v2)
+# Override path via XIAOR_CONFIG or base directory via XIAOR_HOME.
+version: 2
+
+identity:
+  name: "小r"
+  owner_name: "${OWNER_NAME}"
+  node: "${NODE_NAME}"
+  timezone: "Asia/Shanghai"
+  persona_path: "persona.md"
+  instructions_path: "router/core/instructions.md"
+
+paths:
+  workspace: "router/workspace"
+  skills_dir: "router/skills"
+  reports_dir: "router/reports"
+  logs_dir: "router/logs"
+  board_dir: "board"
+  workers_dir: "workers"
+  jobs_dir: "jobs"
+  secrets_dir: "secrets"
+  memory_dir: "ai-memory"
+  skills_repo: "skills-hub"
+  session_dir: "router/sessions"
+  upload_dir: "upload"
+  bin_dir: "${BIN_DIR}"
+  conf_dir: "${CONFIG_HOME}/xiaor"
+
+channels:
+  # Standalone Web/PWA mode keeps WeChat disabled by default
+  wechat_enabled: false
+  wechat_api: "http://127.0.0.1:18012/api/send"
+
+quiet_hours:
+  start: "00:00"
+  end: "09:00"
+
+workbench:
+  host: "${WORKBENCH_HOST}"
+  port: ${WORKBENCH_PORT}
+
+# Optional background patrol & scheduled briefing (disabled by default in standalone mode;
+# toggle here or in Web Workbench Tab 6).
+patrol:
+  enabled: ${PATROL_ENABLED}
+  interval_minutes: 20
+  briefing_enabled: true
+  briefing_times:
+    - "11:50"
+    - "23:00"
+  briefing_window_minutes: 12
+  update_summary_md: true
+  quiet_hours:
+    start: "00:00"
+    end: "09:00"
+  alert_levels:
+    auto_heal: "silent"
+    high: "silent"
+    decision: "silent"
+  checks:
+    deadlock_minutes: 30
+    stalled_oneshot_min_minutes: 20
+    stalled_oneshot_max_hours: 48
+    stale_inbox_min_minutes: 45
+    stale_inbox_max_hours: 24
+    disk_warn_percent: 88
+    check_wechat_delivery: false
+    check_mem_sync: true
+    check_gpu_idle: false
+    gpu_meter_path: ""
+    services: []
+  llm:
+    patrol_tier: "fast"
+    briefing_tier: "fast"
+    timeout_seconds: 240
+
+skills:
+  core:
+    - "patrol-briefing"
+    - "obsidian-notes"
+    - "project-tracker"
+    - "daily-reminder"
+  equip: []
+
+# Optional heavy workers (empty by default in standalone mode)
+heavy_workers: {}
+
+mcp_agent_mail:
+  enabled: ${MAIL_ENABLED}
+  mcp_url: "${HUB_MAIL_MCP_URL}"
+  upstream: "${AGENT_MAIL_URL}"
+
+beszel:
+  url: ""
+  api_url: "http://127.0.0.1:8090"
+  db_path: ""
+  embed_allowed: false

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 from datetime import datetime, timedelta
-from zoneinfo import ZoneInfo
+import xiaor_config as xc
 from pathlib import Path
 from decision_review import verify_choice
 import casebook
@@ -105,7 +105,7 @@ def completions(c):
 
 
 def quiet_hours():
-    return datetime.now(ZoneInfo("Asia/Shanghai")).hour < 9
+    return xc.in_quiet_hours()
 
 
 REMINDER_INTERVAL = 24 * 3600
@@ -113,7 +113,7 @@ MAX_REMINDERS = 2
 
 
 def due_choices(c, now):
-    if now.hour < 9 or int(setting(c, "phone-reminder-retry-after","0")) > int(now.timestamp()):
+    if quiet_hours() or int(setting(c, "phone-reminder-retry-after","0")) > int(now.timestamp()):
         return []
     last_digest = int(setting(c, "phone-last-reminder-digest", "0"))
     if last_digest and int(now.timestamp()) < last_digest + REMINDER_INTERVAL:
@@ -240,7 +240,7 @@ def send_current(c, prepared):
         if pairs or (not ids and data["notice"]):
             current.append((event,{**data,"items":[item for _,item in pairs]},[i for i,_ in pairs]))
     entries = current
-    now = datetime.now(ZoneInfo("Asia/Shanghai"))
+    now = datetime.now(xc.get_tz())
     reminders = [] if (STATE / "pause-proactive-wechat").exists() else due_choices(c, now)
     if reminders:
         # Give nearby four-hour deadlines one bounded window to join the same message.
@@ -289,13 +289,14 @@ def send_current(c, prepared):
 
 
 def send_verified(c, entries, message, shown, now):
-    owner = json.loads((HOME / ".weclaw/router-owner.json").read_text())
+    weclaw_dir = xc.resolve_path(None, "weclaw_dir", "~/.weclaw")
+    owner = json.loads((weclaw_dir / "router-owner.json").read_text())
     if quiet_hours():
         return
     if any(event is None for event,_,_ in entries):
         save(c,"phone-reminder-retry-after",str(int(now.timestamp())+300))
     try:
-        result = read_json("http://127.0.0.1:18012/api/send", {"Content-Type": "application/json"},
+        result = read_json(xc.get_wechat_api(), {"Content-Type": "application/json"},
                            {"to": owner["User"], "text": message}, timeout=18)
     except urllib.error.HTTPError as err:
         detail = err.read(2048).decode("utf-8","replace")

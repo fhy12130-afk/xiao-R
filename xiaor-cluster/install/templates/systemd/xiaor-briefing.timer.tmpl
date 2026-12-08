@@ -1,0 +1,11 @@
+[Unit]
+Description=Check Xiaor scheduled briefing slots every 5 minutes (enable only when patrol.enabled=true)
+
+[Timer]
+OnCalendar=*:0/5
+AccuracySec=10s
+Persistent=false
+Unit=xiaor-briefing.service
+
+[Install]
+WantedBy=timers.target

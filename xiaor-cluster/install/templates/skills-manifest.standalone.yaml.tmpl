@@ -1,0 +1,42 @@
+# Central Skills Hub Manifest (Standalone WSL2)
+# Layers: core/ | equip/ | academic/ | tools/ | _archive/
+version: 1
+categories:
+  - core
+  - equip
+  - academic
+  - tools
+  - _archive
+groups: {}
+nodes:
+  ${NODE_NAME}:
+    description: "${NODE_NAME} standalone workstation"
+    targets:
+      agy:
+        cli: agy
+        label: "${NODE_NAME} · Antigravity (agy)"
+        path: "${HOME_ROOT}/.gemini/config/skills"
+        groups: []
+        skills: []
+        disabled: []
+      claude:
+        cli: claude
+        label: "${NODE_NAME} · Claude Code"
+        path: "${HOME_ROOT}/.claude/skills"
+        groups: []
+        skills: []
+        disabled: []
+      codex:
+        cli: codex
+        label: "${NODE_NAME} · Codex"
+        path: "${HOME_ROOT}/.codex/skills"
+        groups: []
+        skills: []
+        disabled: []
+      router:
+        cli: router
+        label: "${NODE_NAME} · 小r (router)"
+        path: "${XIAOR_HOME}/router/skills"
+        groups: []
+        skills: []
+        disabled: []

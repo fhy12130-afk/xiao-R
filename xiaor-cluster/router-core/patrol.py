@@ -1,0 +1,1250 @@
+#!/usr/bin/env python3
+"""Xiaor Phase-2 configurable patrol & scheduled briefing module.
+
+Consolidates legacy overseer 0-token pre-checks and scheduled summaries into
+Xiaor's core with:
+  - Master toggle (`patrol.enabled` in xiaor.yaml): false => zero checks, zero tokens, zero push
+  - Tiered response:
+      * clean -> 0 tokens, silent log
+      * auto-healable (e.g. confirmed stale .lock) -> silent heal + audit log, no WeChat
+      * high / decision -> deduped verification + WeChat notification (respecting quiet hours)
+  - Configurable daily briefing slots (e.g. ["11:50", "23:00"]) with deterministic fallback
+  - Strict safety: NEVER contacts external HPC clusters, never lifts worker PAUSE,
+    never sends real WeChat in --dry-run mode.
+
+CLI:
+  patrol.py patrol   [--dry-run|--dry] [--if-due] [--force] [--no-llm] [--json] [--config PATH]
+  patrol.py check    [same options, alias for patrol]
+  patrol.py briefing [--dry-run|--dry] [--if-due] [--force] [--slot HH:MM] [--no-llm] [--json] [--config PATH]
+  patrol.py status   [--json] [--config PATH]
+"""
+
+from __future__ import annotations
+
+import argparse
+import collections
+import datetime
+import fcntl
+import glob
+import hashlib
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+CORE_DIR = Path(__file__).resolve().parent
+if str(CORE_DIR) not in sys.path:
+    sys.path.insert(0, str(CORE_DIR))
+
+import xiaor_config as xc  # noqa: E402
+
+PATROL_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "notify": {"type": "boolean"},
+        "urgent": {"type": "boolean"},
+        "headline": {"type": "string"},
+        "wechat_text": {"type": "string"},
+        "board_line": {"type": "string"},
+        "reason": {"type": "string"},
+    },
+    "required": ["notify", "urgent", "headline", "wechat_text", "board_line", "reason"],
+}
+
+BRIEFING_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "headline": {"type": "string"},
+        "wechat_text": {"type": "string"},
+        "summary_md": {"type": "string"},
+        "board_line": {"type": "string"},
+    },
+    "required": ["headline", "wechat_text", "summary_md", "board_line"],
+}
+
+ALERT_DEDUPE_SECONDS = 6 * 3600
+
+
+def _sh(cmd, timeout=25) -> str:
+    try:
+        p = subprocess.run(cmd, shell=isinstance(cmd, str), capture_output=True, text=True, timeout=timeout)
+        return (p.stdout + ("\n" + p.stderr if p.stderr.strip() else "")).strip()
+    except subprocess.TimeoutExpired:
+        return "(命令超时)"
+    except OSError as exc:
+        return f"(不可用: {exc})"
+
+
+def _head(path: Path, n=60, max_chars=5000) -> str:
+    try:
+        with path.open(encoding="utf-8", errors="replace") as f:
+            lines = []
+            for _ in range(n):
+                ln = f.readline()
+                if not ln:
+                    break
+                lines.append(ln)
+        return "".join(lines)[:max_chars]
+    except OSError:
+        return "(无)"
+
+
+def _tail(path: Path, n=25, max_chars=4500) -> str:
+    try:
+        return "".join(path.open(encoding="utf-8", errors="replace").readlines()[-n:])[-max_chars:]
+    except OSError:
+        return "(无)"
+
+
+def _state_dir(cfg: dict) -> Path:
+    d = CORE_DIR / "state"
+    d.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return d
+
+
+def _load_state(cfg: dict) -> dict:
+    p = _state_dir(cfg) / "patrol_state.json"
+    if p.is_file():
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+    return {"last_patrol_ts": 0, "last_alerts": {}, "briefings_sent": {}}
+
+
+def _save_state(cfg: dict, state: dict) -> None:
+    p = _state_dir(cfg) / "patrol_state.json"
+    tmp = p.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, p)
+
+
+def _append_history(cfg: dict, kind: str, level: str, title: str, summary: str, source: str = "patrol.py") -> None:
+    tz = xc.get_tz(cfg)
+    now_dt = datetime.datetime.now(tz)
+    rec = {
+        "id": f"{kind}-{now_dt.strftime('%Y%m%d-%H%M%S')}",
+        "ts": now_dt.isoformat(timespec="seconds"),
+        "kind": kind,
+        "level": level,
+        "title": title,
+        "summary": summary[:400],
+        "source": source,
+    }
+    hp = _state_dir(cfg) / "patrol_history.jsonl"
+    with hp.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    logs_dir = xc.resolve_path(cfg, "logs_dir", "router/logs")
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    lp = logs_dir / "patrol.log"
+    with lp.open("a", encoding="utf-8") as f:
+        f.write(f"{now_dt.strftime('%Y-%m-%d %H:%M:%S')} [{kind}/{level}] {title}: {summary[:300]}\n")
+
+
+def _recent_history(cfg: dict, limit: int = 20) -> list[dict]:
+    hp = _state_dir(cfg) / "patrol_history.jsonl"
+    if not hp.is_file():
+        return []
+    out = []
+    try:
+        for ln in hp.read_text(encoding="utf-8", errors="replace").splitlines()[-limit:]:
+            if ln.strip():
+                out.append(json.loads(ln))
+    except Exception:
+        pass
+    return out
+
+
+def _append_board(cfg: dict, label: str, text: str) -> None:
+    board = xc.resolve_path(cfg, "board_dir", "board")
+    board.mkdir(parents=True, exist_ok=True)
+    tz = xc.get_tz(cfg)
+    stamp = datetime.datetime.now(tz).strftime("%m-%d %H:%M")
+    clean = re.sub(r"^(?:-\s*)?(?:20\d\d-)?\d\d-\d\d\s+\d\d:\d\d[^：:]*[：:]\s*", "", (text or "").strip())
+    if not clean:
+        return
+    with (board / "patrol.md").open("a", encoding="utf-8") as f:
+        f.write(f"- {stamp}（小r/{label}）：{clean}\n")
+
+
+def _clip_utf8(text: str, max_bytes: int) -> str:
+    s = (text or "").strip()
+    if len(s.encode("utf-8")) <= max_bytes:
+        return s
+    while s and len((s + "…").encode("utf-8")) > max_bytes:
+        s = s[:-8]
+    return (s.rstrip() + "…") if s else ""
+
+
+def _strip_markdown(text: str) -> str:
+    s = (text or "").strip()
+    s = re.sub(r"\*\*(.+?)\*\*", r"\1", s)
+    s = re.sub(r"^#{1,6}\s+", "", s, flags=re.M)
+    s = s.replace("`", "")
+    return s.strip()
+
+
+# ---------------- Built-in Usage Stats (replaces legacy overseer/tree/tools/usage.py) ----------------
+
+def collect_usage(cfg: dict, hours: float = 24.0) -> dict:
+    cutoff = time.time() - hours * 3600
+    jobs_dir = xc.resolve_path(cfg, "jobs_dir", "jobs")
+    n = collections.Counter()
+    cost = collections.Counter()
+    toks = collections.Counter()
+    fail = collections.Counter()
+    err = {}
+
+    if jobs_dir.is_dir():
+        for entry in jobs_dir.iterdir():
+            if not entry.is_dir():
+                continue
+            try:
+                m = json.loads((entry / "meta.json").read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if m.get("started", 0) < cutoff:
+                continue
+            args = m.get("args", [])
+            model = args[args.index("--model") + 1] if "--model" in args and args.index("--model") + 1 < len(args) else "默认"
+            is_codex = str(model).startswith("gpt-")
+            try:
+                p_txt = (entry / "prompt.txt").read_text(encoding="utf-8", errors="replace")[:300]
+            except OSError:
+                p_txt = ""
+            rm = re.search(r"「([^」]+)」", p_txt)
+            k = (m.get("target", "?"), rm.group(1) if rm else f"{m.get('initiator', '?')}发起", model)
+            n[k] += 1
+
+            res = None
+            codex_done = False
+            codex_err = ""
+            codex_tok = 0
+            ev_path = entry / "events.jsonl"
+            if ev_path.is_file():
+                try:
+                    for line in ev_path.open(encoding="utf-8", errors="replace"):
+                        if '"type": "result"' in line or '"type":"result"' in line:
+                            res = json.loads(line)
+                        elif '"type":"turn.completed"' in line or '"type": "turn.completed"' in line:
+                            obj = json.loads(line)
+                            codex_done = True
+                            u = obj.get("usage") or {}
+                            codex_tok += (u.get("input_tokens") or 0) + (u.get("output_tokens") or 0)
+                        elif '"type":"turn.failed"' in line or '"type": "error"' in line:
+                            try:
+                                obj = json.loads(line)
+                                codex_err = str(obj.get("error") or obj.get("message") or "")[:120]
+                            except Exception:
+                                pass
+                except Exception:
+                    pass
+            if res:
+                cost[k] += res.get("total_cost_usd") or 0
+                u = res.get("usage") or {}
+                toks[k] += (u.get("input_tokens") or 0) + (u.get("output_tokens") or 0)
+                if res.get("is_error") or res.get("subtype") not in (None, "success"):
+                    fail[k] += 1
+                    err[k] = str(res.get("result"))[:120]
+            elif codex_done:
+                toks[k] += codex_tok
+            elif (entry / "exit").is_file():
+                code = (entry / "exit").read_text(errors="replace").strip()
+                if not (is_codex and code == "0" and not codex_err):
+                    fail[k] += 1
+                    err[k] = codex_err or (f"exit={code}" if is_codex else "进程中途退出")
+
+    agy_log = Path.home() / ".local/state/agy-task/usage.jsonl"
+    gn = collections.Counter()
+    gfail = collections.Counter()
+    gtok = collections.Counter()
+    if agy_log.is_file():
+        for line in agy_log.open(encoding="utf-8", errors="replace"):
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if rec.get("ts", 0) < cutoff:
+                continue
+            gk = (rec.get("name", "?"), rec.get("model", "?"))
+            gn[gk] += 1
+            gtok[gk] += (rec.get("usage") or {}).get("total_tokens") or 0
+            if rec.get("status") != "ok":
+                gfail[gk] += 1
+
+    fail_lines = [
+        f"{k[0]}/{k[1]} ({k[2]}): 失败 {fail[k]} 次 — {err.get(k, '')}"
+        for k in sorted(fail)
+        if fail[k] >= 2
+    ]
+
+    md_lines = [f"近 {hours:g} 小时用量：Claude 报价合计 ${sum(cost.values()):.2f}，agentctl {sum(n.values())} 次，Gemini agy-task {sum(gn.values())} 次（{sum(gtok.values())/1000:.1f}k tok）。"]
+    if n:
+        md_lines.append("| worker | 角色 | 模型 | 次数 | 报价 $ | Tokens | 失败 |")
+        md_lines.append("|---|---|---|---|---|---|---|")
+        for k in sorted(n, key=lambda item: (-cost[item], -n[item])):
+            tk = f"{toks[k]/1000:.1f}k" if toks[k] else ""
+            c_str = f"{cost[k]:.2f}" if cost[k] else ("API" if str(k[2]).startswith("gpt-") else "0.00")
+            md_lines.append(f"| {k[0]} | {k[1]} | {k[2]} | {n[k]} | {c_str} | {tk} | {fail[k] or ''} |")
+
+    return {
+        "claude_cost_usd": round(sum(cost.values()), 2),
+        "agentctl_runs": sum(n.values()),
+        "gemini_runs": sum(gn.values()),
+        "gemini_tokens": sum(gtok.values()),
+        "gemini_failures": sum(gfail.values()),
+        "consecutive_failures": fail_lines,
+        "markdown": "\n".join(md_lines),
+    }
+
+
+# ---------------- Layer 1: 0-token Deterministic Patrol Checks ----------------
+
+def _active_job_targets(cfg: dict) -> list[tuple[str, int, str, str]]:
+    live = []
+    jobs_dir = xc.resolve_path(cfg, "jobs_dir", "jobs")
+    if not jobs_dir.is_dir():
+        return live
+    for entry in jobs_dir.iterdir():
+        if not entry.is_dir() or (entry / "exit").exists():
+            continue
+        try:
+            pid = int((entry / "pid").read_text().strip())
+            os.kill(pid, 0)
+            meta = json.loads((entry / "meta.json").read_text(encoding="utf-8"))
+            prompt = (entry / "prompt.txt").read_text(encoding="utf-8", errors="replace")[:200]
+            live.append((entry.name, pid, meta.get("target", ""), prompt))
+        except Exception:
+            continue
+    return live
+
+
+def _worker_is_paused(workers_dir: Path, worker: str) -> bool:
+    return (workers_dir / worker / "sched" / "PAUSE").is_file()
+
+
+def _find_deadlocks(cfg: dict, live: list) -> list[dict]:
+    workers_dir = xc.resolve_path(cfg, "workers_dir", "workers")
+    if not workers_dir.is_dir():
+        return []
+    min_age = float((cfg.get("patrol") or {}).get("checks", {}).get("deadlock_minutes", 30))
+    now = time.time()
+    dead = []
+    for p in sorted(workers_dir.glob("*/sched/*.lock")):
+        try:
+            age_min = (now - p.stat().st_mtime) / 60.0
+        except OSError:
+            continue
+        if age_min < min_age:
+            continue
+        worker = p.parent.parent.name
+        role = p.name[:-len(".lock")]
+        alive = any(t == worker and (role in pr or not pr) for _, _, t, pr in live)
+        if not alive:
+            dead.append({
+                "path": str(p),
+                "worker": worker,
+                "role": role,
+                "age_min": round(age_min),
+                "paused": _worker_is_paused(workers_dir, worker),
+            })
+    return dead
+
+
+def _find_stalled_oneshots(cfg: dict, live: list) -> list[dict]:
+    workers_dir = xc.resolve_path(cfg, "workers_dir", "workers")
+    if not workers_dir.is_dir():
+        return []
+    checks = (cfg.get("patrol") or {}).get("checks", {})
+    min_age = float(checks.get("stalled_oneshot_min_minutes", 20))
+    max_age = float(checks.get("stalled_oneshot_max_hours", 48)) * 60.0
+    now = time.time()
+    stalled = []
+    for p in sorted(workers_dir.glob("*/sched/oneshot/*.started")):
+        try:
+            age_min = (now - p.stat().st_mtime) / 60.0
+        except OSError:
+            continue
+        if age_min < min_age or age_min > max_age:
+            continue
+        base = Path(str(p)[:-len(".started")])
+        if Path(str(base) + ".at").exists() or Path(str(base) + ".done").exists():
+            continue
+        worker = p.parent.parent.parent.name
+        role = base.name
+        alive = any(t == worker and (role in pr or not pr) for _, _, t, pr in live)
+        if not alive:
+            stalled.append({
+                "path": str(p),
+                "worker": worker,
+                "role": role,
+                "age_min": round(age_min),
+                "paused": _worker_is_paused(workers_dir, worker),
+            })
+    return stalled
+
+
+def _find_stale_inbox(cfg: dict) -> list[dict]:
+    workers_dir = xc.resolve_path(cfg, "workers_dir", "workers")
+    if not workers_dir.is_dir():
+        return []
+    checks = (cfg.get("patrol") or {}).get("checks", {})
+    min_age = float(checks.get("stale_inbox_min_minutes", 45))
+    max_age = float(checks.get("stale_inbox_max_hours", 24)) * 60.0
+    now = time.time()
+    stale = []
+    for p in sorted(workers_dir.glob("*/mailbox/inbox/*.msg")):
+        worker = p.parent.parent.parent.name
+        if not (workers_dir / worker / "worker.env").is_file():
+            continue
+        try:
+            age_min = (now - p.stat().st_mtime) / 60.0
+        except OSError:
+            continue
+        if age_min < min_age or age_min > max_age:
+            continue
+        try:
+            preview = p.read_text(encoding="utf-8", errors="replace")[:140].strip().replace("\n", " ")
+        except OSError:
+            preview = ""
+        stale.append({
+            "worker": worker,
+            "file": p.name,
+            "age_min": round(age_min),
+            "paused": _worker_is_paused(workers_dir, worker),
+            "preview": preview,
+        })
+    return stale
+
+
+def _check_wechat_delivery(cfg: dict) -> dict | None:
+    if not (cfg.get("channels") or {}).get("wechat_enabled", False):
+        return None
+    if not (cfg.get("patrol") or {}).get("checks", {}).get("check_wechat_delivery", True):
+        return None
+    if not shutil.which("journalctl"):
+        return None
+    checks_cfg = (cfg.get("patrol") or {}).get("checks", {})
+    inbox_svc = checks_cfg.get("inbox_service") or next(
+        (str(s).removesuffix(".timer").removesuffix(".service") for s in (checks_cfg.get("services") or []) if "inbox" in str(s)),
+        "xiaor-router-inbox",
+    )
+    out = _sh(["journalctl", "--user", "-u", inbox_svc, "--since", "12 hours ago", "-o", "short-unix", "--no-pager"], timeout=15)
+    last_deliv = None
+    for line in out.splitlines():
+        m = re.match(r"^(\d+(?:\.\d+)?)\s+.*inbox delivery\s+(\S+)\s+(sent|failed|outbox)", line)
+        if m:
+            last_deliv = (float(m.group(1)), m.group(2), m.group(3))
+    if not last_deliv or last_deliv[2] != "failed":
+        return None
+    fail_ts, batch_id, _ = last_deliv
+    weclaw_dir = xc.resolve_path(cfg, "weclaw_dir", "~/.weclaw")
+    latest_ok_ts = 0.0
+    for lf in sorted(glob.glob(str(weclaw_dir / "logs" / "20*.jsonl")))[-3:]:
+        try:
+            for l in open(lf, encoding="utf-8", errors="replace"):
+                if not l.strip():
+                    continue
+                obj = json.loads(l)
+                ts_s = obj.get("ts")
+                if ts_s:
+                    t = datetime.datetime.fromisoformat(ts_s).timestamp()
+                    if t > latest_ok_ts:
+                        latest_ok_ts = t
+        except Exception:
+            continue
+    if latest_ok_ts > fail_ts:
+        return None
+    detail = ""
+    db_path = _state_dir(cfg) / "router.sqlite"
+    if db_path.is_file():
+        try:
+            con = sqlite3.connect(str(db_path))
+            row = con.execute("SELECT state, sends, detail FROM inbox_batch WHERE id=?", (batch_id,)).fetchone()
+            con.close()
+            if row:
+                detail = f"state={row[0]} sends={row[1]} detail={row[2]}"
+        except Exception:
+            pass
+    tz = xc.get_tz(cfg)
+    return {
+        "batch_id": batch_id,
+        "failed_at": datetime.datetime.fromtimestamp(fail_ts, tz).strftime("%m-%d %H:%M"),
+        "last_ok_at": datetime.datetime.fromtimestamp(latest_ok_ts, tz).strftime("%m-%d %H:%M") if latest_ok_ts else "未知",
+        "detail": detail,
+    }
+
+
+def _check_mem_sync(cfg: dict) -> dict:
+    if not (cfg.get("patrol") or {}).get("checks", {}).get("check_mem_sync", True):
+        return {"enabled": False, "conflicts": [], "state": "skipped"}
+    mem_dir = xc.resolve_path(cfg, "memory_dir", "router/memory")
+    conflicts = []
+    cdir = mem_dir / "conflicts"
+    if cdir.is_dir():
+        conflicts = sorted(p.name for p in cdir.glob("*.conflict.md"))
+    state = "unknown"
+    board_dir = xc.resolve_path(cfg, "board_dir", "board")
+    ls_json = board_dir / "LIVE-STATE.json"
+    if ls_json.is_file():
+        try:
+            ms = json.loads(ls_json.read_text(encoding="utf-8")).get("infra", {}).get("mem_sync") or {}
+            state = ms.get("state") or state
+        except Exception:
+            pass
+    return {"enabled": True, "conflicts": conflicts, "state": state}
+
+
+def _check_disks(cfg: dict) -> list[dict]:
+    warn_pct = float((cfg.get("patrol") or {}).get("checks", {}).get("disk_warn_percent", 88))
+    alerts = []
+    seen_devs = set()
+    for target in (Path("/"), xc.xiaor_home()):
+        try:
+            if not target.exists():
+                continue
+            dev = target.stat().st_dev
+            if dev in seen_devs:
+                continue
+            seen_devs.add(dev)
+            u = shutil.disk_usage(target)
+            pct = (u.used / u.total * 100.0) if u.total else 0.0
+            if pct >= warn_pct:
+                alerts.append({
+                    "mount": str(target),
+                    "used_pct": round(pct, 1),
+                    "free_gb": round(u.free / (1024 ** 3), 1),
+                })
+        except OSError:
+            continue
+    return alerts
+
+
+def _check_services(cfg: dict) -> list[dict]:
+    services = (cfg.get("patrol") or {}).get("checks", {}).get("services") or []
+    if not services or not shutil.which("systemctl"):
+        return []
+    alerts = []
+    for svc in services:
+        try:
+            p = subprocess.run(["systemctl", "--user", "is-active", str(svc)], capture_output=True, text=True, timeout=8)
+            st = (p.stdout or p.stderr or "").strip() or f"rc={p.returncode}"
+            if p.returncode != 0 or st != "active":
+                alerts.append({"service": str(svc), "state": st})
+        except Exception as exc:
+            alerts.append({"service": str(svc), "state": f"err:{exc}"})
+    return alerts
+
+
+def _check_gpu_idle(cfg: dict) -> tuple[list[str], list[str]]:
+    checks = (cfg.get("patrol") or {}).get("checks", {})
+    if not checks.get("check_gpu_idle", False):
+        return [], []
+    gpu_meter = checks.get("gpu_meter_path") or ""
+    if not gpu_meter or not os.path.isfile(gpu_meter):
+        return [], []
+    gpu_1h = _sh([sys.executable, gpu_meter, "report", "--hours", "1"], timeout=25)
+    online_autodl = []
+    idle_alerts = []
+    for line in gpu_1h.splitlines():
+        if not line.startswith("|"):
+            continue
+        cols = [c.strip() for c in line.strip("|").split("|")]
+        if len(cols) < 4:
+            continue
+        host = cols[0].split()[0].split("/")[0]
+        if not host.startswith("autodl"):
+            continue
+        if "离线" in line and ("100%" in line or "—" in cols[1] or "0%" in cols[1]):
+            continue
+        online_autodl.append(host)
+        m = re.search(r"\((\d+)%\)", cols[4] if len(cols) > 4 else "")
+        if m and int(m.group(1)) > 15:
+            idle_alerts.append(f"{host}: {line}")
+    return sorted(set(online_autodl)), idle_alerts
+
+
+def _run_zero_token_checks(cfg: dict) -> dict:
+    live_jobs = _active_job_targets(cfg)
+    deadlocks = _find_deadlocks(cfg, live_jobs)
+    stalled_oneshots = _find_stalled_oneshots(cfg, live_jobs)
+    stale_inbox = _find_stale_inbox(cfg)
+    wechat_fail = _check_wechat_delivery(cfg)
+    mem_sync = _check_mem_sync(cfg)
+    disk_alerts = _check_disks(cfg)
+    service_alerts = _check_services(cfg)
+    usage_1h = collect_usage(cfg, hours=1.0)
+    online_autodl, gpu_idle_alerts = _check_gpu_idle(cfg)
+    board_dir = xc.resolve_path(cfg, "board_dir", "board")
+    hb_stuck = "可能卡住" in _head(board_dir / "HEARTBEAT.md", 35, 3000)
+
+    # Active (non-paused) anomalies vs paused informational items
+    active_stalled = [x for x in stalled_oneshots if not x.get("paused")]
+    active_stale_inbox = [x for x in stale_inbox if not x.get("paused")]
+
+    high_issues = []
+    decision_issues = []
+    info_notes = []
+
+    for x in active_stalled:
+        high_issues.append(f"oneshot:{x['worker']}:{x['role']}:{x['age_min']}m")
+    for x in active_stale_inbox:
+        high_issues.append(f"inbox:{x['worker']}:{x['file']}:{x['age_min']}m")
+    for x in disk_alerts:
+        high_issues.append(f"disk:{x['mount']}:{x['used_pct']}%")
+    for x in service_alerts:
+        high_issues.append(f"service:{x['service']}:{x['state']}")
+    for line in usage_1h["consecutive_failures"]:
+        high_issues.append(f"failures:{line[:80]}")
+    for line in gpu_idle_alerts:
+        high_issues.append(f"gpu_idle:{line[:80]}")
+    if hb_stuck:
+        high_issues.append("heartbeat:可能卡住")
+
+    if mem_sync.get("conflicts"):
+        decision_issues.append(f"mem_sync_conflicts:{len(mem_sync['conflicts'])}({','.join(mem_sync['conflicts'][:3])})")
+    elif mem_sync.get("state") not in ("synced", "up_to_date", "skipped", "unknown"):
+        high_issues.append(f"mem_sync:{mem_sync.get('state')}")
+
+    if wechat_fail:
+        info_notes.append(f"wechat_push_failed:{wechat_fail['batch_id'][:8]}@{wechat_fail['failed_at']}({wechat_fail['detail']})")
+
+    return {
+        "live_jobs_count": len(live_jobs),
+        "deadlocks": deadlocks,
+        "stalled_oneshots": stalled_oneshots,
+        "stale_inbox": stale_inbox,
+        "wechat_fail": wechat_fail,
+        "mem_sync": mem_sync,
+        "disk_alerts": disk_alerts,
+        "service_alerts": service_alerts,
+        "recent_failures": usage_1h["consecutive_failures"],
+        "online_autodl": online_autodl,
+        "gpu_idle_alerts": gpu_idle_alerts,
+        "heartbeat_stuck": hb_stuck,
+        "high_issues": high_issues,
+        "decision_issues": decision_issues,
+        "info_notes": info_notes,
+    }
+
+
+def _auto_heal_deadlocks(cfg: dict, deadlocks: list[dict], dry: bool) -> tuple[list[str], list[str]]:
+    workers_dir = xc.resolve_path(cfg, "workers_dir", "workers").resolve()
+    healed, failed = [], []
+    for item in deadlocks:
+        lp = Path(item["path"]).resolve()
+        # Strict allowlist: only *.lock directly inside <workers_dir>/*/sched/
+        if lp.suffix != ".lock" or lp.parent.name != "sched" or lp.parent.parent.parent != workers_dir:
+            failed.append(f"skip_unsafe:{lp}")
+            continue
+        if dry:
+            healed.append(f"[dry-run]{item['worker']}/{lp.name}")
+            continue
+        try:
+            if lp.is_dir():
+                shutil.rmtree(lp)
+            elif lp.exists():
+                lp.unlink()
+            healed.append(f"{item['worker']}/{lp.name}")
+        except OSError as exc:
+            failed.append(f"{item['worker']}/{lp.name}:{exc}")
+    return healed, failed
+
+
+def _alert_signature(high_issues: list[str], decision_issues: list[str]) -> str:
+    norm = sorted(re.sub(r"\d+m$", "", s) for s in (high_issues + decision_issues))
+    return hashlib.sha256("|".join(norm).encode("utf-8")).hexdigest()[:16]
+
+
+def _call_agy(cfg: dict, name: str, tier: str, prompt: str, schema: dict) -> dict | None:
+    bin_dir = xc.resolve_path(cfg, "bin_dir", "~/opt/bin")
+    agy_task = bin_dir / "agy-task"
+    if not agy_task.is_file():
+        return None
+    timeout_s = int((cfg.get("patrol") or {}).get("llm", {}).get("timeout_seconds", 240))
+    with tempfile.TemporaryDirectory(prefix=f"{name}-") as td:
+        sp = Path(td) / "schema.json"
+        sp.write_text(json.dumps(schema, ensure_ascii=False), encoding="utf-8")
+        p = subprocess.run(
+            [str(agy_task), "--name", name, "--lane", "batch", "--tier", tier,
+             "--no-tools", "--cwd", td, "--schema", str(sp), "--timeout", str(timeout_s)],
+            input=prompt, capture_output=True, text=True,
+        )
+        try:
+            res = json.loads(p.stdout.strip().splitlines()[-1])
+        except Exception:
+            return None
+        if not res.get("ok") or not isinstance(res.get("data"), dict):
+            return None
+        return res["data"]
+
+
+def _push_via_alwayson(cfg: dict, text: str, urgent: bool = False) -> str:
+    import alwayson
+    import router_core
+    c = router_core.db()
+    try:
+        return alwayson.queue_or_push(c, text, urgent=urgent)
+    finally:
+        c.close()
+
+
+def run_patrol(cfg: dict, *, dry: bool = False, if_due: bool = False, force: bool = False,
+               no_llm: bool = False, as_json: bool = False) -> int:
+    if not xc.is_patrol_enabled(cfg):
+        msg = "[patrol] disabled by config (patrol.enabled=false), 0 checks, 0 tokens"
+        print(json.dumps({"ok": True, "enabled": False, "skipped": True, "message": msg}, ensure_ascii=False) if as_json else msg)
+        return 0
+
+    state = _load_state(cfg)
+    now_ts = time.time()
+    interval_s = max(1, int((cfg.get("patrol") or {}).get("interval_minutes", 20))) * 60
+    if if_due and not force and not dry:
+        last_ts = float(state.get("last_patrol_ts") or 0)
+        if last_ts and (now_ts - last_ts) < (interval_s - 45):
+            msg = f"[patrol] not due yet ({int((now_ts - last_ts) / 60)}m/{interval_s // 60}m), 0 tokens"
+            print(json.dumps({"ok": True, "enabled": True, "skipped": True, "message": msg}, ensure_ascii=False) if as_json else msg)
+            return 0
+
+    checks = _run_zero_token_checks(cfg)
+    healed, heal_failed = _auto_heal_deadlocks(cfg, checks["deadlocks"], dry=dry)
+    high_issues = list(checks["high_issues"]) + [f"heal_failed:{x}" for x in heal_failed]
+    decision_issues = list(checks["decision_issues"])
+    info_notes = list(checks["info_notes"])
+
+    alert_levels = (cfg.get("patrol") or {}).get("alert_levels") or {}
+    summary_parts = [
+        f"死锁 {len(checks['deadlocks'])}",
+        f"断档 {len(checks['stalled_oneshots'])}",
+        f"积压信箱 {len(checks['stale_inbox'])}",
+        f"记忆冲突 {len((checks['mem_sync'] or {}).get('conflicts') or [])}",
+        f"服务异常 {len(checks['service_alerts'])}",
+        f"磁盘告警 {len(checks['disk_alerts'])}",
+        f"微信推送 {'异常' if checks['wechat_fail'] else '正常'}",
+    ]
+    compact_summary = " · ".join(summary_parts)
+
+    # Tier 1: Clean (or only WeChat push failure note which must NOT loop-send WeChat)
+    if not high_issues and not decision_issues and not healed:
+        level = "warn" if info_notes else "info"
+        title = "0-token 守护巡检 · 正常" if not info_notes else "0-token 守护巡检 · 微信主动推送异常（待主人发一句激活）"
+        if not dry:
+            state["last_patrol_ts"] = now_ts
+            _save_state(cfg, state)
+            _append_history(cfg, "patrol", level, title, compact_summary + (f" | {'; '.join(info_notes)}" if info_notes else ""))
+            if info_notes:
+                _append_board(cfg, "patrol", f"{title}：{'; '.join(info_notes)}")
+        res_obj = {
+            "ok": True, "enabled": True, "dry_run": dry, "tier": "clean" if not info_notes else "warn_no_push",
+            "tokens_used": 0, "summary": compact_summary, "checks": checks, "wechat_sent": False,
+        }
+        if as_json:
+            print(json.dumps(res_obj, ensure_ascii=False, indent=2))
+        else:
+            prefix = "[dry-run] " if dry else ""
+            print(f"{prefix}[patrol] {title} | {compact_summary} (0 token)")
+            if info_notes:
+                print(f"{prefix}[patrol] notes: {'; '.join(info_notes)} (不发微信避免死循环)")
+        return 0
+
+    # Tier 2: Auto-heal only (silent!)
+    if healed and not high_issues and not decision_issues:
+        title = f"0-token 守护巡检 · 静默自愈 {len(healed)} 项"
+        detail = f"已静默清理真死锁：{', '.join(healed)} | {compact_summary}"
+        if not dry:
+            state["last_patrol_ts"] = now_ts
+            _save_state(cfg, state)
+            _append_history(cfg, "patrol", "info", title, detail)
+            _append_board(cfg, "patrol-heal", detail)
+        res_obj = {
+            "ok": True, "enabled": True, "dry_run": dry, "tier": "auto_heal_silent",
+            "tokens_used": 0, "healed": healed, "summary": detail, "wechat_sent": False,
+        }
+        if as_json:
+            print(json.dumps(res_obj, ensure_ascii=False, indent=2))
+        else:
+            prefix = "[dry-run] " if dry else ""
+            print(f"{prefix}[patrol] {title}：{detail} (auto_heal={alert_levels.get('auto_heal', 'silent')}, 0 token, no WeChat)")
+        return 0
+
+    # Tier 3: High-severity or Owner-Decision issues
+    sig = _alert_signature(high_issues, decision_issues)
+    last_alerts = state.get("last_alerts") or {}
+    deduped = (not force) and (now_ts - float(last_alerts.get(sig) or 0) < ALERT_DEDUPE_SECONDS)
+    notify_tier = "high" if high_issues else "decision"
+    wants_wechat = (
+        (not deduped)
+        and (alert_levels.get(notify_tier, "wechat") == "wechat")
+        and bool((cfg.get("channels") or {}).get("wechat_enabled", False))
+        and (checks["wechat_fail"] is None)
+    )
+
+    if dry:
+        res_obj = {
+            "ok": True, "enabled": True, "dry_run": True, "tier": notify_tier,
+            "deduped": deduped, "would_notify_wechat": wants_wechat,
+            "healed": healed, "high_issues": high_issues, "decision_issues": decision_issues,
+            "info_notes": info_notes, "summary": compact_summary, "wechat_sent": False,
+        }
+        if as_json:
+            print(json.dumps(res_obj, ensure_ascii=False, indent=2))
+        else:
+            print(f"[dry-run] [patrol] tier={notify_tier} deduped={deduped} would_notify_wechat={wants_wechat}")
+            print(f"[dry-run] summary: {compact_summary}")
+            if high_issues:
+                print(f"[dry-run] high_issues: {high_issues}")
+            if decision_issues:
+                print(f"[dry-run] decision_issues: {decision_issues}")
+            print("[dry-run] LLM verification & WeChat delivery skipped.")
+        return 0
+
+    # Real run for high/decision alert
+    state["last_patrol_ts"] = now_ts
+    wechat_text = ""
+    board_line = f"巡检发现异常：{', '.join(high_issues + decision_issues)}"
+    urgent = bool(high_issues)
+    notify_confirmed = wants_wechat
+
+    if not deduped and not no_llm:
+        persona = xc.resolve_identity_file(cfg, "persona_path", "persona.md").read_text(encoding="utf-8", errors="replace")
+        board_dir = xc.resolve_path(cfg, "board_dir", "board")
+        prompt = (
+            f"{persona.strip()}\n\n"
+            "你是小r 的后台巡检核查模块（只读，不编造数字）。\n"
+            "以下是 0-token 预检抓到的异常，请对照此刻 LIVE-STATE 与近期巡检记录判断是否是真实且未过时的异常：\n"
+            "- 已恢复、或属于常规暂停/正常作息的假警报设 notify=false；\n"
+            "- 真需要提醒主人时，wechat_text 用温柔简短的小r 口吻写纯文本中文（不用 Markdown、不用后台黑话、≤900字节）；\n"
+            "- 只有严重故障（服务挂掉、磁盘告急、计费云卡异常卡空）才设 urgent=true。\n\n"
+            f"=== 0-token 异常清单 ===\n{json.dumps({'high': high_issues, 'decision': decision_issues, 'healed': healed, 'info': info_notes}, ensure_ascii=False, indent=2)}\n\n"
+            f"=== LIVE-STATE.md ===\n{_head(board_dir / 'LIVE-STATE.md', 70, 4000)}\n\n"
+            f"=== 最近巡检记录 ===\n{_tail(board_dir / 'patrol.md', 10, 2000)}\n"
+        )
+        tier_name = (cfg.get("patrol") or {}).get("llm", {}).get("patrol_tier", "fast")
+        llm_res = _call_agy(cfg, "xiaor-patrol", tier_name, prompt, PATROL_SCHEMA)
+        if llm_res:
+            notify_confirmed = wants_wechat and bool(llm_res.get("notify"))
+            urgent = bool(llm_res.get("urgent"))
+            wechat_text = _strip_markdown(llm_res.get("wechat_text") or "")
+            board_line = (llm_res.get("board_line") or board_line).strip()
+
+    if notify_confirmed and not wechat_text:
+        max_b = int((cfg.get("patrol") or {}).get("max_wechat_bytes", 1500))
+        lines = ["主人，刚才后台巡检发现几件事需要留意："]
+        for it in (high_issues + decision_issues)[:5]:
+            lines.append(f"- {it}")
+        wechat_text = _clip_utf8("\n".join(lines), min(max_b, 1200))
+
+    pushed = ""
+    if notify_confirmed and wechat_text:
+        try:
+            pushed = _push_via_alwayson(cfg, wechat_text, urgent=urgent)
+            last_alerts[sig] = now_ts
+        except Exception as exc:
+            pushed = f"error:{exc}"
+    else:
+        last_alerts[sig] = now_ts
+
+    # Prune old alert signatures (>48h)
+    state["last_alerts"] = {k: v for k, v in last_alerts.items() if now_ts - float(v) < 48 * 3600}
+    _save_state(cfg, state)
+    _append_history(cfg, "patrol", "error" if high_issues else "warn",
+                    f"巡检告警（{notify_tier}）", f"{board_line} | push={pushed or 'silent'}")
+    _append_board(cfg, "patrol", board_line)
+    out_msg = f"[patrol] tier={notify_tier} deduped={deduped} push={pushed or 'none'} | {board_line}"
+    print(json.dumps({"ok": True, "tier": notify_tier, "push": pushed, "board_line": board_line}, ensure_ascii=False) if as_json else out_msg)
+    return 0
+
+
+# ---------------- Layer 4: Configurable Scheduled Briefing ----------------
+
+def _collect_briefing_snapshot(cfg: dict, slot: str) -> dict:
+    tz = xc.get_tz(cfg)
+    now_dt = datetime.datetime.now(tz)
+    board_dir = xc.resolve_path(cfg, "board_dir", "board")
+    workers_dir = xc.resolve_path(cfg, "workers_dir", "workers")
+
+    live_md = _head(board_dir / "LIVE-STATE.md", 90, 5000)
+    live_json = {}
+    ls_p = board_dir / "LIVE-STATE.json"
+    if ls_p.is_file():
+        try:
+            live_json = json.loads(ls_p.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    open_dec = _head(board_dir / "OPEN-DECISIONS.md", 70, 3500)
+
+    worker_infos = []
+    if workers_dir.is_dir():
+        for entry in sorted(workers_dir.iterdir(), key=lambda p: p.name):
+            if not entry.is_dir() or not (entry / "worker.env").is_file():
+                continue
+            paused = (entry / "sched" / "PAUSE").is_file()
+            tail_txt = _tail(board_dir / f"{entry.name}.md", 8, 1600)
+            worker_infos.append({"name": entry.name, "paused": paused, "board_tail": tail_txt})
+
+    timers = []
+    db_path = _state_dir(cfg) / "router.sqlite"
+    if db_path.is_file():
+        try:
+            import alwayson
+            con = sqlite3.connect(str(db_path))
+            timers = alwayson.list_timers(con)[:8]
+            con.close()
+        except Exception:
+            pass
+
+    reviews = []
+    try:
+        import alwayson
+        reviews = alwayson.list_pending_reviews()[:6]
+    except Exception:
+        pass
+
+    usage_24h = collect_usage(cfg, hours=24.0)
+    checks = _run_zero_token_checks(cfg)
+    recent_hist = _recent_history(cfg, limit=10)
+
+    return {
+        "now_str": now_dt.strftime("%Y-%m-%d %H:%M"),
+        "slot": slot,
+        "node": xc.node_name(cfg),
+        "live_md": live_md,
+        "live_json": live_json,
+        "open_decisions": open_dec,
+        "workers": worker_infos,
+        "timers": timers,
+        "pending_reviews": reviews,
+        "usage_24h": usage_24h,
+        "checks": checks,
+        "recent_patrol": recent_hist,
+    }
+
+
+def _deterministic_briefing(cfg: dict, snap: dict) -> dict:
+    slot = snap["slot"]
+    now_str = snap["now_str"]
+    slot_label = "午间简报" if slot < "16:00" else "睡前简报"
+    name = xc.assistant_name(cfg)
+    workers = snap["workers"]
+    checks = snap["checks"]
+    usage = snap["usage_24h"]
+    reviews = snap["pending_reviews"]
+
+    w_summary = []
+    for w in workers:
+        st = "暂停中" if w["paused"] else "运行中"
+        w_summary.append(f"{w['name']}({st})")
+    w_line = "、".join(w_summary) if w_summary else "当前无常驻重型 Worker"
+
+    issues = checks["high_issues"] + checks["decision_issues"]
+    if issues:
+        headline = f"{slot_label}（{now_str}）：发现 {len(issues)} 项需留意异常，请查看详情。"
+    else:
+        headline = f"{slot_label}（{now_str}）：集群与后台服务整体平稳，无卡空浪费。"
+
+    # Plain-text WeChat briefing (no Markdown ** / # / tables)
+    wechat_lines = [f"主人，这是 {slot} 的{slot_label}（实况截至 {now_str}）：", ""]
+    wechat_lines.append(f"总体情况：{'发现 ' + str(len(issues)) + ' 项异常需要留意' if issues else '整体平稳，暂无卡空烧钱或严重故障'}。")
+    wechat_lines.append(f"生产线状态：{w_line}。")
+
+    # GPU / infra snippet from LIVE-STATE.json if available
+    gpu_cards = ((snap.get("live_json") or {}).get("gpu") or {}).get("cards") or []
+    if gpu_cards:
+        gpu_txt = "；".join(f"{c.get('host')} {c.get('name', '')} {c.get('state', '')}" for c in gpu_cards[:4])
+        wechat_lines.append(f"自有显卡：{gpu_txt}。")
+
+    ms = ((snap.get("live_json") or {}).get("infra") or {}).get("mem_sync") or {}
+    if ms:
+        wechat_lines.append(f"共享记忆同步：{ms.get('state', '未知')}，待审冲突 {ms.get('conflicts', 0)} 条。")
+
+    wechat_lines.append(
+        f"近 24h 模型用量：Claude 报价 ${usage['claude_cost_usd']:.2f}，Gemini 后台/交互 {usage['gemini_runs']} 次。"
+    )
+
+    if reviews:
+        r_titles = "；".join(f"{r['id']}（{r.get('title', '')[:30]}）" for r in reviews[:3])
+        wechat_lines.append(f"待拍板复核：{r_titles}。")
+    if issues:
+        wechat_lines.append("巡检提醒：" + "；".join(issues[:4]) + "。")
+    if checks.get("wechat_fail"):
+        wechat_lines.append("另：此前微信主动推送记录有失败，回复任意一句即可刷新会话窗。")
+    if snap["timers"]:
+        wechat_lines.append(f"待触发闹钟：{len(snap['timers'])} 个。")
+
+    wechat_lines.append("")
+    if slot >= "22:00":
+        wechat_lines.append("夜深了，不急的事明天再定，早点休息。")
+    else:
+        wechat_lines.append("中午记得按时吃饭，有事随时喊我。")
+
+    max_b = int((cfg.get("patrol") or {}).get("max_wechat_bytes", 1500))
+    wechat_text = _clip_utf8("\n".join(wechat_lines), max_b)
+
+    # Full Markdown SUMMARY.md
+    md = [
+        f"# 全集群简报（{name}/patrol-briefing，{now_str} · {slot}）",
+        "",
+        "## 1. 一句话现状",
+        headline,
+        "",
+        "## 2. 各 Worker 状态",
+        "| worker | 状态 | 说明 |",
+        "|---|---|---|",
+    ]
+    if workers:
+        for w in workers:
+            st = "PAUSE（已暂停）" if w["paused"] else "活跃"
+            last_ln = (w["board_tail"].strip().splitlines() or ["(无近期流水)"])[-1][:90].replace("|", "｜")
+            md.append(f"| {w['name']} | {st} | {last_ln} |")
+    else:
+        md.append("| (无重型 Worker) | - | 单机轻量模式 |")
+    md.extend([
+        "",
+        "## 3. 实时实况摘录（自有设备）",
+        snap["live_md"][:2400],
+        "",
+        "## 4. 近 24h 模型与会话用量",
+        usage["markdown"],
+        "",
+        "## 5. 巡检健康项（0-token）",
+        f"- 死锁：{len(checks['deadlocks'])} | 断档任务：{len(checks['stalled_oneshots'])} | 积压信箱：{len(checks['stale_inbox'])} | 服务异常：{len(checks['service_alerts'])} | 磁盘告警：{len(checks['disk_alerts'])}",
+        f"- 记忆冲突：{len((checks['mem_sync'] or {}).get('conflicts') or [])} | 微信主动推送：{'异常' if checks['wechat_fail'] else '正常'}",
+        "",
+        "## 6. 待主人决定",
+        snap["open_decisions"][:2200] if snap["open_decisions"] != "(无)" else "当前无待决事项。",
+        "",
+        "## 7. 待触发闹钟与近期巡检动作",
+        f"- 当前待触发闹钟：{len(snap['timers'])} 个",
+    ])
+    for h in snap["recent_patrol"][-5:]:
+        md.append(f"- {h.get('ts', '')} [{h.get('kind', '')}/{h.get('level', '')}] {h.get('title', '')}：{h.get('summary', '')[:120]}")
+
+    return {
+        "headline": headline,
+        "wechat_text": wechat_text,
+        "summary_md": "\n".join(md).strip() + "\n",
+        "board_line": f"{slot} {slot_label}完成：{headline}",
+    }
+
+
+def _match_due_slot(cfg: dict, state: dict, now_dt: datetime.datetime) -> str | None:
+    times = xc.get_briefing_times(cfg)
+    window_min = int((cfg.get("patrol") or {}).get("briefing_window_minutes", 12))
+    today = now_dt.strftime("%Y-%m-%d")
+    sent = state.get("briefings_sent") or {}
+    for slot in times:
+        key = f"{today} {slot}"
+        if key in sent:
+            continue
+        hh, mm = map(int, slot.split(":"))
+        slot_dt = now_dt.replace(hour=hh, minute=mm, second=0, microsecond=0)
+        delta_s = (now_dt - slot_dt).total_seconds()
+        if 0 <= delta_s < window_min * 60:
+            return slot
+    return None
+
+
+def run_briefing(cfg: dict, *, dry: bool = False, if_due: bool = False, force: bool = False,
+                 slot: str | None = None, no_llm: bool = False, as_json: bool = False) -> int:
+    if not xc.is_patrol_enabled(cfg) or not (cfg.get("patrol") or {}).get("briefing_enabled", True):
+        msg = "[briefing] disabled by config (patrol.enabled=false or briefing_enabled=false), 0 tokens"
+        print(json.dumps({"ok": True, "enabled": False, "skipped": True, "message": msg}, ensure_ascii=False) if as_json else msg)
+        return 0
+
+    tz = xc.get_tz(cfg)
+    now_dt = datetime.datetime.now(tz)
+    state = _load_state(cfg)
+
+    if if_due and not force:
+        matched = _match_due_slot(cfg, state, now_dt)
+        if not matched:
+            msg = f"[briefing] no slot due at {now_dt.strftime('%H:%M')} (configured={xc.get_briefing_times(cfg)}), 0 tokens"
+            print(json.dumps({"ok": True, "enabled": True, "skipped": True, "message": msg}, ensure_ascii=False) if as_json else msg)
+            return 0
+        slot = matched
+    else:
+        times = xc.get_briefing_times(cfg)
+        slot = slot or (times[0] if times else now_dt.strftime("%H:%M"))
+
+    snap = _collect_briefing_snapshot(cfg, slot)
+    data = None
+    used_llm = False
+
+    if not no_llm:
+        persona = xc.resolve_identity_file(cfg, "persona_path", "persona.md").read_text(encoding="utf-8", errors="replace")
+        max_b = int((cfg.get("patrol") or {}).get("max_wechat_bytes", 1500))
+        slot_label = "午间简报" if slot < "16:00" else "睡前简报"
+        snap_text = "\n\n".join([
+            f"当前时间：{snap['now_str']}（简报时段：{slot} · {slot_label}）",
+            f"=== LIVE-STATE.md ===\n{snap['live_md']}",
+            f"=== OPEN-DECISIONS.md ===\n{snap['open_decisions']}",
+            f"=== 活跃 Worker 现状 ===\n" + "\n".join(
+                f"[{w['name']} · {'PAUSE已暂停' if w['paused'] else '运行中'}]\n{w['board_tail'][:900]}"
+                for w in snap["workers"]
+            ),
+            f"=== 待拍板复核 ===\n{json.dumps(snap['pending_reviews'], ensure_ascii=False)[:1500]}",
+            f"=== 近 24h 用量 ===\n{snap['usage_24h']['markdown'][:2000]}",
+            f"=== 0-token 巡检健康 ===\n{json.dumps({'high': snap['checks']['high_issues'], 'decision': snap['checks']['decision_issues'], 'info': snap['checks']['info_notes']}, ensure_ascii=False)}",
+            f"=== 近期巡检记录 ===\n{json.dumps(snap['recent_patrol'][-5:], ensure_ascii=False)}",
+        ])
+        prompt = (
+            f"{persona.strip()}\n\n"
+            f"请基于下面真实快照，为主人写一份 {slot} {slot_label}（严禁编造任何数字、不碰超算）：\n"
+            f"1. wechat_text：温柔清爽的小r 口语，纯文本自然分段（绝不用 **、#、Markdown 表格或后台黑话），总长度严格 ≤ {max_b} UTF-8 字节；"
+            "讲清最要紧的现状（有没有卡空浪费）、各生产线简况、待主人拍板事项（涉及 ml-train 带 Idea 编号+白话），最后贴合时段温和收尾。\n"
+            "2. summary_md：完整结构化 Markdown 版《全集群简报》，保留 7 节（一句话现状、各 worker、算力/存储、24h 花费与用量、巡检健康、待主人决定、本轮动作）。\n"
+            "3. headline：一句话现状。\n"
+            "4. board_line：一行纯正文简述（不带日期前缀）。\n\n"
+            + snap_text
+        )
+        tier_name = (cfg.get("patrol") or {}).get("llm", {}).get("briefing_tier", "fast")
+        llm_res = _call_agy(cfg, "xiaor-briefing", tier_name, prompt, BRIEFING_SCHEMA)
+        if llm_res and (llm_res.get("wechat_text") or "").strip():
+            data = {
+                "headline": (llm_res.get("headline") or "").strip(),
+                "wechat_text": _clip_utf8(_strip_markdown(llm_res["wechat_text"]), max_b),
+                "summary_md": (llm_res.get("summary_md") or "").strip() + "\n",
+                "board_line": (llm_res.get("board_line") or "").strip(),
+            }
+            used_llm = True
+
+    if data is None:
+        data = _deterministic_briefing(cfg, snap)
+
+    if dry:
+        out_obj = {
+            "ok": True,
+            "enabled": True,
+            "dry_run": True,
+            "slot": slot,
+            "used_llm": used_llm,
+            "wechat_bytes": len(data["wechat_text"].encode("utf-8")),
+            "wechat_sent": False,
+            "headline": data["headline"],
+            "wechat_text": data["wechat_text"],
+            "summary_md_preview": data["summary_md"][:1800],
+        }
+        if as_json:
+            print(json.dumps(out_obj, ensure_ascii=False, indent=2))
+        else:
+            print(f"[dry-run] [briefing] slot={slot} used_llm={used_llm} bytes={out_obj['wechat_bytes']} (WeChat push & disk write skipped)")
+            print("--- WECHAT BRIEFING PREVIEW ---")
+            print(data["wechat_text"])
+            print("--- SUMMARY.MD PREVIEW (head) ---")
+            print(data["summary_md"][:1200])
+        return 0
+
+    # Real run: persist SUMMARY.md + snapshot + state + WeChat
+    board_dir = xc.resolve_path(cfg, "board_dir", "board")
+    reports_dir = xc.resolve_path(cfg, "reports_dir", "router/reports")
+    if (cfg.get("patrol") or {}).get("update_summary_md", True):
+        board_dir.mkdir(parents=True, exist_ok=True)
+        reports_dir.mkdir(parents=True, exist_ok=True)
+        tmp = board_dir / "SUMMARY.md.tmp"
+        tmp.write_text(data["summary_md"], encoding="utf-8")
+        os.replace(tmp, board_dir / "SUMMARY.md")
+        snap_file = reports_dir / f"SUMMARY-{now_dt.strftime('%Y%m%d-%H%M')}.md"
+        shutil.copy2(board_dir / "SUMMARY.md", snap_file)
+
+    pushed = "disabled"
+    if (cfg.get("channels") or {}).get("wechat_enabled", False) and data["wechat_text"]:
+        try:
+            pushed = _push_via_alwayson(cfg, data["wechat_text"], urgent=False)
+        except Exception as exc:
+            pushed = f"error:{exc}"
+
+    sent = state.get("briefings_sent") or {}
+    today = now_dt.strftime("%Y-%m-%d")
+    sent[f"{today} {slot}"] = now_dt.isoformat(timespec="seconds")
+    # Keep last 14 days
+    cutoff_day = (now_dt - datetime.timedelta(days=14)).strftime("%Y-%m-%d")
+    state["briefings_sent"] = {k: v for k, v in sent.items() if k[:10] >= cutoff_day}
+    _save_state(cfg, state)
+
+    _append_history(cfg, "briefing", "info", f"定时简报 · {slot}", f"{data['headline']} (push={pushed})")
+    _append_board(cfg, f"briefing-{slot}", data.get("board_line") or data["headline"])
+    out_msg = f"[briefing] slot={slot} used_llm={used_llm} push={pushed} | {data['headline']}"
+    print(json.dumps({"ok": True, "slot": slot, "used_llm": used_llm, "push": pushed, "headline": data["headline"]}, ensure_ascii=False) if as_json else out_msg)
+    return 0
+
+
+def run_status(cfg: dict, *, as_json: bool = False, cfg_path: str | None = None) -> int:
+    state = _load_state(cfg)
+    tz = xc.get_tz(cfg)
+    last_ts = float(state.get("last_patrol_ts") or 0)
+    last_str = datetime.datetime.fromtimestamp(last_ts, tz).strftime("%Y-%m-%d %H:%M") if last_ts else "尚未运行"
+    info = {
+        "ok": True,
+        "config_path": str(xc.config_path(cfg_path)),
+        "patrol_enabled": xc.is_patrol_enabled(cfg),
+        "interval_minutes": (cfg.get("patrol") or {}).get("interval_minutes", 20),
+        "briefing_enabled": bool((cfg.get("patrol") or {}).get("briefing_enabled", True)),
+        "briefing_times": xc.get_briefing_times(cfg),
+        "quiet_hours": (cfg.get("patrol") or {}).get("quiet_hours") or cfg.get("quiet_hours"),
+        "in_quiet_hours_now": xc.in_quiet_hours(cfg),
+        "alert_levels": (cfg.get("patrol") or {}).get("alert_levels"),
+        "last_patrol": last_str,
+        "recent_briefings": state.get("briefings_sent") or {},
+        "recent_history": _recent_history(cfg, limit=5),
+        "mounted_skills": [s["name"] for s in xc.list_mounted_skills(cfg)],
+    }
+    if as_json:
+        print(json.dumps(info, ensure_ascii=False, indent=2))
+    else:
+        qh = info["quiet_hours"] or {}
+        lines = [
+            f"小r 巡检与简报状态（配置：{info['config_path']}）",
+            f"• 巡检总开关：{'开启' if info['patrol_enabled'] else '已关闭'}（间隔 {info['interval_minutes']} 分钟）",
+            f"• 定时简报：{'开启' if (info['patrol_enabled'] and info['briefing_enabled']) else '已关闭'} · 时段 {', '.join(info['briefing_times']) or '无'}",
+            f"• 免打扰时段：{qh.get('start', '00:00')}–{qh.get('end', '09:00')}（当前{'处于免打扰' if info['in_quiet_hours_now'] else '正常时段'}）",
+            f"• 上次巡检：{info['last_patrol']}",
+            f"• 已装配技能：{', '.join(info['mounted_skills']) or '无'}",
+        ]
+        if info["recent_history"]:
+            last = info["recent_history"][-1]
+            lines.append(f"• 最近记录：{last.get('ts', '')} [{last.get('kind', '')}] {last.get('title', '')}")
+        print("\n".join(lines))
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Xiaor configurable patrol & scheduled briefing")
+    ap.add_argument("mode", choices=["patrol", "check", "briefing", "status"])
+    ap.add_argument("--dry-run", "--dry", dest="dry", action="store_true", help="Dry run without mutating state or sending WeChat")
+    ap.add_argument("--if-due", action="store_true", help="Only execute if schedule interval/slot is due")
+    ap.add_argument("--force", action="store_true", help="Bypass interval/dedupe checks (still respects patrol.enabled=false)")
+    ap.add_argument("--slot", default=None, help="Explicit briefing slot HH:MM (for briefing preview/manual trigger)")
+    ap.add_argument("--no-llm", action="store_true", help="Force deterministic 0-token output")
+    ap.add_argument("--json", dest="as_json", action="store_true", help="Output JSON")
+    ap.add_argument("--config", default=None, help="Override path to xiaor.yaml")
+    args = ap.parse_args()
+
+    cfg = xc.load_config(args.config)
+    if args.mode == "status":
+        return run_status(cfg, as_json=args.as_json, cfg_path=args.config)
+
+    # Non-blocking flock to prevent overlapping patrol/briefing executions
+    lock_path = _state_dir(cfg) / f"patrol-{args.mode}.flock"
+    with lock_path.open("a") as lf:
+        if not args.dry:
+            try:
+                fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                print(f"[{args.mode}] another instance is running, skip")
+                return 0
+        if args.mode in ("patrol", "check"):
+            return run_patrol(cfg, dry=args.dry, if_due=args.if_due, force=args.force, no_llm=args.no_llm, as_json=args.as_json)
+        return run_briefing(cfg, dry=args.dry, if_due=args.if_due, force=args.force, slot=args.slot, no_llm=args.no_llm, as_json=args.as_json)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

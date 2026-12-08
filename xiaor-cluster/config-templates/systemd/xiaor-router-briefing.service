@@ -1,0 +1,9 @@
+[Unit]
+Description=Xiaor configurable scheduled briefing (controlled by xiaor.yaml patrol.briefing_times)
+
+[Service]
+Type=oneshot
+Environment=XIAOR_HOME=%h/.xiaor
+Environment=XIAOR_CONFIG=%h/.xiaor/router/xiaor.yaml
+ExecStart=/usr/bin/python3 ${XIAOR_HOME}/router/core/patrol.py briefing --if-due
+UMask=0077
