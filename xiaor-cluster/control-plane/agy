@@ -3,6 +3,19 @@
 export HTTPS_PROXY=http://127.0.0.1:7890 HTTP_PROXY=http://127.0.0.1:7890 https_proxy=http://127.0.0.1:7890 http_proxy=http://127.0.0.1:7890 ALL_PROXY=http://127.0.0.1:7890
 export NO_PROXY=127.0.0.1,localhost,100.64.0.0/10,192.168.0.0/16,10.0.0.0/8 no_proxy=127.0.0.1,localhost,100.64.0.0/10,192.168.0.0/16,10.0.0.0/8
 AGY_BIN="$HOME/opt/agy/agy"
+# 2026-12-09 合规兜底：若裸调用未显式指定 --settings，自动附带锁死 useG1Credits=false 的默认设置，防止误扣 AI Credits
+HAS_SETTINGS=0
+IS_META_CMD=0
+for a in "$@"; do
+  case "$a" in
+    --settings|--settings=*) HAS_SETTINGS=1 ;;
+    --version|-v|--help|-h|auth|login|logout) IS_META_CMD=1 ;;
+  esac
+done
+DEFAULT_SETTINGS="${XIAOR_HOME:-/data/agents}/agy-plan-settings.json"
+if [ "$HAS_SETTINGS" = 0 ] && [ "$IS_META_CMD" = 0 ] && [ -f "$DEFAULT_SETTINGS" ]; then
+  set -- --settings "$DEFAULT_SETTINGS" "$@"
+fi
 if [ "$(id -gn)" != codexnet ]; then
   if [ -n "$AGY_PROMPT_FILE" ] && [ -f "$AGY_PROMPT_FILE" ]; then
     CMD="exec $AGY_BIN -p \"\$(cat \"\$AGY_PROMPT_FILE\")\""

@@ -58,10 +58,33 @@ AGY_STATE = os.path.expanduser("~/.local/state/agy-task")
 AGY_LOCK = f"{AGY_STATE}/.lock"
 AGY_USAGE = f"{AGY_STATE}/usage.jsonl"
 AGY_COOLDOWN = f"{AGY_STATE}/cooldown.json"
-AGY_MAX_5H = int(os.environ.get("AGY_TASK_MAX_5H", "80"))
-AGY_MAX_DAY = int(os.environ.get("AGY_TASK_MAX_DAY", "300"))
+AGY_MAX_5H = int(os.environ.get("AGY_TASK_MAX_5H", "35"))
+AGY_MAX_DAY = int(os.environ.get("AGY_TASK_MAX_DAY", "120"))
+AGY_BATCH_PACING_SEC = float(os.environ.get("AGY_BATCH_PACING_SEC", "10"))
+AGY_LAST_BATCH_TS = f"{AGY_STATE}/.last-batch-ts"
 AGY_EXEC_TIMEOUT = int(os.environ.get("AGY_EXEC_TIMEOUT", "0"))  # 0 = 不限长思考总时长（传 --print-timeout 0s）
 AGY_RUNS_DIR = f"{AGY_STATE}/runs"
+
+
+def _agy_recent_consec_errors():
+    """统计最近后台 agy 连续 error 次数，用于防异常连打熔断。"""
+    n = 0
+    try:
+        lines = open(AGY_USAGE, encoding="utf-8").read().splitlines()[-20:]
+        for line in reversed(lines):
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if rec.get("lane") == "interactive" or rec.get("status") in ("cooldown", "rate_limited", "busy"):
+                continue
+            if rec.get("status") == "error":
+                n += 1
+            else:
+                break
+    except OSError:
+        pass
+    return n
 
 
 def _agy_open_run_log(target_name):
@@ -1150,7 +1173,11 @@ def cmd_send(args, fifo=None):
             throttle_msg = f"Gemini 处于冷却期至 {cd.get('until_str')}（{cd.get('reason','')[:120]}）"
         elif c5 >= AGY_MAX_5H or c24 >= AGY_MAX_DAY:
             throttle_st = "rate_limited"
-            throttle_msg = f"达到本地防失控配额上限：5h {c5}/{AGY_MAX_5H}，24h {c24}/{AGY_MAX_DAY}"
+            throttle_msg = f"达到本地合规配额上限：5h {c5}/{AGY_MAX_5H}，24h {c24}/{AGY_MAX_DAY}"
+        elif _agy_recent_consec_errors() >= 3:
+            cd_auto = _agy_set_cooldown(model, "连续 3 次异常，自动熔断冷却 30 分钟以保护账号")
+            throttle_st = "cooldown"
+            throttle_msg = f"后台 agy 连续异常触发保护熔断（至 {cd_auto.get('until_str')}）"
         if throttle_st:
             _agy_append_usage({"ts": time.time(), "name": f"agentctl:{name}", "tier": "exec",
                                "model": model, "status": throttle_st, "seconds": 0, "error": throttle_msg})
@@ -1162,6 +1189,19 @@ def cmd_send(args, fifo=None):
             else:
                 print(json.dumps({"event": "result", "result": {"status": "ERROR", "error": throttle_msg}}, ensure_ascii=False))
                 return 1
+        elif AGY_BATCH_PACING_SEC > 0:
+            try:
+                prev_ts = float(open(AGY_LAST_BATCH_TS, encoding="utf-8").read().strip())
+                wait_s = AGY_BATCH_PACING_SEC - (time.time() - prev_ts)
+                if 0 < wait_s <= AGY_BATCH_PACING_SEC:
+                    time.sleep(wait_s)
+            except (OSError, ValueError):
+                pass
+            try:
+                with open(AGY_LAST_BATCH_TS, "w", encoding="utf-8") as f:
+                    f.write(str(time.time()))
+            except OSError:
+                pass
 
     if kind == "claude":
         env["CLAUDE_CONFIG_DIR"] = cfg
@@ -1302,10 +1342,13 @@ def cmd_send(args, fifo=None):
 
     leaked = False      # 这一轮的文字里漏出了 <tool_calls>：网关没解析成真正的工具调用
     retries = 0
+    agy_out_tail = ""
     try:
         for line in p.stdout:
             sys.stdout.write(line)
             sys.stdout.flush()
+            if kind == "gemini":
+                agy_out_tail = (agy_out_tail + line)[-4000:]
             if agy_nd_fh is not None:
                 try:
                     agy_nd_fh.write(line if line.endswith("\n") else line + "\n")
@@ -1369,8 +1412,12 @@ def cmd_send(args, fifo=None):
         res_obj = agy_last_res or {}
         ok = (p.returncode == 0 and res_obj.get("status") == "SUCCESS")
         err_msg = str(res_obj.get("error") or err.strip()[-300:] or "")
-        if not ok and any(k in err_msg.lower() for k in ("resource_exhausted", "429", "quota reached", "rate limit")):
-            _agy_set_cooldown(model, err_msg)
+        low_all = (err_msg + "\n" + agy_out_tail).lower()
+        if not ok and any(k in low_all for k in (
+            "resource_exhausted", "429", "quota reached", "rate limit",
+            "too many requests", "temporarily blocked", "suspended", "verify your account",
+        )):
+            _agy_set_cooldown(model, err_msg or agy_out_tail[-240:])
             st = "cooldown"
         else:
             st = "ok" if ok else "error"

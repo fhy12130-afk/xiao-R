@@ -24,10 +24,12 @@ TIERS = {
     "fast": ("gemini-4-carbon-medium", 420),
     "deep": ("gemini-4-neon-high", 1200),
 }
-MAX_5H = int(os.environ.get("AGY_TASK_MAX_5H", "40"))
-MAX_DAY = int(os.environ.get("AGY_TASK_MAX_DAY", "150"))
+MAX_5H = int(os.environ.get("AGY_TASK_MAX_5H", "35"))
+MAX_DAY = int(os.environ.get("AGY_TASK_MAX_DAY", "120"))
 MAX_5H_INTERACTIVE = int(os.environ.get("AGY_TASK_MAX_5H_INTERACTIVE", "60"))
 MAX_DAY_INTERACTIVE = int(os.environ.get("AGY_TASK_MAX_DAY_INTERACTIVE", "240"))
+BATCH_PACING_SEC = float(os.environ.get("AGY_BATCH_PACING_SEC", "10"))
+LAST_BATCH_TS = f"{STATE}/.last-batch-ts"
 
 
 def lane_of(rec):
@@ -263,6 +265,21 @@ def main():
         append_usage({"ts": time.time(), "name": a.name, "lane": a.lane, "tier": a.tier, "model": model,
                       "status": "rate_limited", "seconds": 0, "error": res["error"]})
         return finish(res)
+
+    # 后台批量道：两次连续调用之间保持最小礼貌间隔（默认 10s），避免 cron 齐发紧贴刷请求
+    if a.lane == "batch" and BATCH_PACING_SEC > 0:
+        try:
+            prev_ts = float(open(LAST_BATCH_TS, encoding="utf-8").read().strip())
+            wait_s = BATCH_PACING_SEC - (time.time() - prev_ts)
+            if 0 < wait_s <= BATCH_PACING_SEC:
+                time.sleep(wait_s)
+        except (OSError, ValueError):
+            pass
+        try:
+            with open(LAST_BATCH_TS, "w", encoding="utf-8") as f:
+                f.write(str(time.time()))
+        except OSError:
+            pass
 
     if a.no_tools:
         prompt = "【重要约束：所需数据已完整附在下方，禁止调用任何终端命令（run_command/bash）或读写文件工具，请直接一次性给出最终答复。】\n\n" + prompt
@@ -535,7 +552,11 @@ def main():
 
     err_msg = (env or {}).get("error") or stderr.strip()[-400:]
     if not env or env.get("status") != "SUCCESS":
-        is_quota = any(k in (err_msg + stdout).lower() for k in ("resource_exhausted", "429", "quota reached", "rate limit"))
+        low_all = (err_msg + "\n" + stdout[-4000:]).lower()
+        is_quota = any(k in low_all for k in (
+            "resource_exhausted", "429", "quota reached", "rate limit",
+            "too many requests", "temporarily blocked", "suspended", "verify your account",
+        ))
         if is_quota:
             cd = set_cooldown(model, err_msg)
             status = "cooldown"
