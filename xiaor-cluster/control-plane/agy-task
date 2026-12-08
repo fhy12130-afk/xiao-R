@@ -28,7 +28,7 @@ MAX_5H = int(os.environ.get("AGY_TASK_MAX_5H", "35"))
 MAX_DAY = int(os.environ.get("AGY_TASK_MAX_DAY", "120"))
 MAX_5H_INTERACTIVE = int(os.environ.get("AGY_TASK_MAX_5H_INTERACTIVE", "60"))
 MAX_DAY_INTERACTIVE = int(os.environ.get("AGY_TASK_MAX_DAY_INTERACTIVE", "240"))
-BATCH_PACING_SEC = float(os.environ.get("AGY_BATCH_PACING_SEC", "10"))
+BATCH_PACING_SEC = float(os.environ.get("AGY_BATCH_PACING_SEC", "3"))
 LAST_BATCH_TS = f"{STATE}/.last-batch-ts"
 
 

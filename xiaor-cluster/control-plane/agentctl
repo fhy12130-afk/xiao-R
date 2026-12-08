@@ -60,7 +60,7 @@ AGY_USAGE = f"{AGY_STATE}/usage.jsonl"
 AGY_COOLDOWN = f"{AGY_STATE}/cooldown.json"
 AGY_MAX_5H = int(os.environ.get("AGY_TASK_MAX_5H", "35"))
 AGY_MAX_DAY = int(os.environ.get("AGY_TASK_MAX_DAY", "120"))
-AGY_BATCH_PACING_SEC = float(os.environ.get("AGY_BATCH_PACING_SEC", "10"))
+AGY_BATCH_PACING_SEC = float(os.environ.get("AGY_BATCH_PACING_SEC", "3"))
 AGY_LAST_BATCH_TS = f"{AGY_STATE}/.last-batch-ts"
 AGY_EXEC_TIMEOUT = int(os.environ.get("AGY_EXEC_TIMEOUT", "0"))  # 0 = 不限长思考总时长（传 --print-timeout 0s）
 AGY_RUNS_DIR = f"{AGY_STATE}/runs"
