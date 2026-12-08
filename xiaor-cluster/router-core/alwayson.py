@@ -755,8 +755,11 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
     read_only = (review is not None) or text.startswith("仅讨论方案与只读查询")
     lane = "batch" if long else "interactive"
     lock_wait = 900 if long else int(os.environ.get("ROUTER_GEMINI_LOCK_WAIT", "25"))
-    total_budget = 2000 if long else 240
-    hop_timeout = (1200, 600) if long else (120, 75)
+    # 2026-12-08 改为流式活性看门狗：只要流式仍在思考/调工具输出就不强杀；仅在静默卡死或死循环重复时中止。
+    # 微信通道 weclaw-router 上限 300s，故交互总天花板取 285s；后台长任务 long=True 不限总时长（-1），仅看静默 240s。
+    total_budget = 0 if long else 285
+    hop_timeout = (-1, -1) if long else (275, 180)
+    idle_to = 240 if long else 150
     allowed_names = {t["name"] for t in available_tools}
 
     ctx_pack = _compact_context_pack(c, workers_list)
@@ -810,11 +813,11 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
     # followed by 1 fast plain-text synthesis if read results still need summarizing.
     for hop in range(2):
         elapsed = time.time() - t_start
-        if hop > 0 and not long and (total_budget - elapsed) < 75:
+        if hop > 0 and not long and (total_budget - elapsed) < 40:
             break
         hop_model = primary_model if hop == 0 else followup_model
         step_to = hop_timeout[hop] if long else (
-            hop_timeout[0] if hop == 0 else min(hop_timeout[1], max(30, int(total_budget - elapsed - 45)))
+            hop_timeout[0] if hop == 0 else min(hop_timeout[1], max(35, int(total_budget - elapsed - 15)))
         )
         prior_block = ""
         if all_results:
@@ -843,6 +846,7 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
                 "--schema", sp,
                 "--lock-wait", str(lock_wait if (hop == 0 or long) else 15),
                 "--timeout", str(step_to),
+                "--idle-timeout", str(idle_to),
             ]
             if read_only:
                 cmd += ["--no-tools", "--cwd", td]
@@ -954,7 +958,7 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
             f"=== 用户本次消息 ===\n{user_turn}\n\n"
             f"=== 全部工具真实返回结果 ===\n{json.dumps(all_results, ensure_ascii=False, indent=2)[:20000]}\n"
         )
-        synth_to = 120 if long else min(65, max(25, int(total_budget - (time.time() - t_start))))
+        synth_to = -1 if long else min(120, max(45, int(total_budget - (time.time() - t_start))))
         with tempfile.TemporaryDirectory(prefix="rchat-fin-") as tdf:
             pf = subprocess.run(
                 [AGY_TASK, "--name", "router-chat-synth", "--lane", lane, "--model", followup_model,

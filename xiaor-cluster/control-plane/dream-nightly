@@ -299,14 +299,29 @@ def scan_stale_inventory():
 
 
 def collect_snapshot(housekeeping_summary):
+    confirmed_lines = []
+    try:
+        con = sqlite3.connect(ROUTER_DB)
+        for r in con.execute("SELECT id, subject, quote, recorded FROM confirmed_facts ORDER BY id DESC LIMIT 25").fetchall():
+            confirmed_lines.append(f"- #{r[0]} [{r[3]}] {r[1]}（原话：{(r[2] or '')[:120]}）")
+        con.close()
+    except Exception:
+        pass
+    confirmed_block = "\n".join(confirmed_lines) if confirmed_lines else "（无）"
+
     parts = [
         f"当前时间：{time.strftime('%Y-%m-%d %H:%M %Z')}",
         f"=== 今晨自动卫生清理实况 ===\n{housekeeping_summary}",
+        f"=== 主人已确认/已消账事实（confirmed_facts，归并 OPEN-DECISIONS 时必须剔除已消账旧项，严禁复活） ===\n{confirmed_block}",
         f"=== 潜在过时资产只读盘点 ===\n{scan_stale_inventory()}",
         "=== SUMMARY.md ===\n" + head_file(f"{BOARD}/SUMMARY.md", 120, 11000),
         "=== 原 OPEN-DECISIONS.md ===\n" + head_file(f"{BOARD}/OPEN-DECISIONS.md", 100, 7000),
     ]
-    for w in ("ml-train", "hpc-ops", "overseer"):
+    active_workers = sorted(
+        d for d in os.listdir(WORKERS_DIR)
+        if os.path.isfile(os.path.join(WORKERS_DIR, d, "worker.env"))
+    ) if os.path.isdir(WORKERS_DIR) else []
+    for w in active_workers:
         parts.append(f"=== board/{w}.md 末尾 45 行 ===\n" + tail_file(f"{BOARD}/{w}.md", 45, 7500))
     parts.append("=== ml-train gemini_health.md 前 45 行 ===\n" + head_file(f"{WORKERS_DIR}/ml-train/tree/results/gemini_health.md", 45, 4500))
 

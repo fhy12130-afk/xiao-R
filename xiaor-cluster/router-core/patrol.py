@@ -880,7 +880,19 @@ def _collect_briefing_snapshot(cfg: dict, slot: str) -> dict:
             live_json = json.loads(ls_p.read_text(encoding="utf-8"))
         except Exception:
             pass
-    open_dec = _head(board_dir / "OPEN-DECISIONS.md", 70, 3500)
+    def _mtime_label(path: Path) -> str:
+        try:
+            st = path.stat()
+            dt = datetime.datetime.fromtimestamp(st.st_mtime, tz)
+            age_h = (now_dt - dt).total_seconds() / 3600.0
+            stale_tag = f"，已 {age_h:.1f}h 未更新" if age_h >= 4.0 else ""
+            return f"{dt.strftime('%Y-%m-%d %H:%M')}{stale_tag}"
+        except OSError:
+            return "未知"
+
+    open_dec_path = board_dir / "OPEN-DECISIONS.md"
+    open_dec = _head(open_dec_path, 70, 3500)
+    open_dec_mtime = _mtime_label(open_dec_path)
 
     worker_infos = []
     if workers_dir.is_dir():
@@ -888,16 +900,33 @@ def _collect_briefing_snapshot(cfg: dict, slot: str) -> dict:
             if not entry.is_dir() or not (entry / "worker.env").is_file():
                 continue
             paused = (entry / "sched" / "PAUSE").is_file()
-            tail_txt = _tail(board_dir / f"{entry.name}.md", 8, 1600)
-            worker_infos.append({"name": entry.name, "paused": paused, "board_tail": tail_txt})
+            bpath = board_dir / f"{entry.name}.md"
+            tail_txt = _tail(bpath, 8, 1600)
+            worker_infos.append({
+                "name": entry.name,
+                "paused": paused,
+                "board_mtime": _mtime_label(bpath),
+                "board_tail": tail_txt,
+            })
 
     timers = []
+    confirmed_facts = []
     db_path = _state_dir(cfg) / "router.sqlite"
     if db_path.is_file():
         try:
             import alwayson
             con = sqlite3.connect(str(db_path))
             timers = alwayson.list_timers(con)[:8]
+            try:
+                rows = con.execute(
+                    "SELECT id, subject, quote, recorded FROM confirmed_facts ORDER BY id DESC LIMIT 20"
+                ).fetchall()
+                for r in rows:
+                    confirmed_facts.append({
+                        "id": r[0], "subject": r[1], "quote": (r[2] or "")[:160], "recorded": r[3]
+                    })
+            except sqlite3.Error:
+                pass
             con.close()
         except Exception:
             pass
@@ -920,6 +949,8 @@ def _collect_briefing_snapshot(cfg: dict, slot: str) -> dict:
         "live_md": live_md,
         "live_json": live_json,
         "open_decisions": open_dec,
+        "open_decisions_mtime": open_dec_mtime,
+        "confirmed_facts": confirmed_facts,
         "workers": worker_infos,
         "timers": timers,
         "pending_reviews": reviews,
@@ -1086,9 +1117,11 @@ def run_briefing(cfg: dict, *, dry: bool = False, if_due: bool = False, force: b
         snap_text = "\n\n".join([
             f"当前时间：{snap['now_str']}（简报时段：{slot} · {slot_label}）",
             f"=== LIVE-STATE.md ===\n{snap['live_md']}",
-            f"=== OPEN-DECISIONS.md ===\n{snap['open_decisions']}",
+            f"=== 主人已确认/已消账事实（confirmed_facts，优先级高于旧看板与旧待决；已结案项严禁再催） ===\n"
+            + (json.dumps(snap.get("confirmed_facts") or [], ensure_ascii=False)[:2200] if snap.get("confirmed_facts") else "(无)"),
+            f"=== OPEN-DECISIONS.md（文件更新时间：{snap.get('open_decisions_mtime', '未知')}） ===\n{snap['open_decisions']}",
             f"=== 活跃 Worker 现状 ===\n" + "\n".join(
-                f"[{w['name']} · {'PAUSE已暂停' if w['paused'] else '运行中'}]\n{w['board_tail'][:900]}"
+                f"[{w['name']} · {'PAUSE已暂停' if w['paused'] else '运行中'} · 看板更新 {w.get('board_mtime', '未知')}]\n{w['board_tail'][:900]}"
                 for w in snap["workers"]
             ),
             f"=== 待拍板复核 ===\n{json.dumps(snap['pending_reviews'], ensure_ascii=False)[:1500]}",
@@ -1098,7 +1131,7 @@ def run_briefing(cfg: dict, *, dry: bool = False, if_due: bool = False, force: b
         ])
         prompt = (
             f"{persona.strip()}\n\n"
-            f"请基于下面真实快照，为主人写一份 {slot} {slot_label}（严禁编造任何数字、不碰超算）：\n"
+            f"请基于下面真实快照，为主人写一份 {slot} {slot_label}（严禁编造任何数字、不碰超算；凡 confirmed_facts 已确认结案/消账的事项严禁再提；超过 6 小时未更新的旧看板或旧待决必须标明记录时间如‘凌晨记录，可能已变化’，绝不冒充此刻最新状态）：\n"
             f"1. wechat_text：温柔清爽的小r 口语，纯文本自然分段（绝不用 **、#、Markdown 表格或后台黑话），总长度严格 ≤ {max_b} UTF-8 字节；"
             "讲清最要紧的现状（有没有卡空浪费）、各生产线简况、待主人拍板事项（涉及 ml-train 带 Idea 编号+白话），最后贴合时段温和收尾。\n"
             "2. summary_md：完整结构化 Markdown 版《全集群简报》，保留 7 节（一句话现状、各 worker、算力/存储、24h 花费与用量、巡检健康、待主人决定、本轮动作）。\n"

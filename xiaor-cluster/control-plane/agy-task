@@ -11,7 +11,7 @@ research-audit、audit-gemini、router 502 兜底）统一走本入口调用官�
   4. 防死循环本地硬上限（默认 5h≤40、24h≤150）+ 遇到 429 自动解析冷却时间并静默退让。
   5. 每次调用记入 ~/.local/state/agy-task/usage.jsonl，供 --status 和 overseer usage.py 审计。
 """
-import argparse, fcntl, json, os, re, signal, subprocess, sys, time
+import argparse, collections, fcntl, json, os, re, select, signal, subprocess, sys, time
 
 AGY = os.path.expanduser("~/opt/bin/agy")
 STATE = os.path.expanduser("~/.local/state/agy-task")
@@ -135,7 +135,9 @@ def main():
     ap.add_argument("--add-dir", action="append", default=[], help="额外授权只读目录，可重复")
     ap.add_argument("--schema", default="", help="JSON Schema 文件路径（强制结构化输出）")
     ap.add_argument("--prompt-file", default="", help="提示词文件（不传则从 stdin 读取）")
-    ap.add_argument("--timeout", type=int, default=0, help="超时秒数（0 用分级默认）")
+    ap.add_argument("--timeout", type=int, default=0, help="总时长上限秒数（-1=不限总时长仅按流式活性监测；0=用分级默认）")
+    ap.add_argument("--idle-timeout", type=int, default=150, help="流式静默卡死阈值秒数（期间无新事件则判定卡死；0=关闭）")
+    ap.add_argument("--max-repeat", type=int, default=5, help="连续相同工具调用死循环判定次数（0=关闭）")
     ap.add_argument("--out", default="", help="将结果 JSON 写入文件")
     ap.add_argument("--raw-log", default="", help="保存 agy 原始 stdout/stderr")
     ap.add_argument("--no-tools", action="store_true", help="提示模型所有数据已给出，禁止调用任何工具/bash")
@@ -164,7 +166,12 @@ def main():
 
     default_model, default_timeout = TIERS[a.tier]
     model = a.model or default_model
-    timeout = a.timeout if a.timeout > 0 else default_timeout
+    if a.timeout < 0:
+        timeout = 0  # 不设总时长硬限，仅靠流式静默与防重复看门狗守护
+    elif a.timeout > 0:
+        timeout = a.timeout
+    else:
+        timeout = default_timeout
 
     def finish(res):
         if a.out:
@@ -218,51 +225,193 @@ def main():
     if a.exec_settings:
         # 可执行模式：不套只读沙箱，权限完全由会话级 settings 的 allow/deny 决定（deny 优先级最高）
         cmd = [AGY, "--settings", os.path.abspath(a.exec_settings), "--model", model,
-               "--output-format", "json", "--print-timeout", f"{max(30, timeout - 20)}s"]
+               "--output-format", "stream-json", "--print-timeout", "0s"]
     else:
         # 只读模式也显式带会话级设置：固定 useG1Credits=false，不依赖全局 settings.json（agy 自己改写时会丢字段）
         cmd = [AGY, "--settings", "/data/agents/agy-plan-settings.json", "--mode", "plan", "--sandbox", "--model", model,
-               "--output-format", "json", "--print-timeout", f"{max(30, timeout - 20)}s"]
+               "--output-format", "stream-json", "--print-timeout", "0s"]
     if a.schema:
         cmd += ["--json-schema", os.path.abspath(a.schema)]
     for d in a.add_dir:
         if d and os.path.isdir(d):
             cmd += ["--add-dir", os.path.abspath(d)]
 
+    def _kill_proc(proc):
+        if proc and proc.poll() is None:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            except OSError:
+                pass
+            time.sleep(1.5)
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except OSError:
+                pass
+
+    def _has_text_loop(buf: str) -> bool:
+        if len(buf) < 400:
+            return False
+        tail = buf[-1600:]
+        # 检测 >=40 字符片段连续重复 >=8 次
+        return bool(re.search(r"(.{40,120}?)\1{7,}", tail, re.S))
+
     cwd = os.path.abspath(a.cwd) if os.path.isdir(a.cwd) else "/tmp"
     t0 = time.time()
+    last_activity = t0
+    idle_limit = max(0, int(a.idle_timeout))
+    max_repeat = max(0, int(a.max_repeat))
+    raw_lines = []
+    stderr_chunks = []
+    result_env = None
+    abort_status = ""
+    abort_reason = ""
+    recent_tools = collections.deque(maxlen=max(8, max_repeat + 2))
+    consec_tool_err = 0
+    tool_total = 0
+    text_acc = ""
+
+    proc = None
     try:
-        proc = None
+        proc = subprocess.Popen(
+            cmd, cwd=cwd, env=env_run, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, bufsize=1, start_new_session=True,
+        )
+        os.set_blocking(proc.stdout.fileno(), False)
+        os.set_blocking(proc.stderr.fileno(), False)
+        out_buf = ""
+        err_buf = ""
+        out_eof = False
+        err_eof = False
+
+        while not (out_eof and err_eof and proc.poll() is not None):
+            rlist = []
+            if not out_eof:
+                rlist.append(proc.stdout)
+            if not err_eof:
+                rlist.append(proc.stderr)
+            if rlist:
+                ready, _, _ = select.select(rlist, [], [], 1.0)
+            else:
+                ready = []
+                time.sleep(0.1)
+
+            now = time.time()
+            for stream in ready:
+                try:
+                    chunk = stream.read(65536)
+                except BlockingIOError:
+                    chunk = ""
+                if stream is proc.stdout:
+                    if chunk == "":
+                        out_eof = True
+                    else:
+                        last_activity = now
+                        out_buf += chunk
+                        while "\n" in out_buf:
+                            line, out_buf = out_buf.split("\n", 1)
+                            s = line.strip()
+                            if not s:
+                                continue
+                            raw_lines.append(s)
+                            try:
+                                ev = json.loads(s)
+                            except ValueError:
+                                continue
+                            if isinstance(ev, dict):
+                                etype = ev.get("event")
+                                if etype == "result" and isinstance(ev.get("result"), dict):
+                                    result_env = ev["result"]
+                                elif etype == "step_update" and isinstance(ev.get("step_update"), dict):
+                                    su = ev["step_update"]
+                                    st = su.get("step_type")
+                                    state = su.get("state")
+                                    if st == "tool":
+                                        if state == "ACTIVE":
+                                            tool_total += 1
+                                            tinfo = su.get("tool_info") or {}
+                                            sig = json.dumps(
+                                                [su.get("tool_name") or tinfo.get("name") or "", tinfo.get("parameters") or {}],
+                                                ensure_ascii=False, sort_keys=True,
+                                            )
+                                            recent_tools.append(sig)
+                                            if max_repeat and len(recent_tools) >= max_repeat and len(set(list(recent_tools)[-max_repeat:])) == 1:
+                                                abort_status = "loop"
+                                                abort_reason = f"检测到连续 {max_repeat} 次相同工具调用死循环（{su.get('tool_name', '?')}）"
+                                                break
+                                            if tool_total > 60:
+                                                abort_status = "loop"
+                                                abort_reason = f"单回合工具调用超限（{tool_total} 次），疑似死循环"
+                                                break
+                                        elif state == "ERROR":
+                                            consec_tool_err += 1
+                                            if consec_tool_err >= 6:
+                                                abort_status = "loop"
+                                                abort_reason = f"工具连续报错 {consec_tool_err} 次，自动中止"
+                                                break
+                                        elif state == "DONE":
+                                            consec_tool_err = 0
+                                    elif st == "agent_response":
+                                        delta = su.get("text_delta") or ""
+                                        if delta:
+                                            text_acc = (text_acc + delta)[-4000:]
+                                            if _has_text_loop(text_acc):
+                                                abort_status = "loop"
+                                                abort_reason = "检测到输出陷入重复文本死循环，自动中止"
+                                                break
+                else:
+                    if chunk == "":
+                        err_eof = True
+                    else:
+                        err_buf += chunk
+                        stderr_chunks.append(chunk)
+
+            if abort_status:
+                _kill_proc(proc)
+                break
+            if idle_limit and (now - last_activity) > idle_limit:
+                abort_status = "timeout"
+                abort_reason = f"流式静默卡死超过 {idle_limit}s（总耗时 {round(now - t0, 1)}s）"
+                _kill_proc(proc)
+                break
+            if timeout and (now - t0) > timeout:
+                abort_status = "timeout"
+                abort_reason = f"超过总时长上限 {timeout}s"
+                _kill_proc(proc)
+                break
+
+        if out_buf.strip():
+            raw_lines.append(out_buf.strip())
+            try:
+                ev = json.loads(out_buf.strip())
+                if isinstance(ev, dict) and ev.get("event") == "result" and isinstance(ev.get("result"), dict):
+                    result_env = ev["result"]
+            except ValueError:
+                pass
+        if proc.poll() is None:
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                _kill_proc(proc)
+    finally:
         try:
-            proc = subprocess.Popen(cmd, cwd=cwd, env=env_run, stdin=subprocess.DEVNULL,
-                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                    text=True, start_new_session=True)
-            stdout, stderr = proc.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            if proc and proc.poll() is None:
-                try:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-                except OSError:
-                    pass
-                time.sleep(2)
-                try:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                except OSError:
-                    pass
-                try:
-                    proc.communicate(timeout=5)
-                except Exception:
-                    pass
-            raise
-        finally:
-            try: os.remove(pfile)
-            except OSError: pass
-    except subprocess.TimeoutExpired as exc:
+            os.remove(pfile)
+        except OSError:
+            pass
+
+    stdout = "\n".join(raw_lines)
+    stderr = "".join(stderr_chunks)
+    if abort_status:
         sec = round(time.time() - t0, 1)
-        res = {"ok": False, "status": "timeout", "model": model, "seconds": sec,
-               "error": f"超时 {timeout}s"}
+        if a.raw_log:
+            try:
+                with open(a.raw_log, "w", encoding="utf-8") as f:
+                    f.write(stdout[-200000:] + "\n--- stderr ---\n" + stderr[-20000:])
+            except OSError:
+                pass
+        res = {"ok": False, "status": abort_status, "model": model, "seconds": sec, "error": abort_reason}
         append_usage({"ts": time.time(), "name": a.name, "lane": a.lane, "tier": a.tier, "model": model,
-                      "status": "timeout", "seconds": sec, "error": res["error"]})
+                      "status": abort_status, "seconds": sec, "error": abort_reason})
         return finish(res)
 
     sec = round(time.time() - t0, 1)
@@ -273,13 +422,19 @@ def main():
         except OSError:
             pass
 
-    env = None
-    for line in reversed(stdout.strip().splitlines()):
-        try:
-            env = json.loads(line)
-            break
-        except ValueError:
-            continue
+    env = result_env
+    if env is None:
+        for line in reversed(stdout.strip().splitlines()):
+            try:
+                cand = json.loads(line)
+                if isinstance(cand, dict) and cand.get("event") == "result" and isinstance(cand.get("result"), dict):
+                    env = cand["result"]
+                    break
+                if isinstance(cand, dict) and "status" in cand:
+                    env = cand
+                    break
+            except ValueError:
+                continue
 
     err_msg = (env or {}).get("error") or stderr.strip()[-400:]
     if not env or env.get("status") != "SUCCESS":

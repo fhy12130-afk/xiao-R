@@ -712,7 +712,7 @@ def ask(c, sid, text, origin, *, review=None, long=False):
             )
         except Exception as _gem_exc:
             print(f"[router] gemini primary fallback->claude: {type(_gem_exc).__name__}: {str(_gem_exc)[:160]}", file=sys.stderr, flush=True)
-            if not long and time.time() - _ask_t0 > 100:
+            if not long and time.time() - _ask_t0 > 255:
                 reply = "主人，我这边刚才卡住了没想完，稍等一会儿再发我一次，或者换个说法问我。"
                 c.executemany("insert into turns(sid,role,text) values(?,?,?)", [(sid, "user", text), (sid, "assistant", reply)])
                 c.commit()
