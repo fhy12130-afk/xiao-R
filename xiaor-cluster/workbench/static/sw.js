@@ -1,5 +1,5 @@
 /* 小r 集群工作台 Service Worker — 网络优先静态缓存 + API/SSE/反代直通网络 */
-const CACHE_NAME = 'xiaor-workbench-v3';
+const CACHE_NAME = 'xiaor-workbench-v4';
 
 const SHELL_ASSETS = [
   '/',
@@ -9,10 +9,10 @@ const SHELL_ASSETS = [
   '/css/layout.css',
   '/css/components.css',
   '/vendor/marked.min.js',
-  '/icons/avatar-64.png',
-  '/icons/favicon-32.png',
-  '/icons/icon-192.png',
-  '/icons/apple-touch-icon.png',
+  '/icons/avatar-64.png?v=20261209',
+  '/icons/favicon-32.png?v=20261209',
+  '/icons/icon-192.png?v=20261209',
+  '/icons/apple-touch-icon.png?v=20261209',
   '/js/app.js',
   '/js/api.js',
   '/js/state.js',

@@ -1841,3 +1841,13 @@
   border: 1px solid var(--border-subtle);
   margin: 6px 0;
 }
+
+@keyframes cardFlash {
+  0%   { box-shadow: 0 0 0 0 rgba(79, 70, 229, 0.45); border-color: var(--accent); }
+  50%  { box-shadow: 0 0 0 6px rgba(79, 70, 229, 0.16); border-color: var(--accent); }
+  100% { box-shadow: 0 0 0 0 rgba(79, 70, 229, 0); }
+}
+
+.card-flash {
+  animation: cardFlash 1.3s ease-out;
+}

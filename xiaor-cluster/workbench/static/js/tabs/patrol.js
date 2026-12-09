@@ -1,5 +1,6 @@
 import { api } from '../api.js';
 import { icon } from '../icons.js';
+import { navigateTo, state } from '../state.js';
 import { esc, formatRelativeTime, renderMarkdown, showToast, openModal } from '../utils.js';
 
 let container = null;
@@ -11,6 +12,7 @@ const pState = {
   timers: [],
   timerFilter: 'open', // 'open' | 'all'
   history: [],
+  decisions: null,
   saving: false,
   runningMode: null,
   beszelInline: false,
@@ -49,6 +51,59 @@ function historyKindLabel(k) {
     digest: ['每日摘要', ''],
   };
   return map[k] || [k || '事件', ''];
+}
+
+function renderPatrolDecisionsCard() {
+  const od = pState.decisions || {};
+  const items = od.items || [];
+  const reviews = od.pending_reviews || [];
+  const total = items.length + reviews.length;
+  const cleanMd = (s) => String(s || '').replace(/`/g, '').replace(/\*\*/g, '');
+
+  let body = '';
+  if (!total) {
+    body = `
+      <div class="empty-state" style="padding:20px 12px">
+        <div class="empty-state-title">当前没有待拍板事项</div>
+        <div class="empty-state-desc">OPEN-DECISIONS 与复核门控均已清零</div>
+      </div>`;
+  } else {
+    body = `<div class="feed-list">
+      ${items.map((it, idx) => `
+        <div class="feed-item clickable" data-pt-decision-idx="${idx}">
+          <div class="feed-item-main">
+            <div class="feed-item-title">${esc(cleanMd(it.title || `待决事项 #${it.index || idx + 1}`))}</div>
+            <div class="feed-item-desc">${esc(cleanMd(it.question || it.options || ''))}</div>
+          </div>
+          <div style="display:flex;flex-direction:column;align-items:flex-end;gap:4px;flex-shrink:0">
+            ${it.source ? `<span class="pill accent" style="max-width:160px;overflow:hidden;text-overflow:ellipsis">${esc(cleanMd(it.source))}</span>` : ''}
+            ${it.age ? `<span style="font-size:11px;color:var(--text-tertiary)">${esc(it.age)}</span>` : ''}
+          </div>
+        </div>
+      `).join('')}
+      ${reviews.map((rv) => `
+        <div class="feed-item clickable" data-pt-review-chat="1">
+          <div class="feed-item-main">
+            <div class="feed-item-title">${esc(rv.title || rv.id || '待审 Gate')}</div>
+            <div class="feed-item-desc">门控 ${esc(rv.gate || '-')} · 状态 ${esc(rv.status || 'pending')}</div>
+          </div>
+          <span class="pill amber">待审批</span>
+        </div>
+      `).join('')}
+    </div>`;
+  }
+
+  return `
+    <div class="card">
+      <div class="card-header">
+        <div class="card-title">
+          ${icon('listChecks', 16)} 待拍板事项与审批门控 ${total ? `<span class="pill amber">${total} 项待定</span>` : '<span class="pill green">已清零</span>'}
+          ${od.updated_at ? `<span style="font-size:11px;font-weight:400;color:var(--text-tertiary)">更新：${formatRelativeTime(od.updated_at)}</span>` : ''}
+        </div>
+        ${od.raw_md ? `<button type="button" class="btn btn-ghost btn-xs" id="pt-decisions-raw">查看原文 ${icon('chevronRight', 13)}</button>` : ''}
+      </div>
+      ${body}
+    </div>`;
 }
 
 function render() {
@@ -110,6 +165,9 @@ function render() {
             <span class="switch-track"></span>
           </label>
         </div>
+
+        <!-- Pending Decisions & Approval Gate -->
+        ${renderPatrolDecisionsCard()}
 
         <!-- Middle 2 columns: Patrol Schedule Config + Xiaor Alarms -->
         <div class="grid-2">
@@ -333,6 +391,45 @@ function bindEvents() {
     });
   });
 
+  container.querySelector('#pt-decisions-raw')?.addEventListener('click', () => {
+    openModal({
+      title: 'OPEN-DECISIONS.md 原文',
+      hideFooter: true,
+      bodyHtml: `<div class="md-body">${renderMarkdown(pState.decisions?.raw_md || '（空）')}</div>`,
+    });
+  });
+
+  container.querySelectorAll('[data-pt-decision-idx]').forEach((el) => {
+    el.addEventListener('click', () => {
+      const idx = Number(el.getAttribute('data-pt-decision-idx'));
+      const item = pState.decisions?.items?.[idx];
+      if (!item) return;
+      const cleanTitle = String(item.title || '待拍板事项').replace(/`/g, '').replace(/\*\*/g, '').trim();
+      openModal({
+        title: cleanTitle,
+        confirmText: '去和小r 拍板',
+        bodyHtml: `
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            ${item.source ? `<span class="pill accent">来源：${esc(String(item.source).replace(/`/g, ''))}</span>` : ''}
+            ${item.age ? `<span class="pill">等待：${esc(item.age)}</span>` : ''}
+          </div>
+          ${item.question ? `<div class="form-field"><div class="form-label">待决问题</div><div class="md-body" style="font-size:13px">${renderMarkdown(item.question)}</div></div>` : ''}
+          ${item.options ? `<div class="form-field"><div class="form-label">建议选项</div><div class="md-body" style="font-size:13px;color:var(--text-secondary)">${renderMarkdown(item.options)}</div></div>` : ''}
+        `,
+        onConfirm: () => {
+          navigateTo('chat', {
+            chatTarget: 'router',
+            chatDraft: `关于待拍板第 ${item.index || idx + 1} 项「${cleanTitle}」，我的决定是：`,
+          });
+        },
+      });
+    });
+  });
+
+  container.querySelectorAll('[data-pt-review-chat]').forEach((el) => {
+    el.addEventListener('click', () => navigateTo('chat', { chatTarget: 'router', chatDraft: '/reviews' }));
+  });
+
   // Beszel
   container.querySelector('#pt-toggle-beszel-embed')?.addEventListener('change', (e) => {
     pState.beszelInline = e.target.checked;
@@ -472,15 +569,19 @@ async function loadHistory() {
 
 async function loadAll() {
   try {
-    const [cfg, tm, hist] = await Promise.all([
+    const [cfg, tm, hist, ov] = await Promise.all([
       api.getPatrolConfig(),
       api.getPatrolTimers(pState.timerFilter).catch(() => ({ timers: [] })),
       api.getPatrolHistory(30).catch(() => ({ items: [] })),
+      api.getOverview(false).catch(() => state.overview || null),
     ]);
     pState.config = cfg;
     cloneConfigToDraft(cfg);
     pState.timers = tm.timers || [];
     pState.history = hist.items || [];
+    if (ov?.open_decisions) {
+      pState.decisions = ov.open_decisions;
+    }
   } catch (err) {
     showToast(`加载巡检中心失败：${err.message}`, 'error');
     if (!pState.draftPatrol) cloneConfigToDraft({});

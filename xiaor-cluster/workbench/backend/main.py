@@ -111,7 +111,7 @@ def _serve_static_file(rel_path: str):
 
     if candidate.is_file():
         headers = {}
-        if candidate.name in ("sw.js", "manifest.webmanifest", "index.html"):
+        if candidate.name in ("sw.js", "manifest.webmanifest", "index.html") or candidate.suffix.lower() in (".js", ".css", ".png", ".svg", ".ico", ".json"):
             headers["Cache-Control"] = "no-cache"
         return FileResponse(candidate, headers=headers)
 

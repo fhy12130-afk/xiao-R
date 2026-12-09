@@ -155,6 +155,7 @@ def _read_open_decisions(live_state: dict[str, Any]) -> dict[str, Any]:
     return {
         "available": True,
         "count": len(items),
+        "updated_at": path.stat().st_mtime,
         "items": items,
         "pending_reviews": pending_reviews,
         "raw_md": raw,

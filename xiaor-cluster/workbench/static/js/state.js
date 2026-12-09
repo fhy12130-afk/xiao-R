@@ -12,6 +12,7 @@ export const state = {
   targets: [],
   pendingMailUrl: null,
   pendingChatTarget: null,
+  pendingChatDraft: null,
   pendingMemoryFile: null,
   pendingMemoryView: null, // 'files' | 'conflicts'
 };
@@ -38,6 +39,7 @@ export function on(topic, fn) {
 export function navigateTo(tab, opts = {}) {
   if (opts.mailUrl) state.pendingMailUrl = opts.mailUrl;
   if (opts.chatTarget) state.pendingChatTarget = opts.chatTarget;
+  if (opts.chatDraft) state.pendingChatDraft = opts.chatDraft;
   if (opts.memoryFile) state.pendingMemoryFile = opts.memoryFile;
   if (opts.memoryView) state.pendingMemoryView = opts.memoryView;
   emit('navigate', { tab, opts });

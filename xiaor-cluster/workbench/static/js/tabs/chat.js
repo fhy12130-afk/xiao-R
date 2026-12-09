@@ -534,7 +534,7 @@ function renderChatHeader() {
         <button type="button" class="btn btn-xs" id="mob-btn-sessions">会话</button>
       </div>
       <div class="agent-avatar" style="width:26px;height:26px;border-radius:7px;font-size:11px">
-        ${chatState.currentTarget === 'router' ? '<img src="/icons/avatar-64.png" alt="小r" />' : esc(chatState.currentTarget.slice(0, 2).toUpperCase())}
+        ${chatState.currentTarget === 'router' ? '<img src="/icons/avatar-64.png?v=20261209" alt="小r" />' : esc(chatState.currentTarget.slice(0, 2).toUpperCase())}
       </div>
       <div style="min-width:0">
         <div style="display:flex;align-items:center;gap:6px">
@@ -611,7 +611,7 @@ function renderStream(autoScroll = true) {
     inner.innerHTML = `
       <div class="empty-state" style="padding:64px 20px">
         <div class="agent-avatar" style="width:52px;height:52px;border-radius:14px;font-size:18px">
-          ${chatState.currentTarget === 'router' ? '<img src="/icons/avatar-64.png" alt="小r" />' : esc(chatState.currentTarget.slice(0, 2).toUpperCase())}
+          ${chatState.currentTarget === 'router' ? '<img src="/icons/avatar-64.png?v=20261209" alt="小r" />' : esc(chatState.currentTarget.slice(0, 2).toUpperCase())}
         </div>
         <div class="empty-state-title">${esc(targetDisplayName(chatState.currentTarget))}</div>
         <div class="empty-state-desc">
@@ -623,7 +623,7 @@ function renderStream(autoScroll = true) {
   }
 
   const avatarHtml = chatState.currentTarget === 'router'
-    ? '<img class="msg-assistant-avatar" src="/icons/avatar-64.png" alt="小r" />'
+    ? '<img class="msg-assistant-avatar" src="/icons/avatar-64.png?v=20261209" alt="小r" />'
     : `<span class="msg-assistant-avatar">${esc(chatState.currentTarget.slice(0, 2).toUpperCase())}</span>`;
 
   const renderRow = (m, finished = true) => {
@@ -1302,6 +1302,18 @@ export async function onActivateChat() {
     await selectTarget(desired);
   } else if (!chatState.sessions.length && chatState.targets.length) {
     await selectTarget(chatState.currentTarget);
+  }
+
+  if (state.pendingChatDraft) {
+    const draft = state.pendingChatDraft;
+    state.pendingChatDraft = null;
+    const inp = container?.querySelector('#chat-input');
+    if (inp) {
+      inp.value = draft;
+      inp.focus();
+      inp.setSelectionRange(draft.length, draft.length);
+      autoResizeTextarea(inp);
+    }
   }
 
   if (!pollTimer) {

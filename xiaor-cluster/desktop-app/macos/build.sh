@@ -33,9 +33,10 @@ swiftc -O \
 # Resolve app icon (.icns)
 if [[ -z "$ICON_SRC" ]]; then
   for cand in \
+    "${SCRIPT_DIR}/Router.icns" \
+    "${SCRIPT_DIR}/../tauri/src-tauri/icons/icon.icns" \
     "/Applications/Router.app/Contents/Resources/Router.icns" \
-    "/Applications/Router-Legacy.app/Contents/Resources/Router.icns" \
-    "${SCRIPT_DIR}/Router.icns"; do
+    "/Applications/Router-Legacy.app/Contents/Resources/Router.icns"; do
     if [[ -f "$cand" ]]; then
       ICON_SRC="$cand"
       break

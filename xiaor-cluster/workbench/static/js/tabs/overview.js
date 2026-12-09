@@ -170,7 +170,7 @@ function renderAgentsSection(d) {
       <div class="card card-interactive agent-card">
         <div class="agent-card-head">
           <div class="agent-avatar">
-            ${isXiaor ? '<img src="/icons/avatar-64.png" alt="小r" />' : esc(initials)}
+            ${isXiaor ? '<img src="/icons/avatar-64.png?v=20261209" alt="小r" />' : esc(initials)}
           </div>
           <div class="agent-info">
             <div class="agent-name">
@@ -204,7 +204,7 @@ function renderAgentsSection(d) {
       <div class="card card-interactive agent-card">
         <div class="agent-card-head">
           <div class="agent-avatar">
-            ${isXiaor ? '<img src="/icons/avatar-64.png" alt="小r" />' : esc(t.name.slice(0, 2).toUpperCase())}
+            ${isXiaor ? '<img src="/icons/avatar-64.png?v=20261209" alt="小r" />' : esc(t.name.slice(0, 2).toUpperCase())}
           </div>
           <div class="agent-info">
             <div class="agent-name">
@@ -285,9 +285,12 @@ function renderDecisionsCard(d) {
   }
 
   return `
-    <div class="card">
+    <div class="card" id="ov-decisions-card">
       <div class="card-header">
-        <div class="card-title">${icon('listChecks', 16)} 待拍板事项清单 ${total ? `<span class="pill amber">${total}</span>` : ''}</div>
+        <div class="card-title">
+          ${icon('listChecks', 16)} 待拍板事项清单 ${total ? `<span class="pill amber">${total}</span>` : ''}
+          ${d.open_decisions?.updated_at ? `<span style="font-size:11px;font-weight:400;color:var(--text-tertiary)">更新：${formatRelativeTime(d.open_decisions.updated_at)}</span>` : ''}
+        </div>
         ${d.open_decisions?.raw_md ? `<button class="btn btn-ghost btn-xs" id="ov-open-decisions-raw">查看原文 ${icon('chevronRight', 13)}</button>` : ''}
       </div>
       ${body}
@@ -458,7 +461,7 @@ function render() {
             </div>
           </div>
 
-          <div class="card card-interactive kpi-card" data-jump-tab="patrol" style="cursor:pointer">
+          <div class="card card-interactive kpi-card" id="ov-kpi-decisions" style="cursor:pointer">
             <div class="kpi-top">
               <span>待拍板事项</span>
               ${decisionsCount > 0 ? `<span class="pill amber">${decisionsCount} 项待定</span>` : '<span class="pill green">已清零</span>'}
@@ -466,7 +469,7 @@ function render() {
             <div class="kpi-val">${decisionsCount}</div>
             <div class="kpi-sub">
               <span>OPEN-DECISIONS &amp; 审批门控</span>
-              <span>巡检中心 →</span>
+              <span>查看清单 ↓</span>
             </div>
           </div>
         </div>
@@ -550,6 +553,18 @@ function bindEvents() {
     });
   });
 
+  container.querySelector('#ov-kpi-decisions')?.addEventListener('click', () => {
+    const target = container.querySelector('#ov-decisions-card');
+    if (target) {
+      target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      target.classList.remove('card-flash');
+      void target.offsetWidth;
+      target.classList.add('card-flash');
+    } else {
+      navigateTo('patrol');
+    }
+  });
+
   container.querySelectorAll('[data-jump-tab]').forEach((el) => {
     el.addEventListener('click', () => navigateTo(el.getAttribute('data-jump-tab')));
   });
@@ -559,8 +574,9 @@ function bindEvents() {
       const idx = Number(el.getAttribute('data-decision-idx'));
       const item = data?.open_decisions?.items?.[idx];
       if (!item) return;
+      const cleanTitle = String(item.title || '待拍板事项').replace(/`/g, '').replace(/\*\*/g, '').trim();
       openModal({
-        title: String(item.title || '待拍板事项详情').replace(/`/g, ''),
+        title: cleanTitle,
         confirmText: '去和小r 拍板',
         bodyHtml: `
           <div style="display:flex;gap:8px;flex-wrap:wrap">
@@ -571,7 +587,10 @@ function bindEvents() {
           ${item.options ? `<div class="form-field"><div class="form-label">建议选项</div><div class="md-body" style="font-size:13px;color:var(--text-secondary)">${renderMarkdown(item.options)}</div></div>` : ''}
         `,
         onConfirm: () => {
-          navigateTo('chat', { chatTarget: 'router' });
+          navigateTo('chat', {
+            chatTarget: 'router',
+            chatDraft: `关于待拍板第 ${item.index || idx + 1} 项「${cleanTitle}」，我的决定是：`,
+          });
         },
       });
     });
