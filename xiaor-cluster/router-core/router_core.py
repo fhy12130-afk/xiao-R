@@ -1201,7 +1201,7 @@ def enqueue_wechat(text):
     try:
         subprocess.run(
             ["systemd-run", "--user", "--collect", "--quiet", f"--unit=xiaor-wechat-{mid}",
-             "--setenv=ROUTER_DEFERRED=1", *runner],
+             "--property=KillMode=process", "--setenv=ROUTER_DEFERRED=1", *runner],
             check=True, capture_output=True, timeout=20,
         )
     except Exception as e:

@@ -199,8 +199,13 @@ def codex_sessions(cfg):
                   key=os.path.getmtime, reverse=True)
 
 
+def gemini_sessions(w):
+    return sorted(glob.glob(f"{w}/ctx/gemini/*.jsonl"),
+                  key=os.path.getmtime, reverse=True)
+
+
 def all_sessions(name, cfg, kind):
-    """返回该目标全部会话文件（按 mtime 倒序）。支持同一 worker 同时有 ctx/claude 与 ctx/codex。"""
+    """返回该目标全部会话文件（按 mtime 倒序）。支持同一 worker 同时有 ctx/claude、ctx/codex 与 ctx/gemini。"""
     if name == "router":
         return claude_sessions(cfg)
     w = f"{AGENTS}/workers/{name}"
@@ -209,9 +214,33 @@ def all_sessions(name, cfg, kind):
         out += claude_sessions(f"{w}/ctx/claude")
     if os.path.isdir(f"{w}/ctx/codex"):
         out += codex_sessions(f"{w}/ctx/codex")
+    if os.path.isdir(f"{w}/ctx/gemini"):
+        out += gemini_sessions(w)
     if not out:
         out = claude_sessions(cfg) if kind == "claude" else codex_sessions(cfg)
     return sorted(out, key=os.path.getmtime, reverse=True)
+
+
+def _iso_utc(ts=None):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts if ts is not None else time.time()))
+
+
+def _gemini_session_path(worker_name, sid):
+    d = f"{AGENTS}/workers/{worker_name}/ctx/gemini"
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(sid or ""))
+    return os.path.join(d, f"{safe}.jsonl")
+
+
+def _append_gemini_entry(path, obj, mtime=None):
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    try:
+        os.chmod(path, 0o600)
+        if mtime is not None:
+            os.utime(path, (mtime, mtime))
+    except OSError:
+        pass
 
 
 def session_id_of(path):
@@ -1133,6 +1162,7 @@ def cmd_send(args, fifo=None):
         if os.path.isdir(ccfg):
             cfg, kind, switched = ccfg, "codex", True
     prompt = sys.stdin.read()
+    raw_user_prompt = prompt
 
     # 权限档位：命令行 --perm 优先，其次读该目标自己的 permission-mode 文件，都没有就保持原来的 Bypass
     if not perm:
@@ -1157,6 +1187,10 @@ def cmd_send(args, fifo=None):
     agy_last_res = None
     agy_run_base = ""
     agy_nd_fh = None
+    agy_conv_id = resume or ""
+    agy_user_written = False
+    agy_tools = []
+    agy_seen_steps = set()
     env = _cli_env()
 
     if kind == "gemini":
@@ -1354,9 +1388,39 @@ def cmd_send(args, fifo=None):
                     agy_nd_fh.write(line if line.endswith("\n") else line + "\n")
                 except OSError:
                     pass
-            if kind == "gemini" and '"event":"result"' in line.replace(" ", ""):
+            if kind == "gemini":
                 try:
-                    agy_last_res = json.loads(line).get("result")
+                    _gev = json.loads(line)
+                    if isinstance(_gev, dict):
+                        _et = _gev.get("event")
+                        _cid = _gev.get("conversation_id") or ((_gev.get("step_update") or {}).get("conversation_id")) or ((_gev.get("result") or {}).get("conversation_id"))
+                        if _cid and not agy_conv_id:
+                            agy_conv_id = str(_cid)
+                        if agy_conv_id and not agy_user_written and name != "router":
+                            _gpath = _gemini_session_path(name, agy_conv_id)
+                            _append_gemini_entry(_gpath, {
+                                "type": "user",
+                                "sessionId": agy_conv_id,
+                                "timestamp": _iso_utc(agy_t0),
+                                "uuid": str(uuid.uuid4()),
+                                "message": {"role": "user", "content": raw_user_prompt},
+                            })
+                            agy_user_written = True
+                        if _et == "step_update":
+                            _su = _gev.get("step_update") or {}
+                            if _su.get("step_type") == "tool" and _su.get("state") == "ACTIVE":
+                                _si = _su.get("step_index")
+                                if _si not in agy_seen_steps:
+                                    agy_seen_steps.add(_si)
+                                    _ti = _su.get("tool_info") or {}
+                                    agy_tools.append({
+                                        "type": "tool_use",
+                                        "id": f"agy-step-{_si}",
+                                        "name": _su.get("tool_name") or _ti.get("name") or "tool",
+                                        "input": _ti.get("parameters") or {},
+                                    })
+                        elif _et == "result" and isinstance(_gev.get("result"), dict):
+                            agy_last_res = _gev["result"]
                 except ValueError:
                     pass
             flat = line.replace(" ", "")
@@ -1410,6 +1474,41 @@ def cmd_send(args, fifo=None):
             except OSError:
                 pass
         res_obj = agy_last_res or {}
+        if name != "router" and (agy_conv_id or res_obj.get("conversation_id")):
+            _sid_fin = agy_conv_id or str(res_obj.get("conversation_id"))
+            _gpath = _gemini_session_path(name, _sid_fin)
+            if not agy_user_written:
+                _append_gemini_entry(_gpath, {
+                    "type": "user",
+                    "sessionId": _sid_fin,
+                    "timestamp": _iso_utc(agy_t0),
+                    "uuid": str(uuid.uuid4()),
+                    "message": {"role": "user", "content": raw_user_prompt},
+                })
+            _u = res_obj.get("usage") or {}
+            _blocks = list(agy_tools)
+            _resp_txt = (res_obj.get("response") or "").strip()
+            if not _resp_txt and res_obj.get("error"):
+                _resp_txt = f"[agy 错误] {res_obj.get('error')}"
+            if _resp_txt:
+                _blocks.append({"type": "text", "text": _resp_txt})
+            if _blocks:
+                _append_gemini_entry(_gpath, {
+                    "type": "assistant",
+                    "sessionId": _sid_fin,
+                    "timestamp": _iso_utc(),
+                    "uuid": str(uuid.uuid4()),
+                    "message": {
+                        "role": "assistant",
+                        "model": model or "gemini",
+                        "content": _blocks,
+                        "usage": {
+                            "input_tokens": int(_u.get("input_tokens") or 0),
+                            "output_tokens": int(_u.get("output_tokens") or 0),
+                            "cache_read_input_tokens": int(_u.get("cache_read_tokens") or 0),
+                        },
+                    },
+                })
         ok = (p.returncode == 0 and res_obj.get("status") == "SUCCESS")
         err_msg = str(res_obj.get("error") or err.strip()[-300:] or "")
         low_all = (err_msg + "\n" + agy_out_tail).lower()
@@ -2792,6 +2891,7 @@ def cmd_start(args):
     # 两个进程往同一个会话文件里写会把上下文搅乱。新会话、fork 不受限。
     want = args[args.index('--resume') + 1] if '--resume' in args else ''
     prompt = sys.stdin.read()
+    raw_user_prompt = prompt
     if want and '--fork' not in args and args[0] == 'router':
         for j in os.listdir(JOBS):
             if job_meta(j).get('target') == 'router' and job_state(j) == 'running' and want in (job_sid(j),job_resume(j)):
@@ -2858,9 +2958,23 @@ def cmd_start(args):
     with open(d + '/meta.json', 'w', encoding='utf-8') as f:
         json.dump({'id': jid, 'target': args[0], 'args': args,
                    'started': time.time(), 'initiator': _who}, f, ensure_ascii=False)
-    subprocess.Popen([sys.executable, '-u', os.path.abspath(__file__), '_run', jid],
-                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                     stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
+    # 2026-12-09 用 systemd-run --user 把每个后台 worker job 放进独立瞬态 cgroup，
+    # 彻底避免调用方（如 xiaor-wechat-* 瞬态服务）退出时被 KillMode=control-group 连坐误杀
+    run_cmd = [sys.executable, '-u', os.path.abspath(__file__), '_run', jid]
+    spawned = False
+    try:
+        r_sr = subprocess.run(
+            ['systemd-run', '--user', '--collect', '--quiet',
+             f'--unit=agentctl-job-{jid}', '--property=KillMode=process', *run_cmd],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, timeout=15,
+        )
+        spawned = (r_sr.returncode == 0)
+    except Exception:
+        spawned = False
+    if not spawned:
+        subprocess.Popen(run_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
     print(json.dumps({'ok': True, 'job': jid}))
     return 0
 
