@@ -1,5 +1,5 @@
 /* 小r 集群工作台 Service Worker — 网络优先静态缓存 + API/SSE/反代直通网络 */
-const CACHE_NAME = 'xiaor-workbench-v2';
+const CACHE_NAME = 'xiaor-workbench-v3';
 
 const SHELL_ASSETS = [
   '/',

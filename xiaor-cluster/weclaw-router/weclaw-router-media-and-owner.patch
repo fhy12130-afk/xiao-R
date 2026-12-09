@@ -1,5 +1,18 @@
+diff --git a/cmd/send.go b/cmd/send.go
+index f4d4c78..8846316 100644
+--- a/cmd/send.go
++++ b/cmd/send.go
+@@ -59,7 +59,7 @@ func runSend(_ *cobra.Command, _ []string) error {
+ 	}
+ 
+ 	if flagSendMedia != "" {
+-		if err := snd.SendMedia(ctx, client, flagSendTo, flagSendMedia); err != nil {
++		if err := snd.SendMedia(ctx, client, flagSendTo, "", flagSendMedia); err != nil {
+ 			return fmt.Errorf("send media: %w", err)
+ 		}
+ 		fmt.Println("Media sent.")
 diff --git a/internal/bridge/bridge.go b/internal/bridge/bridge.go
-index 4f61c55..6600e7e 100644
+index 4f61c55..a62443b 100644
 --- a/internal/bridge/bridge.go
 +++ b/internal/bridge/bridge.go
 @@ -334,7 +334,7 @@ func (b *Bridge) handleSend(w http.ResponseWriter, r *http.Request) {
@@ -9,6 +22,15 @@ index 4f61c55..6600e7e 100644
 -		if err := b.snd.SendText(ctx, client, req.To, "", plainText); err != nil {
 +		if err := b.snd.SendText(ctx, client, req.To, b.router.ReplyToken(client.UserID(), req.To), plainText); err != nil {
  			writeJSONError(w, "send failed: "+err.Error(), http.StatusInternalServerError)
+ 			return
+ 		}
+@@ -342,7 +342,7 @@ func (b *Bridge) handleSend(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 
+ 	if req.MediaURL != "" {
+-		if err := b.snd.SendMedia(ctx, client, req.To, req.MediaURL); err != nil {
++		if err := b.snd.SendMedia(ctx, client, req.To, b.router.ReplyToken(client.UserID(), req.To), req.MediaURL); err != nil {
+ 			writeJSONError(w, "send media failed: "+err.Error(), http.StatusInternalServerError)
  			return
  		}
 diff --git a/internal/ilink/cdn.go b/internal/ilink/cdn.go
@@ -503,7 +525,7 @@ index 02ffcc6..bf3b1c1 100644
  	ErrMsg  string `json:"errmsg"`
  }
 diff --git a/internal/router/router.go b/internal/router/router.go
-index cd76894..ae8a183 100644
+index cd76894..9fd22b1 100644
 --- a/internal/router/router.go
 +++ b/internal/router/router.go
 @@ -2,7 +2,13 @@ package router
@@ -531,7 +553,25 @@ index cd76894..ae8a183 100644
  type LogFunc func(direction, accountID, spaceName, wechatUser, agentName, message, response string, latencyMS int64, captures []string, err error)
  
  // Router handles inbound WeChat messages: parses commands, dispatches to agents, sends replies.
-@@ -82,6 +92,20 @@ func (r *Router) HandleMessage(msg *ilink.WeixinMessage, accountID string, clien
+@@ -42,7 +52,7 @@ type RouterConfig struct {
+ 
+ // New creates a Router.
+ func New(cfg RouterConfig) *Router {
+-	return &Router{
++	r := &Router{
+ 		pool:          cfg.Pool,
+ 		defaultAgent:  cfg.DefaultAgent,
+ 		contextTokens: make(map[string]string),
+@@ -51,6 +61,8 @@ func New(cfg RouterConfig) *Router {
+ 		cmdCtx:        cfg.CommandCtx,
+ 		logFn:         cfg.Log,
+ 	}
++	r.loadContextTokens()
++	return r
+ }
+ 
+ // SetDefaultAgent updates the global default agent.
+@@ -82,9 +94,24 @@ func (r *Router) HandleMessage(msg *ilink.WeixinMessage, accountID string, clien
  	contextToken := msg.ContextToken
  	contextKey := accountID + "|" + userID
  
@@ -552,7 +592,11 @@ index cd76894..ae8a183 100644
  	// Store context token
  	r.mu.Lock()
  	r.contextTokens[contextKey] = contextToken
-@@ -103,78 +127,31 @@ func (r *Router) HandleMessage(msg *ilink.WeixinMessage, accountID string, clien
++	r.saveContextTokensLocked(home)
+ 	r.mu.Unlock()
+ 
+ 	route := r.resolveRoute(accountID, userID)
+@@ -103,78 +130,31 @@ func (r *Router) HandleMessage(msg *ilink.WeixinMessage, accountID string, clien
  		cmdCtx.DefaultAgent = route.EffectiveAgent
  	}
  
@@ -618,25 +662,25 @@ index cd76894..ae8a183 100644
 +			text = attachBlock
  		} else {
 -			info = "not available"
-+			text = strings.TrimSpace(text) + "\n\n" + attachBlock
- 		}
+-		}
 -		reply := "Switched to " + targetAgent + " (" + info + ")"
 -		if route.Space.Name != "" {
 -			reply += " in space " + route.Space.Name
 -		}
 -		if err := snd.SendText(context.Background(), client, userID, contextToken, reply); err != nil {
 -			log.Printf("[router] send switch reply: %v", err)
--		}
++			text = strings.TrimSpace(text) + "\n\n" + attachBlock
+ 		}
 -		return
--	}
--
+ 	}
+ 
 -	// No agent available
 -	if targetAgent == "" {
 -		reply := "No agent available. Send /help for setup instructions."
 -		_ = snd.SendText(context.Background(), client, userID, contextToken, reply)
 -		return
- 	}
- 
+-	}
+-
 -	// Send typing indicator (async)
 -	clientID := sender.NewClientID()
 -	go snd.SendTyping(context.Background(), client, userID, contextToken)
@@ -645,7 +689,7 @@ index cd76894..ae8a183 100644
  
  	// Get or create agent
  	a, err := r.pool.Get(targetAgent)
-@@ -198,6 +175,15 @@ func (r *Router) HandleMessage(msg *ilink.WeixinMessage, accountID string, clien
+@@ -198,6 +178,15 @@ func (r *Router) HandleMessage(msg *ilink.WeixinMessage, accountID string, clien
  		log.Printf("[router] agent %s chat error: %v", targetAgent, agentErr)
  		response = "Agent error: " + agentErr.Error()
  	}
@@ -661,7 +705,16 @@ index cd76894..ae8a183 100644
  	if strings.TrimSpace(response) == "" {
  		response = "[" + targetAgent + " returned empty response]"
  	}
-@@ -296,3 +282,164 @@ func isSlashLikeAgentPassthrough(text, parsedAgent string, pool *agent.Pool) boo
+@@ -213,7 +202,7 @@ func (r *Router) HandleMessage(msg *ilink.WeixinMessage, accountID string, clien
+ 
+ 	// Send extracted images
+ 	for _, imgURL := range imageURLs {
+-		if err := snd.SendMedia(context.Background(), client, userID, imgURL); err != nil {
++		if err := snd.SendMedia(context.Background(), client, userID, contextToken, imgURL); err != nil {
+ 			log.Printf("[router] send image %s: %v", imgURL, err)
+ 		}
+ 	}
+@@ -296,3 +285,201 @@ func isSlashLikeAgentPassthrough(text, parsedAgent string, pool *agent.Pool) boo
  
  	return true
  }
@@ -671,6 +724,43 @@ index cd76894..ae8a183 100644
 +	r.mu.RLock()
 +	defer r.mu.RUnlock()
 +	return r.contextTokens[account+"|"+user]
++}
++
++func (r *Router) loadContextTokens() {
++	home, err := os.UserHomeDir()
++	if err != nil {
++		return
++	}
++	raw, err := os.ReadFile(filepath.Join(home, ".weclaw", "context-tokens.json"))
++	if err != nil {
++		return
++	}
++	var m map[string]string
++	if json.Unmarshal(raw, &m) == nil {
++		for k, v := range m {
++			if k != "" && v != "" {
++				r.contextTokens[k] = v
++			}
++		}
++	}
++}
++
++func (r *Router) saveContextTokensLocked(home string) {
++	if home == "" {
++		return
++	}
++	dir := filepath.Join(home, ".weclaw")
++	if err := os.MkdirAll(dir, 0700); err != nil {
++		return
++	}
++	data, err := json.Marshal(r.contextTokens)
++	if err != nil {
++		return
++	}
++	tmp := filepath.Join(dir, "context-tokens.json.tmp")
++	if err := os.WriteFile(tmp, data, 0600); err == nil {
++		_ = os.Rename(tmp, filepath.Join(dir, "context-tokens.json"))
++	}
 +}
 +
 +func resolveUploadDir(home string) string {
@@ -826,3 +916,33 @@ index cd76894..ae8a183 100644
 +	}
 +	return lines
 +}
+diff --git a/internal/sender/sender.go b/internal/sender/sender.go
+index 68cc271..47817e0 100644
+--- a/internal/sender/sender.go
++++ b/internal/sender/sender.go
+@@ -70,7 +70,7 @@ func (s *Sender) SendTyping(ctx context.Context, client *ilink.Client, userID, c
+ }
+ 
+ // SendMedia downloads a file from a URL and sends it as a media message.
+-func (s *Sender) SendMedia(ctx context.Context, client *ilink.Client, toUserID, mediaURL string) error {
++func (s *Sender) SendMedia(ctx context.Context, client *ilink.Client, toUserID, contextToken, mediaURL string) error {
+ 	result, mediaType, err := client.UploadMedia(ctx, mediaURL, toUserID)
+ 	if err != nil {
+ 		// Retry once after 2s
+@@ -118,9 +118,15 @@ func (s *Sender) SendMedia(ctx context.Context, client *ilink.Client, toUserID,
+ 			MessageType:  ilink.MessageTypeBot,
+ 			MessageState: ilink.MessageStateFinish,
+ 			ItemList:     []ilink.MessageItem{item},
++			ContextToken: contextToken,
+ 		},
+ 		BaseInfo: ilink.BaseInfoDefault(),
+ 	}
+ 
+-	return client.SendMessage(ctx, req)
++	err = client.SendMessage(ctx, req)
++	if err != nil {
++		time.Sleep(time.Second)
++		err = client.SendMessage(ctx, req)
++	}
++	return err
+ }

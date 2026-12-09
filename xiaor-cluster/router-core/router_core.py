@@ -20,6 +20,7 @@ from pathlib import Path
 import casebook
 import alwayson
 import router_memory as memory
+import stickers
 import xiaor_config as xc
 from worker_history import history as worker_history
 
@@ -638,6 +639,10 @@ def ask(c, sid, text, origin, *, review=None, long=False):
         sysmsg += "\n\n## 已装配技能（需要按步骤或红绿灯规矩执行时用 read_file 读对应 SKILL.md）\n" + "\n".join(sk_lines)
     if origin == "wechat":
         sysmsg += "\n微信里主人下达指令时，受理成功后用一两句话说清：交给了谁、具体做什么、什么时候会有结果；不要只回“收到了”。问问题照常回答，处理失败、缺条件或需要选择时直说。"
+    if review is None:
+        sticker_doc = stickers.prompt_block(cur_cfg)
+        if sticker_doc:
+            sysmsg += "\n\n" + sticker_doc
     mem_dir = xc.resolve_path(cur_cfg, "memory_dir", "router/memory")
     index = mem_dir / "MEMORY.md"
     if index.is_file():
@@ -715,9 +720,9 @@ def ask(c, sid, text, origin, *, review=None, long=False):
             )
         except Exception as _gem_exc:
             print(f"[router] gemini primary fallback->claude: {type(_gem_exc).__name__}: {str(_gem_exc)[:160]}", file=sys.stderr, flush=True)
-            # 2026-12-09 全入口允许长思考：不再设 255s 硬截断；若 Gemini 真报错，仅当已耗时超 1800s 才直接告知用户，否则正常回退 Claude 兜底
-            if not long and time.time() - _ask_t0 > 1800:
-                reply = "主人，我这边刚才卡住了没想完，稍等一会儿再发我一次，或者换个说法问我。"
+            # 若 Gemini 已执行超过 120s 才报错（可能已产生工具副作用或长时间卡住），不再静默回退给无 Bash 的 Claude 兜底
+            if not long and time.time() - _ask_t0 > 120:
+                reply = "主人，我这边刚才卡住了没想完，稍等一会儿再发我一次，或者让我先查一下现状。\n[STICKER:baoqian]"
                 c.executemany("insert into turns(sid,role,text) values(?,?,?)", [(sid, "user", text), (sid, "assistant", reply)])
                 c.commit()
                 return reply
@@ -733,13 +738,18 @@ def ask(c, sid, text, origin, *, review=None, long=False):
     actions = set()
     final_only = False
     started = time.time()
+    fallback_sysmsg = (
+        sysmsg
+        + "\n\n【兜底模式声明】当前你处于只读/工具受限兜底模式，没有终端/Bash 工具，只能调用本请求显式提供的 JSON 工具。"
+        "严禁在正文中输出 shell/PowerShell 脚本（如 cat/ssh/scp/EOF）假装执行；确实需要执行命令时请直说稍后重试或交由对应 worker。"
+    )
     for step in range(8):
         if not final_only and step < 6 and time.time() - started > 140:
             final_only = True
         body = {
             "model": cfg["model"],
-            "system": sysmsg,
-            "max_tokens": 3600 if origin == "wechat" or final_only or review is not None or step >= 6 else 1400,
+            "system": fallback_sysmsg,
+            "max_tokens": 4800 if origin == "wechat" or final_only or review is not None or step >= 6 else 2400,
             "messages": messages,
             "tools": tools_list,
         }
@@ -781,6 +791,9 @@ def ask(c, sid, text, origin, *, review=None, long=False):
                     continue
                 _tblocks.append(_t)
             reply = "\n\n".join(_tblocks).strip()
+            # 拦截兜底模型把假 Bash 工具调用块吐进正文的幻觉
+            if reply and re.search(r"(?m)^\s*cat\s*>\s*/tmp/\S+\s*<<\s*['\"]?EOF", reply):
+                reply = "主人，我刚才走到了只读兜底通道没法直接跑命令，差点把草稿脚本吐出来了，请再发我一次我用正常通道帮你查。\n[STICKER:baoqian]"
             if not reply:
                 if not final_only and result.get("stop_reason") not in {"refusal", "safety"}:
                     final_only = True
@@ -923,6 +936,15 @@ def handle(c, sid, text, origin):
         return alwayson.live_state(sc, fresh=False)
     if cmd in {"/gpu", "显卡", "算力"}:
         return alwayson.live_state("gpu", fresh=False)
+    if cmd in {"/stickers", "/表情", "表情包"}:
+        return stickers.list_text()
+    if cmd == "/sticker":
+        sid_req = (args.split()[0] if args else "").strip().lower()
+        smap = stickers.sticker_map()
+        if not sid_req or sid_req not in smap:
+            return stickers.list_text()
+        st = smap[sid_req]
+        return f"给主人发一张「{st['label']}」~\n[STICKER:{st['id']}]"
     if cmd in {"/remember", "记住", "/memories", "/revise", "/forget"}:
         try:
             reply = memory.command(c, "/remember" if cmd == "记住" else cmd, args, origin, sid)
@@ -1090,7 +1112,14 @@ def main():
             raise ValueError("需要一条微信消息")
         with lock("wechat"):
             save(c, "wechat-ready", "1")
-            print(handle(c, "wechat-owner", sys.argv[2], "wechat"))
+            reply = handle(c, "wechat-owner", sys.argv[2], "wechat")
+            clean_reply, sticker_items = stickers.extract_stickers(reply)
+            print(clean_reply or (f"（表情：{sticker_items[0]['label']}）" if sticker_items else ""))
+            for st in sticker_items:
+                try:
+                    alwayson._push_wechat_media(st["url"])
+                except Exception as e:
+                    print(f"[xiaor-sticker] sync media {st['id']} failed: {e}", file=sys.stderr)
     elif mode == "selfrun":
         tid = int(sys.argv[2])
         row = c.execute("select id,note,kind from router_timers where id=?", (tid,)).fetchone()

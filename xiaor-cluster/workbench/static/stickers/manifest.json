@@ -1,0 +1,54 @@
+{
+  "version": 1,
+  "character": "小r（红黑异色瞳猫娘 · 鎏金 r 徽章结）",
+  "stickers": [
+    {
+      "id": "haoye",
+      "file": "haoye.png",
+      "label": "好耶",
+      "when": "庆祝任务完成、实验出好结果、分享好消息、开心回应"
+    },
+    {
+      "id": "shoudao",
+      "file": "shoudao.png",
+      "label": "收到!",
+      "when": "爽快接单、确认收到主人指令、准备出发办事"
+    },
+    {
+      "id": "tietie",
+      "file": "tietie.png",
+      "label": "贴贴",
+      "when": "陪主人闲聊、撒娇安慰、温暖陪伴、感谢主人"
+    },
+    {
+      "id": "ganhuo",
+      "file": "ganhuo.png",
+      "label": "干活中",
+      "when": "正在认真查资料、后台跑长活、巡检整理或努力干活中"
+    },
+    {
+      "id": "yihuo",
+      "file": "yihuo.png",
+      "label": "嗯？",
+      "when": "向主人确认细节、轻声反问、表达可爱的好奇或疑惑"
+    },
+    {
+      "id": "baoqian",
+      "file": "baoqian.png",
+      "label": "抱歉",
+      "when": "工具小失误、暂时没查到、没能立刻办妥时真诚道歉"
+    },
+    {
+      "id": "wanan",
+      "file": "wanan.png",
+      "label": "晚安",
+      "when": "睡前互道晚安、提醒主人早点休息"
+    },
+    {
+      "id": "chaobang",
+      "file": "chaobang.png",
+      "label": "超棒!",
+      "when": "真心夸主人好点子、点赞漂亮结果、给主人鼓劲打气"
+    }
+  ]
+}

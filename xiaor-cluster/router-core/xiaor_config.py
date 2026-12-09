@@ -43,6 +43,7 @@ DEFAULT_CONFIG: dict = {
         "secrets_dir": "secrets",
         "memory_dir": "router/memory",
         "session_dir": "router/sessions",
+        "stickers_dir": "router/stickers",
         "exec_settings": "router/agy-router-settings.json",
         "bin_dir": "~/opt/bin",
         "conf_dir": "~/.config/xiaor",
@@ -51,6 +52,7 @@ DEFAULT_CONFIG: dict = {
     "channels": {
         "wechat_enabled": False,
         "wechat_api": "http://127.0.0.1:18012/api/send",
+        "sticker_base_url": "http://127.0.0.1:8788/stickers",
     },
     "quiet_hours": {
         "start": "00:00",

@@ -32,6 +32,17 @@ function ensureMarked() {
     return `<a href="${esc(safeHref)}"${ext}>${esc(text)}</a>`;
   };
 
+  renderer.image = (token) => {
+    const href = typeof token === 'string' ? token : (token?.href || '');
+    const text = typeof token === 'string' ? '' : (token?.text || '');
+    if (/^\/stickers\/[a-z0-9_-]{1,32}\.png$/i.test(href)) {
+      return `<img class="chat-sticker" src="${esc(href)}" alt="${esc(text || '小r表情')}" loading="lazy" />`;
+    }
+    const safeHref = /^(https?:|\/)/i.test(href) ? href : '';
+    if (!safeHref) return esc(text);
+    return `<img class="md-img" src="${esc(safeHref)}" alt="${esc(text)}" loading="lazy" />`;
+  };
+
   renderer.code = (token) => {
     const codeText = typeof token === 'string' ? token : (token?.text || '');
     const lang = (typeof token === 'object' ? (token?.lang || '') : '').trim();
@@ -55,14 +66,26 @@ function ensureMarked() {
   });
 }
 
+function expandStickerTokens(raw) {
+  const parts = String(raw).split(/(```[\s\S]*?```|`[^`\n]+`)/g);
+  return parts.map((seg, idx) => {
+    if (idx % 2 === 1) return seg;
+    return seg.replace(/\[STICKER:([a-z0-9_-]{1,32})\]/gi, (_, id) => {
+      const clean = id.toLowerCase();
+      return `\n\n![小r表情:${clean}](/stickers/${clean}.png)\n\n`;
+    });
+  }).join('');
+}
+
 export function renderMarkdown(md) {
   if (!md) return '';
   ensureMarked();
+  const prepared = expandStickerTokens(md);
   if (typeof window.marked === 'undefined') {
     return `<pre style="white-space:pre-wrap">${esc(md)}</pre>`;
   }
   try {
-    return window.marked.parse(String(md));
+    return window.marked.parse(prepared);
   } catch {
     return `<pre style="white-space:pre-wrap">${esc(md)}</pre>`;
   }

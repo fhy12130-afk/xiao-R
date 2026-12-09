@@ -17,6 +17,7 @@ import tempfile
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
+import stickers
 import xiaor_config as xc
 
 _CFG = xc.load_config()
@@ -136,13 +137,32 @@ def cancel_timer(c, tid):
     return cur.rowcount > 0
 
 
+def _push_wechat_media(media_url, *, cfg=None, owner=None):
+    import urllib.request
+    cfg = cfg if cfg is not None else xc.load_config()
+    if owner is None:
+        weclaw_dir = xc.resolve_path(cfg, "weclaw_dir", "~/.weclaw")
+        owner = json.load(open(weclaw_dir / "router-owner.json", encoding="utf-8"))
+    api_url = xc.get_wechat_api(cfg)
+    req = urllib.request.Request(
+        api_url,
+        data=json.dumps({"to": owner["User"], "media_url": media_url}, ensure_ascii=False).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.load(r)
+
+
 def _push_wechat(text):
     import urllib.request
     cfg = xc.load_config()
     weclaw_dir = xc.resolve_path(cfg, "weclaw_dir", "~/.weclaw")
     owner = json.load(open(weclaw_dir / "router-owner.json", encoding="utf-8"))
+    clean_text, sticker_items = stickers.extract_stickers(text or "", cfg=cfg, max_count=1)
     parts, cur = [], ""
-    for para in (text or "").split("\n\n"):
+    for para in clean_text.split("\n\n"):
+        if not para.strip():
+            continue
         if cur and len((cur + "\n\n" + para).encode("utf-8")) > 1500:
             parts.append(cur); cur = para
         else:
@@ -150,6 +170,7 @@ def _push_wechat(text):
     if cur:
         parts.append(cur)
     api_url = xc.get_wechat_api(cfg)
+    sent_text = False
     for part in parts:
         req = urllib.request.Request(
             api_url,
@@ -158,6 +179,14 @@ def _push_wechat(text):
         )
         with urllib.request.urlopen(req, timeout=20) as r:
             json.load(r)
+        sent_text = True
+    for st in sticker_items:
+        try:
+            _push_wechat_media(st["url"], cfg=cfg, owner=owner)
+        except Exception as e:
+            print(f"[xiaor-sticker] send media {st['id']} failed: {e}", file=sys.stderr, flush=True)
+            if not sent_text:
+                raise
 
 
 def _quiet_now():
@@ -793,7 +822,7 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
     else:
         rules_block = (
             "=== 运行模式说明（可执行模式 · 工作区 git 托管） ===\n"
-            f"1. 你可以直接用自带终端与文件工具读文件、跑命令、查网页。写文件只落在 `{xc.xiaor_home()}` 下；你自己的笔记、追踪表、草稿**一律用绝对路径**写进 `{ROUTER_WORKSPACE}/`（按 `notes/`、`tracking/`、`drafts/` 归类，绝不散落在根目录）。该工作区由 git 托管（每次改完顺手 commit，系统回合结束也会自动补拍快照）。\n"
+            f"1. 你可以直接用自带终端与文件工具读文件、跑命令、查网页。写文件只落在 `{xc.xiaor_home()}` 下；你自己的笔记、追踪表、草稿**一律用绝对路径**写进 `{ROUTER_WORKSPACE}/`（按 `notes/`、`tracking/`、`drafts/` 归类，绝不散落在根目录）。该工作区由 git 托管（每次改完顺手 commit，系统回合结束也会自动补拍快照）。执行远程 ssh 命令必须加 `-n -o ConnectTimeout=10`（避免读 stdin 挂起），不要在远程 Windows 上裸跑会阻塞等待交互的命令（如 `gpupdate /force`）。\n"
             "2. 严守硬红线（**严禁用 bash / python / cat / cp / 引号远程命令等方式变相绕过**，碰到就停下来并在 reply 里准备好方案请主人点头）：\n"
             "   - 远端超算/计算集群仅可只读检查（查作业、查文件、看日志；具体细则见对应 equip-* 装备卡），**绝不删、改、挪任何超算原始数据**；\n"
             "   - **绝不自己提交或取消任何计算作业**（`sbatch`/`scancel`/`bsub`/`bkill`/`bmod`，包括经 ssh 远程执行）；\n"
@@ -861,6 +890,7 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
                 "--schema", sp,
                 "--lock-wait", str(lock_wait if (hop == 0 or long) else 15),
                 "--timeout", str(step_to),
+                "--tool-stall", "1200" if long else "300",
             ]
             if read_only:
                 cmd += ["--no-tools", "--cwd", td]
@@ -876,8 +906,17 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
                 raise RuntimeError(f"gemini chat hop{hop} parse failed: {e}") from e
             break
         if not res.get("ok") or not isinstance(res.get("data"), dict):
+            st = str(res.get("status") or "")
+            if st in ("stalled", "loop", "timeout"):
+                # 模型已执行中途卡死/循环中止：可能已产生部分副作用，绝不静默丢给无 Bash 的 Claude 重头乱跑
+                reply = (
+                    "主人，我刚才跑命令时卡住了没等到返回，已经自动停掉并记下日志了。"
+                    "前面做的那一步可能已经生效了一部分，你让我先查一眼现状再继续好不好？\n"
+                    "[STICKER:baoqian]"
+                )
+                break
             if not mutated:
-                raise RuntimeError(f"gemini chat hop{hop} {res.get('status')}: {res.get('error')}")
+                raise RuntimeError(f"gemini chat hop{hop} {st}: {res.get('error')}")
             break
 
         last_model = res.get("model") or hop_model
@@ -980,7 +1019,7 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
             f"当前北京时间：{datetime.now(TZ).strftime('%Y-%m-%d %H:%M:%S CST')}\n"
             "以下是你刚才调用 Router 工具得到的**真实返回结果**。请严格基于这些真实结果直接回复用户：\n"
             "- 派工成功的必须写出真实任务号；失败的必须如实说明原因，不得编造成功；\n"
-            "- 口语自然、简短利落，纯中文分段，不要使用 Markdown 符号（不要 **、#、代码块）。\n\n"
+            "- 口语自然、简短利落，纯中文分段，不要使用 Markdown 符号（不要 **、#、代码块）；气氛合适时可在结尾另起一行附最多 1 个 `[STICKER:编号]`（严肃故障或长技术报告不发）。\n\n"
             f"=== 用户本次消息 ===\n{user_turn}\n\n"
             f"=== 全部工具真实返回结果 ===\n{json.dumps(all_results, ensure_ascii=False, indent=2)[:20000]}\n"
         )
