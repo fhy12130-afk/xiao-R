@@ -949,7 +949,7 @@ def _key_failure(events_path):
         st = e.get("api_error_status")
         ty = str(e.get("api_error_type") or "")
         msg = str(e.get("result") or "")
-        # 2026-11-29 加：aaaapishop 主 key 被上游拒时报 400「Upstream rejected the request」/ 502「Upstream access forbidden」
+        # 2026-11-29 加：中转主 key 被上游拒时报 400「Upstream rejected the request」/ 502「Upstream access forbidden」
         if st in (401, 402, 403, 404) or re.search(r"quota|credit|billing|insufficient|余额|额度|authentication|permission|upstream rejected|upstream access forbidden|forbidden", ty + " " + msg, re.I):
             return f"{st} {ty}".strip()
         return ""
@@ -958,7 +958,7 @@ def _key_failure(events_path):
 
 def _transient_failure(events_path):
     """2026-11-30/12-01 主会话加：最后一个 result 是平台临时故障（502/503/504/529/500、断流、超时）→ 返回原因，否则 ""。
-    这类错误换 key 没用（备用 key 也在 aaaapishop），要等一会儿再重试。"""
+    这类错误换 key 没用（备用 key 在同一上游中转），要等一会儿再重试。"""
     try:
         lines = open(events_path, encoding="utf-8", errors="replace").read().splitlines()
     except OSError:

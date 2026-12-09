@@ -7,7 +7,7 @@
 
 怎么设定时任务 — 在 cron 里：
 ```
-*/30 * * * * echo "巡查超算进度，更新 board/hpc-ops.md" | /home/fhy/opt/bin/agentctl start hpc-ops --initiator cron >/dev/null 2>&1
+*/30 * * * * echo "巡查超算进度，更新 board/hpc-ops.md" | $HOME/opt/bin/agentctl start hpc-ops --initiator cron >/dev/null 2>&1
 ```
 
 用 CronCreate 工具时：prompt 要自给自足（包含工作目录、任务目标、汇报位置），不要引用「上一段会话」里的内容，因为每次都是新会话。

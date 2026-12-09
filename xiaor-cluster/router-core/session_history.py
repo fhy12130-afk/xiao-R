@@ -267,7 +267,7 @@ if __name__ == "__main__":
         import_briefs(conn)
 
 
-# 2026-11-29 主会话：主 key 报错（11-29 晚 aaaapishop 返回 502 Upstream access forbidden / 400 Upstream rejected）时，
+# 2026-11-29 主会话：主 key 报错（上游中转返回 502 Upstream access forbidden / 400 Upstream rejected）时，
 #   主 key 报错时用 ${XIAOR_HOME}/secrets/backup_settings.json 的备用 key 重试一次。
 #   还原：session_history.py.bak-20261129-failover。
 _SECRETS = xc.resolve_path(None, "secrets_dir", "secrets")

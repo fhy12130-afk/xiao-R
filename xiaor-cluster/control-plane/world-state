@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """world-state：全集群统一「全方位实时状态总线」（2026-12-03 建立）。
 
-严格只探测用户自有设备与自有服务（绝不自动连接南工大超算）：
+严格只探测用户自有设备与自有服务（绝不自动连接外部超算集群）：
   1. gpu      : gpu_meter 最新在线采样 + 在线 AutoDL q ls + ClearML 实时队列
   2. hpc      : fhy-nas 实时磁盘与 pipeline 状态 + 工位 dell-4080 磁盘与 LS-DYNA 进程 + hpc-ops 最新流水
   3. infra    : Beszel 全主机在线状态 + fhy-center 磁盘/内存 + 核心 systemd 服务存活

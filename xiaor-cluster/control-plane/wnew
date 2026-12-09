@@ -17,19 +17,21 @@ export PATH=\$HOME/opt/bin:\$HOME/opt/node/bin:\$HOME/.npm-global/bin:\$PATH
 E
 if [ "$kind" = codex ]; then
   mkdir -p "$w/ctx/codex"; cp ~/.codex/config.toml "$w/ctx/codex/config.toml"
-  sed -i "s#^base_url = .*#base_url = \"https://aaaapishop.fun/v1\"#" "$w/ctx/codex/config.toml"
+  if [ -n "${CODEX_BASE_URL:-}" ]; then
+    sed -i "s#^base_url = .*#base_url = \"${CODEX_BASE_URL}\"#" "$w/ctx/codex/config.toml"
+  fi
   printf "export CODEX_HOME=%s/ctx/codex\n" "$w" >> "$w/worker.env"
 else
   mkdir -p "$w/ctx/claude"
   python3 - "$w" <<PY
-import json,sys
-src=json.load(open("/home/fhy/.claude/settings.json"))
-json.dump(src,open(sys.argv[1]+"/ctx/claude/settings.json","w"),indent=2)
+import json, os, sys
+src = json.load(open(os.path.expanduser("~/.claude/settings.json")))
+json.dump(src, open(sys.argv[1] + "/ctx/claude/settings.json", "w"), indent=2)
 PY
   printf "export CLAUDE_CONFIG_DIR=%s/ctx/claude\n" "$w" >> "$w/worker.env"
   if [ ! -f "$w/ctx/claude/CLAUDE.md" ]; then
     printf "# %s 的规矩\n\n- 只改 %s/tree 里的文件。\n- 提交到分支 %s，不要碰 main，不要合并。\n- 需要别的 worker 配合时用 wmsg send，不要改对方的文件。\n" "$name" "$w" "$name" > "$w/ctx/claude/CLAUDE.md"
-    cat /home/fhy/opt/bin/worker-base-rules.md >> "$w/ctx/claude/CLAUDE.md"
+    cat "$HOME/opt/bin/worker-base-rules.md" >> "$w/ctx/claude/CLAUDE.md"
   fi
 fi
 chmod 600 "$w/worker.env" "$w/ctx/"*/settings.json "$w/ctx/"*config.toml 2>/dev/null || true
