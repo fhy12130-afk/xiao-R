@@ -1,0 +1,14 @@
+[package]
+name = "xiaor-router-desktop"
+version = "2.0.0"
+description = "Router - Xiaor Unified 6-Tab Workbench Desktop App"
+authors = ["xiaor-cluster"]
+edition = "2021"
+license = "MIT"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+url = "2"

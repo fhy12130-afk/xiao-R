@@ -8,6 +8,7 @@
 |---|---|
 | [`router-core/`](router-core/) | 小r（Router）核心大脑：外部配置加载（`xiaor_config.py`）、可开关 0-token 巡检与分级简报（`patrol.py`）、Gemini 主对话与多步工具编排（`alwayson.py`）、消息路由与回退（`router_core.py`）、通知整理（`mobile.py` / `watch.py` / `inbox_review.py`）、记忆与待办（`casebook.py` / `router_memory.py`）、人设与指令（`persona.md` / `instructions.md`） |
 | [`workbench/`](workbench/) | 一体化 6 页签零构建 PWA Web 工作台：Python 3.12 独立 venv 后端（总览 / 对话与 Worker SSE / 同域反代原生 `mcp_agent_mail` / 共享记忆 / Skills & MCP 中心 / 唤醒与巡检）+ 纯静态前端 + 接口契约 `API_SPEC.md` |
+| [`desktop-app/`](desktop-app/) | 跨平台桌面 App 极薄外壳：macOS 原生 `AppKit + WKWebView` 版 `Router.app`（`swiftc` 2 秒编译安装）与 Windows 原生 Tauri 2（WebView2）工程 + GitHub Actions 云端一键打包 `.exe`/`.msi` |
 | [`skills-sync/`](skills-sync/) | 中央技能库（`skills-hub.git`）与零依赖 `skills-sync` CLI：按设备 × CLI（Antigravity / Claude Code / Codex / 小r / Worker）矩阵软链分发、四层目录治理与学术 Skill 整理对照表 |
 | [`install/`](install/) | Windows WSL2 / Ubuntu 双模式一键安装体系：`install-wsl.sh`（支持 `--mode client` 接入已有中枢与 `--mode standalone` 单机独立运行）、Windows PWA 桌面窗口快捷方式脚本、参数化 systemd 模板与 `WSL-GUIDE.md` |
 | [`examples/`](examples/) | 脱敏配置模板：`xiaor.example.yaml`（默认关闭集群巡检，便于个人单机按需自定义）与 `persona.example.md` |

@@ -1,0 +1,294 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Router · 小r 工作台</title>
+  <style>
+    :root {
+      --bg: #f5f6f8;
+      --card: #ffffff;
+      --border: #e5e7eb;
+      --text: #18181b;
+      --muted: #6b7280;
+      --accent: #2563eb;
+      --accent-hover: #1d4ed8;
+      --chip-bg: #f3f4f6;
+      --ok: #16a34a;
+      --err: #dc2626;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0f1115;
+        --card: #171a21;
+        --border: #262b36;
+        --text: #f3f4f6;
+        --muted: #9ca3af;
+        --accent: #3b82f6;
+        --accent-hover: #2563eb;
+        --chip-bg: #202530;
+        --ok: #22c55e;
+        --err: #f87171;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    }
+    .card {
+      width: min(500px, 92vw);
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 28px 30px;
+      box-shadow: 0 12px 36px rgba(0, 0, 0, 0.08);
+    }
+    h1 {
+      margin: 0 0 6px;
+      font-size: 20px;
+      font-weight: 600;
+    }
+    .sub {
+      margin: 0 0 20px;
+      font-size: 13px;
+      color: var(--muted);
+      line-height: 1.5;
+    }
+    label {
+      display: block;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--muted);
+      margin-bottom: 6px;
+    }
+    input[type="text"] {
+      width: 100%;
+      padding: 10px 12px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font-size: 14px;
+      outline: none;
+    }
+    input[type="text"]:focus {
+      border-color: var(--accent);
+    }
+    .presets {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin: 12px 0 18px;
+    }
+    .chip {
+      border: 1px solid var(--border);
+      background: var(--chip-bg);
+      color: var(--text);
+      border-radius: 999px;
+      padding: 5px 11px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .chip:hover {
+      border-color: var(--accent);
+    }
+    .row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    button.primary {
+      background: var(--accent);
+      color: #fff;
+      border: none;
+      border-radius: 10px;
+      padding: 10px 20px;
+      font-size: 14px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    button.primary:hover { background: var(--accent-hover); }
+    button.secondary {
+      background: var(--chip-bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 14px;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    .status {
+      margin-top: 14px;
+      font-size: 12.5px;
+      min-height: 20px;
+      color: var(--muted);
+      line-height: 1.5;
+    }
+    .status.ok { color: var(--ok); }
+    .status.err { color: var(--err); }
+    .hint {
+      margin-top: 18px;
+      padding-top: 14px;
+      border-top: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--muted);
+      line-height: 1.6;
+    }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11.5px;
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: var(--chip-bg);
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Router · 小r 统一工作台</h1>
+    <p class="sub">输入工作台中枢地址即可进入一体化 6 页签控制台（总览、对话、通信面板、共享记忆、Skills 与巡检）。</p>
+
+    <label for="urlInput">工作台 URL</label>
+    <input id="urlInput" type="text" placeholder="http://127.0.0.1:8788" autocomplete="off" />
+
+    <div class="presets">
+      <button class="chip" type="button" data-url="http://127.0.0.1:8788">WSL2 本机 (127.0.0.1:8788)</button>
+      <button class="chip" type="button" id="savedChip" style="display:none"></button>
+    </div>
+
+    <div class="row">
+      <div style="display:flex;gap:8px;">
+        <button class="primary" id="connectBtn" type="button">连接工作台</button>
+        <button class="secondary" id="testBtn" type="button">测试连通</button>
+      </div>
+      <label style="display:flex;align-items:center;gap:6px;margin:0;cursor:pointer;">
+        <input id="autoChk" type="checkbox" checked /> 下次自动进入
+      </label>
+    </div>
+
+    <div class="status" id="status"></div>
+
+    <div class="hint">
+      提示：随时可按 <code>Ctrl+,</code>（macOS 为 <code>⌘,</code>）或菜单栏「Router → 设置中枢地址」返回此页切换地址。
+      Windows 侧执行与同步请全部放在 WSL2 内运行（见 <code>install/WSL-GUIDE.md</code>）。
+    </div>
+  </div>
+
+  <script>
+    const KEY_URL = "xiaor_workbench_url";
+    const KEY_AUTO = "xiaor_workbench_autoconnect";
+    // Build-time optional default URL placeholder (replaced by CI if provided)
+    const BUILD_DEFAULT_URL = "__XIAOR_DEFAULT_URL__";
+    const FALLBACK_URL = (BUILD_DEFAULT_URL && BUILD_DEFAULT_URL.startsWith("http"))
+      ? BUILD_DEFAULT_URL
+      : "http://127.0.0.1:8788";
+
+    const urlInput = document.getElementById("urlInput");
+    const statusEl = document.getElementById("status");
+    const autoChk = document.getElementById("autoChk");
+    const savedChip = document.getElementById("savedChip");
+
+    function normalizeUrl(raw) {
+      let s = (raw || "").trim().replace(/\/+$/, "");
+      if (!s) return "";
+      if (!/^https?:\/\//i.test(s)) s = "http://" + s;
+      try {
+        const u = new URL(s);
+        if (u.protocol !== "http:" && u.protocol !== "https:") return "";
+        return u.origin;
+      } catch {
+        return "";
+      }
+    }
+
+    function setStatus(msg, cls = "") {
+      statusEl.textContent = msg;
+      statusEl.className = "status " + cls;
+    }
+
+    async function probe(baseUrl) {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 3000);
+      try {
+        const resp = await fetch(baseUrl + "/api/health", { mode: "cors", cache: "no-store", signal: ctrl.signal });
+        if (resp.ok) return { ok: true };
+        return { ok: false, reason: "HTTP " + resp.status };
+      } catch (e) {
+        // Fallback: no-cors opaque reachability check in case CORS header differs
+        try {
+          const ctrl2 = new AbortController();
+          const t2 = setTimeout(() => ctrl2.abort(), 2500);
+          await fetch(baseUrl + "/", { mode: "no-cors", cache: "no-store", signal: ctrl2.signal });
+          clearTimeout(t2);
+          return { ok: true };
+        } catch (e2) {
+          return { ok: false, reason: (e && e.name === "AbortError") ? "连接超时（3s）" : "无法连接目标端口" };
+        }
+      } finally {
+        clearTimeout(t);
+      }
+    }
+
+    async function connect(rawUrl, skipSave = false) {
+      const url = normalizeUrl(rawUrl);
+      if (!url) {
+        setStatus("请输入有效的 http:// 或 https:// 地址", "err");
+        return;
+      }
+      if (!skipSave) {
+        localStorage.setItem(KEY_URL, url);
+        localStorage.setItem(KEY_AUTO, autoChk.checked ? "1" : "0");
+      }
+      setStatus("正在检测中枢连通性：" + url + " …");
+      const r = await probe(url);
+      if (r.ok) {
+        setStatus("已连通，正在进入工作台…", "ok");
+        window.location.replace(url + "/");
+      } else {
+        setStatus("暂时连不上 " + url + "（" + r.reason + "）。请确认 Headscale / WSL2 服务已启动后重试。", "err");
+      }
+    }
+
+    document.querySelectorAll(".chip[data-url]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        urlInput.value = btn.dataset.url;
+      });
+    });
+
+    document.getElementById("connectBtn").addEventListener("click", () => connect(urlInput.value));
+    document.getElementById("testBtn").addEventListener("click", async () => {
+      const url = normalizeUrl(urlInput.value);
+      if (!url) return setStatus("地址格式无效", "err");
+      setStatus("正在检测 " + url + " …");
+      const r = await probe(url);
+      setStatus(r.ok ? "连通正常，可以点击「连接工作台」进入。" : "未连通：" + r.reason, r.ok ? "ok" : "err");
+    });
+    urlInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") connect(urlInput.value);
+    });
+
+    const saved = localStorage.getItem(KEY_URL) || FALLBACK_URL;
+    const auto = localStorage.getItem(KEY_AUTO) !== "0";
+    urlInput.value = saved;
+    autoChk.checked = auto;
+    if (saved && saved !== "http://127.0.0.1:8788") {
+      savedChip.style.display = "inline-block";
+      savedChip.textContent = "上次地址 (" + saved.replace(/^https?:\/\//, "") + ")";
+      savedChip.addEventListener("click", () => { urlInput.value = saved; });
+    }
+
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("config") !== "1" && auto && saved) {
+      connect(saved, true);
+    }
+  </script>
+</body>
+</html>

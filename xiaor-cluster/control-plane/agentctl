@@ -1191,6 +1191,7 @@ def cmd_send(args, fifo=None):
     agy_user_written = False
     agy_tools = []
     agy_seen_steps = set()
+    agy_last_step_usage = None
     env = _cli_env()
 
     if kind == "gemini":
@@ -1408,6 +1409,8 @@ def cmd_send(args, fifo=None):
                             agy_user_written = True
                         if _et == "step_update":
                             _su = _gev.get("step_update") or {}
+                            if isinstance(_su.get("usage"), dict) and (_su["usage"].get("input_tokens") or _su["usage"].get("cache_read_tokens")):
+                                agy_last_step_usage = _su["usage"]
                             if _su.get("step_type") == "tool" and _su.get("state") == "ACTIVE":
                                 _si = _su.get("step_index")
                                 if _si not in agy_seen_steps:
@@ -1485,7 +1488,9 @@ def cmd_send(args, fifo=None):
                     "uuid": str(uuid.uuid4()),
                     "message": {"role": "user", "content": raw_user_prompt},
                 })
-            _u = res_obj.get("usage") or {}
+            # agy 的 result.usage 是整场所有步骤的累计和（会导致上下文显示 200%+ 溢出）；
+            # 真实当前上下文占用取最后一步 step_update.usage 的单步 input_tokens + cache_read_tokens。
+            _u = agy_last_step_usage or res_obj.get("usage") or {}
             _blocks = list(agy_tools)
             _resp_txt = (res_obj.get("response") or "").strip()
             if not _resp_txt and res_obj.get("error"):
