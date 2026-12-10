@@ -3,7 +3,7 @@ import Foundation
 /// 远端 agentctl 的调用封装。所有读操作一次 ssh 拿 JSON，
 /// 发消息走长连接流式读取。
 enum Agentctl {
-    static let host = "fhy-center"
+    static let host = ProcessInfo.processInfo.environment["XIAOR_HUB_SSH"] ?? "your-hub-host"
     static let bin = "python3 -u $HOME/opt/bin/agentctl"
 
     /// 远端统一环境
@@ -48,11 +48,13 @@ enum Agentctl {
 
     // MARK: 写
 
-    /// 上传本地文件到 fhy-center 的 /data/agents/upload/，返回远端路径。
+    /// 上传本地文件到中心机的 /data/agents/upload/，返回远端路径。
     static func upload(_ local: URL) async -> String? {
         let stamp = Int(Date().timeIntervalSince1970)
-        let safe = local.lastPathComponent.replacingOccurrences(of: "'", with: "_")
-        let remote = "/data/agents/upload/\(stamp)-\(safe)"
+        let id = UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12)
+        let safe = local.lastPathComponent.replacingOccurrences(
+            of: "[^A-Za-z0-9._一-鿿-]+", with: "_", options: .regularExpression)
+        let remote = "/data/agents/upload/\(stamp)-\(id)-\(safe)"
         let (code, out) = await Tool.collect(
             "mkdir -p /data/agents/upload && echo ok", timeout: 15)
         guard code == 0, out.contains("ok") else { return nil }

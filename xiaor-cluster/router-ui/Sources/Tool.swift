@@ -68,55 +68,51 @@ enum Tool {
     /// 改成同步读管道：读到 EOF 再取退出码，顺序一定是完整的。
     static func collect(_ script: String, timeout: TimeInterval = 40,
                         stdinText: String? = nil) async -> (Int32, String) {
-        await withCheckedContinuation { cont in
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
-            p.arguments = [
-                "-o", "BatchMode=yes",
-                "-o", "ConnectTimeout=10",
-                "-o", "ServerAliveInterval=15",
-                "-o", "ServerAliveCountMax=4",
-                "-o", "ControlMaster=auto",
-                "-o", "ControlPath=/tmp/router-ssh-%h-%p",
-                "-o", "ControlPersist=300",
-                sshHost,
-                "bash -lc \(q(script))",
-            ]
-            let out = Pipe(), err = Pipe()
-            p.standardOutput = out
-            p.standardError = err
-            let inPipe: Pipe? = stdinText == nil ? nil : Pipe()
-            p.standardInput = inPipe ?? FileHandle.nullDevice
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+        p.arguments = [
+            "-o", "BatchMode=yes",
+            "-o", "ConnectTimeout=10",
+            "-o", "ServerAliveInterval=15",
+            "-o", "ServerAliveCountMax=4",
+            "-o", "ControlMaster=auto",
+            "-o", "ControlPath=/tmp/router-ssh-%h-%p",
+            "-o", "ControlPersist=300",
+            sshHost,
+            "bash -lc \(q(script))",
+        ]
+        let out = Pipe(), err = Pipe()
+        p.standardOutput = out
+        p.standardError = err
+        let inPipe: Pipe? = stdinText == nil ? nil : Pipe()
+        p.standardInput = inPipe ?? FileHandle.nullDevice
 
-            let guardLock = NSLock()
-            var finished = false
-            func finish(_ code: Int32, _ text: String) {
-                guardLock.lock()
-                let done = finished
-                finished = true
-                guardLock.unlock()
-                if done { return }
-                cont.resume(returning: (code, text))
+
+        do { try p.run() } catch {
+            return (-1, "无法启动 ssh: \(error.localizedDescription)")
+        }
+        let killer = DispatchWorkItem { if p.isRunning { p.terminate() } }
+        DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: killer)
+        defer { killer.cancel() }
+
+        async let output = readOutput(out)
+        async let errors = readOutput(err)
+        if let text = stdinText, let pipe = inPipe {
+            DispatchQueue.global().async {
+                try? pipe.fileHandleForWriting.write(contentsOf: Data(text.utf8))
+                try? pipe.fileHandleForWriting.close()
             }
+        }
+        let (stdout, stderr) = await (output, errors)
+        p.waitUntilExit()
+        return (p.terminationStatus, stdout.isEmpty ? stderr : stdout)
+    }
 
-            DispatchQueue.global(qos: .userInitiated).async {
-                do { try p.run() } catch {
-                    finish(-1, "无法启动 ssh: \(error.localizedDescription)")
-                    return
-                }
-                if let text = stdinText, let pipe = inPipe {
-                    pipe.fileHandleForWriting.write(Data(text.utf8))
-                    try? pipe.fileHandleForWriting.close()
-                }
-                let killer = DispatchWorkItem { if p.isRunning { p.terminate() } }
-                DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: killer)
-                let data = out.fileHandleForReading.readDataToEndOfFile()
-                let errData = err.fileHandleForReading.readDataToEndOfFile()
-                p.waitUntilExit()
-                killer.cancel()
-                let text = String(data: data, encoding: .utf8) ?? ""
-                let errText = String(data: errData, encoding: .utf8) ?? ""
-                finish(p.terminationStatus, text.isEmpty ? errText : text)
+    private static func readOutput(_ pipe: Pipe) async -> String {
+        await withCheckedContinuation { cont in
+            DispatchQueue.global().async {
+                let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                cont.resume(returning: String(decoding: data, as: UTF8.self))
             }
         }
     }

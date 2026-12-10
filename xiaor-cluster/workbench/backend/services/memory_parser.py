@@ -127,10 +127,26 @@ def load_memory_file(path: Path, include_entries: bool = True) -> dict[str, Any]
     }
 
 
-def resolve_md_path(memory_dir: Path, name: str, *, must_exist: bool = True) -> Path:
-    if not name or name.startswith(".") or not name.endswith(".md"):
-        raise ValueError("文件名必须是以 .md 结尾的非隐藏文件")
-    path = safe_child(memory_dir, name)
+def resolve_md_path(
+    memory_dir: Path, name: str, *, must_exist: bool = True, allow_subdirs: bool = False
+) -> Path:
+    if not isinstance(name, str) or not name.endswith(".md"):
+        raise ValueError("记忆文档路径必须以 .md 结尾")
+    parts = name.split("/")
+    if not allow_subdirs and len(parts) != 1:
+        raise ValueError("文件名不能包含目录")
+    candidate = memory_dir
+    if candidate.is_symlink():
+        raise ValueError("记忆目录不能为符号链接")
+    for part in parts:
+        if not part or part.startswith(".") or "\\" in part or "\x00" in part:
+            raise ValueError("记忆文档路径包含非法或隐藏段")
+        candidate = candidate / part
+        if candidate.is_symlink():
+            raise ValueError("记忆文档路径不能包含符号链接")
+    path = safe_child(memory_dir, *parts)
+    if path.exists() and not path.is_file():
+        raise ValueError("记忆文档必须是普通文件")
     if must_exist and not path.is_file():
         raise FileNotFoundError(f"记忆文件不存在：{name}")
     return path
@@ -143,7 +159,7 @@ def list_memory_state(memory_dir: Path, *, query: str = "", include_entries: boo
     raw_files = [
         load_memory_file(p, include_entries=include_entries or bool(q))
         for p in sorted(memory_dir.glob("*.md"))
-        if p.is_file() and not p.name.startswith(".")
+        if not p.is_symlink() and p.is_file() and not p.name.startswith(".")
     ]
     index = next((f for f in raw_files if f["name"] == INDEX_NAME), None)
     if index:
@@ -253,10 +269,12 @@ def update_memory_entry(
             trash_file,
             {
                 "kind": "entry_edit",
+                "replacement": replacement,
                 "file": name,
                 "line": s + 1,
                 "text": old_text,
                 "before": lines[s - 1] if s > 0 else None,
+                "after": lines[e + 1] if e + 1 < len(lines) else None,
                 "removed": lines[s : e + 1],
             },
         )
@@ -300,7 +318,7 @@ def delete_memory_file(memory_dir: Path, trash_file: Path, name: str) -> str:
     if name == INDEX_NAME:
         raise ValueError("MEMORY.md 是索引文件，不能整文件删除，请逐条编辑或删除")
     path = resolve_md_path(memory_dir, name, must_exist=True)
-    idx = memory_dir / INDEX_NAME
+    idx = resolve_md_path(memory_dir, INDEX_NAME, must_exist=False)
     keep: list[str] = []
     removed: list[str] = []
     if idx.is_file():
@@ -321,32 +339,80 @@ def delete_memory_file(memory_dir: Path, trash_file: Path, name: str) -> str:
     return tid
 
 
+class RestoreConflict(ValueError):
+    """The live entry cannot be identified safely from the backup."""
+
+
+def _restore_entry_edit(path: Path, rec: dict[str, Any]) -> None:
+    # Older backups have no record of the text the user saved after editing.
+    # In that case the live entry cannot safely be identified by line number.
+    replacement = rec.get("replacement")
+    if path.is_file() and isinstance(replacement, str):
+        lines = read_lines(path)
+        saved = replacement.split("\n")
+        i = int(rec["line"]) - 1
+        end = i + len(saved)
+        before = lines[i - 1] if 0 < i <= len(lines) else None
+        after = lines[end] if 0 <= end < len(lines) else None
+        ranges = entry_ranges(lines, split_frontmatter(lines)[0])
+        # The adjacent lines distinguish multi-entry replacements. An exact
+        # single entry may safely survive later edits to neighboring entries.
+        same_context = before == rec.get("before") and after == rec.get("after")
+        if i >= 0 and lines[i:end] == saved and ((i, end - 1) in ranges or same_context):
+            write_atomic(path, "\n".join(lines[:i] + rec["text"].split("\n") + lines[end:]))
+            return
+    raise RestoreConflict("无法确认当前条目与编辑时一致。已保留当前文件和回收站备份，请手动合并。")
+
+
 def restore_from_trash(memory_dir: Path, trash_file: Path, tid: str) -> None:
-    records = trash_read(trash_file)
-    rec = next((r for r in records if r.get("id") == tid), None)
+    rec = next((r for r in trash_read(trash_file) if r.get("id") == tid), None)
     if rec is None:
         raise LookupError("回收站里没有这条记录")
-    path = resolve_md_path(memory_dir, rec["file"], must_exist=False)
-    if rec.get("kind") == "file":
+    kind = rec.get("kind")
+    path = resolve_md_path(
+        memory_dir, rec.get("file"), must_exist=False, allow_subdirs=(kind == "conflict_backup")
+    )
+
+    if kind == "file":
         if path.exists():
             raise ValueError(f"{rec['file']} 已经存在，无法整文件恢复")
-        write_atomic(path, rec["text"])
         idx_lines = rec.get("index_lines") or []
-        if idx_lines:
-            append_block(memory_dir / INDEX_NAME, "\n".join(idx_lines))
-    else:
+        idx = resolve_md_path(memory_dir, INDEX_NAME, must_exist=False) if idx_lines else None
+        write_atomic(path, rec["text"])
+        if idx is not None:
+            append_block(idx, "\n".join(idx_lines))
+    elif kind in ("file_edit", "conflict_backup"):
+        if path.is_file():
+            trash_append(
+                trash_file,
+                {"kind": kind, "file": rec["file"], "text": path.read_text(encoding="utf-8", errors="replace")},
+            )
+        write_atomic(path, rec["text"])
+    elif kind == "entry_edit":
+        _restore_entry_edit(path, rec)
+    elif kind == "entry":
         if not path.is_file():
             raise ValueError(f"{rec['file']} 不存在，请先恢复整个文件")
         lines = read_lines(path)
         i = int(rec.get("line", 0)) - 1
-        if rec.get("kind") == "entry" and rec.get("removed") and 0 < i <= len(lines) and lines[i - 1] == rec.get("before"):
+        if rec.get("removed") and 0 <= i <= len(lines) and (i == 0 or lines[i - 1] == rec.get("before")):
             write_atomic(path, "\n".join(lines[:i] + rec["removed"] + lines[i:]))
         else:
             append_block(path, rec["text"])
-    trash_write(trash_file, [r for r in records if r.get("id") != tid])
+    else:
+        raise ValueError("无法识别备份类型，已保留回收站记录")
+    trash_write(trash_file, [r for r in trash_read(trash_file) if r.get("id") != tid])
+
+
+def conflict_files(memory_dir: Path) -> list[Path]:
+    directory = memory_dir / "conflicts"
+    if memory_dir.is_symlink() or directory.is_symlink() or not directory.is_dir():
+        return []
+    return sorted(p for p in directory.glob("*.conflict.md") if not p.name.startswith(".") and not p.is_symlink() and p.is_file())
 
 
 def parse_conflict_file(memory_dir: Path, snap_path: Path) -> dict[str, Any]:
+    snap_path = resolve_md_path(memory_dir, snap_path.relative_to(memory_dir).as_posix(), allow_subdirs=True)
     raw = snap_path.read_text(encoding="utf-8", errors="replace")
     target_m = re.search(r"^#\s*同步冲突归档[：:]\s*(.+?)\s*$", raw, re.M)
     target_file = target_m.group(1).strip() if target_m else ""
@@ -355,18 +421,25 @@ def parse_conflict_file(memory_dir: Path, snap_path: Path) -> dict[str, Any]:
     type_m = re.search(r"\*\*冲突类型\*\*[：:]\s*`?([^`\n]+)`?", raw, re.M)
     win_m = re.search(r"\*\*自动裁决\*\*[：:]\s*(.+?)\s*$", raw, re.M)
 
-    fences = re.findall(r"````markdown\n(.*?)\n````", raw, re.S)
-    marked_diff = fences[0] if len(fences) >= 1 else ""
-    remote_content = fences[1] if len(fences) >= 2 else ""
+    # The section boundary and final closing fence also disambiguate legacy
+    # four-backtick archives containing their own fenced code examples.
+    sections = re.search(
+        r"^## 一、[^\n]*\n\n(?P<fence>`{4,})markdown\n(?P<marked>.*?)\n(?P=fence)\n\n"
+        r"## 二、[^\n]*\n\n(?P=fence)markdown\n(?P<remote>.*)\n(?P=fence)[ \t\r\n]*\Z",
+        raw, re.M | re.S,
+    )
+    if sections:
+        marked_diff, remote_content = sections.group("marked", "remote")
+    else:
+        fences = re.findall(r"^(`{4,})markdown\n(.*?)\n\1$", raw, re.M | re.S)
+        marked_diff = fences[0][1] if fences else ""
+        remote_content = fences[1][1] if len(fences) >= 2 else ""
 
     current_content = ""
     if target_file:
-        try:
-            tp = safe_child(memory_dir, *Path(target_file).parts)
-            if tp.is_file():
-                current_content = tp.read_text(encoding="utf-8", errors="replace")
-        except ValueError:
-            pass
+        tp = resolve_md_path(memory_dir, target_file, must_exist=False, allow_subdirs=True)
+        if tp.is_file():
+            current_content = tp.read_text(encoding="utf-8", errors="replace")
 
     return {
         "filename": snap_path.name,

@@ -114,3 +114,24 @@ beszel:
   api_url: "http://127.0.0.1:8090"
   db_path: ""
   embed_allowed: false
+
+# 可通过 XIAOR_WORKBENCH_TOKEN 注入工作台令牌，避免在公开配置中保存密钥。
+workbench:
+  auth_token: ""
+  # 填写需要跨源访问工作台的完整源（协议、主机和端口）。
+  allowed_origins: []
+  # allowed_origins: ["https://your-workbench.example.org"]
+
+# 填写 SSH 主机别名以启用对应的只读状态采集。
+world_state:
+  hub_label: hub
+  services: ["xiaor-workbench.service", "xiaor-mem-sync.timer"]
+  clearml_queues: ["gpu-*"]   # 队列名称或 glob 模式
+  nas_host: ""
+  nas_volumes: ["/"]
+  nas_pipeline_dir: ""        # NAS 上含 role、pull、arch 子目录的绝对路径
+  win_host: ""
+
+# 可选，覆盖巡检报告中的忽略事项说明。
+# overseer:
+#   ignore_note: "临时停机维护的测试设备无需提醒。"

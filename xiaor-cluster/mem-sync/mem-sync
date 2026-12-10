@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""mem-sync: 可插拔多端共享记忆星型同步框架（Mac / fhy-center / 未来多端）。
+"""mem-sync: 可插拔多端共享记忆星型同步框架（mac-primary / hub-server / laptop）。
 
 设计原则：
-  1. 唯一真相：纯 Markdown 仓库，中心裸库跑在 24/7 在线的 fhy-center:/data/ai-memory.git（仅内网）。
+  1. 唯一真相：纯 Markdown 仓库，中心裸库跑在 24/7 在线的 ssh://hub-server/data/ai-memory.git（仅内网）。
   2. 可插拔后端：通过 SyncBackend 接口解耦传输层（当前实现 GitSyncBackend，后续可无缝替换）。
   3. 冲突策略（hub-order-lww-archive）：
      - 先做 Git 原生三方行级合并（不同文件或同文件不同行自动双保留，零丢失）；
      - 仅同一行冲突时，按到达中心的先后顺序由后提交者胜出（不依赖客户端本地时钟），
-       同时把落败端原文与冲突标记完整归档到仓库内 conflicts/ 并随同步回传到主端备查；
+       同时把两端冲突内容完整归档到仓库内 conflicts/ 并随同步回传到主端备查；
      - 删改冲突（一端删除、另一端修改）永远保留修改端，绝不静默丢数据。
   4. 跨平台、零第三方依赖（仅 Python 3 标准库 + git），支持 macOS / Linux / Windows。
 """
@@ -141,15 +141,28 @@ class GitSyncBackend(SyncBackend):
         env["GIT_TERMINAL_PROMPT"] = "0"
         return env
 
-    def _git(self, *args, check=True, timeout=45) -> subprocess.CompletedProcess:
+    def _git(self, *args, check=True, timeout=45, binary=False) -> subprocess.CompletedProcess:
         return subprocess.run(
             ["git", "-C", str(self.repo), *args],
             capture_output=True,
-            text=True,
+            text=not binary,
             env=self._env(),
             timeout=timeout,
             check=check,
         )
+
+    def _status_entries(self):
+        raw = self._git("status", "--porcelain", "-z", binary=True).stdout
+        fields = iter(raw.split(b"\0"))
+        entries = []
+        for field in fields:
+            if not field:
+                continue
+            status = field[:2].decode("ascii")
+            entries.append((status, os.fsdecode(field[3:])))
+            if "R" in status or "C" in status:
+                next(fields)  # -z reports destination first, then the original name.
+        return entries
 
     def _head(self) -> str:
         r = self._git("rev-parse", "--short", "HEAD", check=False)
@@ -157,9 +170,9 @@ class GitSyncBackend(SyncBackend):
 
     def _open_conflicts(self) -> list:
         cdir = self.repo / "conflicts"
-        if not cdir.is_dir():
+        if cdir.is_symlink() or not cdir.is_dir():
             return []
-        return sorted(p.name for p in cdir.glob("*.conflict.md"))
+        return sorted(p.name for p in cdir.glob("*.conflict.md") if not p.is_symlink() and p.is_file())
 
     def _recover_interrupted_merge(self):
         if (self.repo / ".git" / "MERGE_HEAD").exists():
@@ -170,15 +183,9 @@ class GitSyncBackend(SyncBackend):
         self._git("config", "user.email", f"{self.node}@ai-memory.local", check=False)
 
     def _commit_local_if_dirty(self) -> tuple[bool, str]:
-        st = self._git("status", "--porcelain", check=True).stdout.strip()
-        if not st:
+        files = [path for _, path in self._status_entries()]
+        if not files:
             return False, ""
-        files = []
-        for ln in st.splitlines():
-            part = ln[3:].strip()
-            if " -> " in part:
-                part = part.split(" -> ", 1)[1]
-            files.append(part)
         summary = ", ".join(files[:3]) + (f" (+{len(files)-3})" if len(files) > 3 else "")
         self._git("add", "-A", check=True)
         # Re-check staged diff (in case only ignored files touched)
@@ -206,50 +213,82 @@ class GitSyncBackend(SyncBackend):
         parts = r.stdout.strip().split()
         return int(parts[0]), int(parts[1])
 
+    def _unmerged_stages(self):
+        stages = {}
+        raw = self._git("ls-files", "-u", "-z", binary=True).stdout
+        for record in raw.split(b"\0"):
+            if record:
+                metadata, path = record.split(b"\t", 1)
+                mode, oid, stage = metadata.split()
+                stages.setdefault(os.fsdecode(path), {})[int(stage)] = (mode, oid)
+        return stages
+
+    def _stage_text(self, entry, missing):
+        if entry is None:
+            return missing
+        mode, oid = entry
+        if mode not in (b"100644", b"100755", b"120000"):
+            raise ValueError(f"无法将 Git 索引模式 {mode!r} 归档为文档")
+        # For mode 120000 the blob itself contains only the link target.
+        blob = self._git("cat-file", "blob", oid.decode("ascii"), binary=True).stdout
+        return blob.decode("utf-8", errors="replace")
+
+    @staticmethod
+    def _create_snapshot(path: Path, body: str):
+        # Pin the parent while opening the file, even if a concurrent merge
+        # replaces conflicts/ with a link. Windows uses exclusive creation.
+        if path.parent.is_symlink():
+            raise ValueError("冲突归档目录不能为符号链接")
+        if os.open in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW"):
+            directory = os.open(path.parent, os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                fd = os.open(path.name, flags, 0o644, dir_fd=directory)
+            finally:
+                os.close(directory)
+            snapshot = os.fdopen(fd, "w", encoding="utf-8")
+        else:
+            snapshot = path.open("x", encoding="utf-8")
+        with snapshot:
+            snapshot.write(body)
+
     def _archive_and_resolve_conflicts(self) -> list[str]:
-        """同一行冲突：按后到达中心者胜出（当前节点 --ours），将落败的 origin 版本与完整冲突标记归档到 conflicts/。
-        删改冲突（本地删、远端改）保留远端修改版，防止静默丢数据。
-        """
-        u = self._git("status", "--porcelain", check=True).stdout.splitlines()
-        unmerged = []
-        for ln in u:
-            xy = ln[:2]
-            if xy in ("UU", "AA", "DD", "AU", "UA", "DU", "UD"):
-                unmerged.append((xy, ln[3:].strip()))
+        unmerged = self._unmerged_stages()
         if not unmerged:
             return []
 
         cdir = self.repo / "conflicts"
-        cdir.mkdir(parents=True, exist_ok=True)
-        stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+        if cdir.is_symlink():
+            raise ValueError("冲突归档目录不能为符号链接")
+        cdir.mkdir(exist_ok=True)
+        safe_node = re.sub(r"[^A-Za-z0-9._\-\u4e00-\u9fff]+", "_", self.node)
+        statuses = {(1,): "DD", (2,): "AU", (3,): "UA", (1, 2): "UD",
+                    (1, 3): "DU", (2, 3): "AA", (1, 2, 3): "UU"}
         created = []
 
-        for xy, rel in unmerged:
+        for rel, stages in unmerged.items():
+            xy = statuses[tuple(sorted(stages))]
             safe = re.sub(r"[^A-Za-z0-9._\-\u4e00-\u9fff]+", "_", rel)
-            snap_name = f"{stamp}-{self.node}-{safe}.conflict.md"
+            stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+            snap_name = f"{stamp}-{safe_node}-{safe}.conflict.md"
             snap_path = cdir / snap_name
+            local_txt = self._stage_text(stages.get(2), "(本地已删除)")
+            remote_txt = self._stage_text(stages.get(3), "(远端无此文件)")
+            marked = f"<<<<<<< ours\n{local_txt}\n=======\n{remote_txt}\n>>>>>>> theirs"
 
-            # Read current conflict-marked content on disk (if exists)
-            cur_path = self.repo / rel
-            marked = cur_path.read_text(encoding="utf-8", errors="replace") if cur_path.is_file() else "(本地已删除)"
-            remote_show = self._git("show", f"origin/{self.branch}:{rel}", check=False)
-            remote_txt = remote_show.stdout if remote_show.returncode == 0 else "(远端无此文件)"
+            # A document may itself contain fenced Markdown examples.
+            longest_run = max((len(run.group()) for run in re.finditer(r"`{4,}", marked)), default=3)
+            fence = "`" * (longest_run + 1)
 
-            if xy == "DU":
-                # Deleted locally, modified remotely -> preserve modified remote version!
-                winner = f"origin/{self.branch} (保留修改端，避免删除覆盖新改动)"
-                self._git("checkout", "--theirs", "--", rel, check=True)
-                self._git("add", "--", rel, check=True)
-            elif xy == "UD":
-                # Modified locally, deleted remotely -> preserve modified local version!
-                winner = f"{self.node} (保留修改端，避免删除覆盖新改动)"
-                self._git("checkout", "--ours", "--", rel, check=True)
-                self._git("add", "--", rel, check=True)
+            if 2 in stages:
+                winner = f"{self.node} (保留本地修改)"
+                side = "--ours"
+            elif 3 in stages:
+                winner = f"origin/{self.branch} (保留远端修改)"
+                side = "--theirs"
             else:
-                # Both modified same line (UU / AA / etc.): later arrival at hub (this node) wins!
-                winner = f"{self.node} (后同步至中心胜出 · hub-order LWW)"
-                self._git("checkout", "--ours", "--", rel, check=True)
-                self._git("add", "--", rel, check=True)
+                winner = "两端均删除"
+                side = None
 
             snap_body = (
                 f"# 同步冲突归档：{rel}\n\n"
@@ -258,11 +297,18 @@ class GitSyncBackend(SyncBackend):
                 f"- **冲突类型**：`{xy}`\n"
                 f"- **自动裁决**：{winner}\n"
                 f"- **处理方式**：主文件已采用胜出版本；如发现落败版本中有需保留的条目，请补回 `{rel}` 后运行 `mem-sync conflicts --resolve {snap_name}` 归档清理本文件。\n\n"
-                f"## 一、合并冲突标记原文\n\n````markdown\n{marked}\n````\n\n"
-                f"## 二、落败/远端对照版本（`origin/{self.branch}:{rel}`）\n\n````markdown\n{remote_txt}\n````\n"
+                f"## 一、索引阶段双方内容\n\n{fence}markdown\n{marked}\n{fence}\n\n"
+                f"## 二、落败/远端对照版本（`origin/{self.branch}:{rel}`）\n\n{fence}markdown\n{remote_txt}\n{fence}\n"
             )
-            snap_path.write_text(snap_body, encoding="utf-8")
-            self._git("add", "--", str(snap_path.relative_to(self.repo)), check=True)
+            # Reserve the snapshot before changing the index. Exclusive creation
+            # also refuses dangling symlinks and preserves earlier snapshots.
+            self._create_snapshot(snap_path, snap_body)
+            if side is None:
+                self._git("--literal-pathspecs", "rm", "--", rel)
+            else:
+                self._git("--literal-pathspecs", "checkout", side, "--", rel)
+                self._git("--literal-pathspecs", "add", "--", rel)
+            self._git("--literal-pathspecs", "add", "--", str(snap_path.relative_to(self.repo)))
             created.append(snap_name)
 
         self._git(
@@ -390,7 +436,7 @@ class GitSyncBackend(SyncBackend):
     def status(self) -> dict:
         if not (self.repo / ".git").exists():
             return {"ok": False, "state": "uninitialized", "node": self.node, "repo": str(self.repo)}
-        dirty = len(self._git("status", "--porcelain", check=False).stdout.strip().splitlines())
+        dirty = len(self._status_entries())
         ahead, behind = self._ahead_behind()
         return {
             "ok": True,
@@ -428,11 +474,11 @@ def make_backend(cfg: dict) -> SyncBackend:
 
 def check_index(repo: Path) -> dict:
     idx = repo / "MEMORY.md"
-    if not idx.is_file():
+    if idx.is_symlink() or not idx.is_file():
         return {"ok": False, "error": "MEMORY.md missing"}
     text = idx.read_text(encoding="utf-8", errors="replace")
     linked = set(re.findall(r"\]\(([^)\s]+\.md)\)", text))
-    actual = {p.name for p in repo.glob("*.md") if not p.name.startswith(".") and p.name != "MEMORY.md"}
+    actual = {p.name for p in repo.glob("*.md") if not p.is_symlink() and p.is_file() and not p.name.startswith(".") and p.name != "MEMORY.md"}
     unlisted = sorted(actual - linked)
     missing = sorted(linked - actual)
     return {"ok": not missing, "total_md": len(actual), "indexed": len(linked), "unlisted": unlisted, "missing": missing}
@@ -456,8 +502,8 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_init = sub.add_parser("init", help="初始化或接入一台设备到共享记忆中心库")
-    p_init.add_argument("--node", required=True, help="设备节点名，如 mac-primary / fhy-center-router / fhy-laptop")
-    p_init.add_argument("--remote", required=True, help="中心裸库地址，如 ssh://fhy-center/data/ai-memory.git 或 /data/ai-memory.git")
+    p_init.add_argument("--node", required=True, help="设备节点名，如 mac-primary / hub-server / laptop")
+    p_init.add_argument("--remote", required=True, help="中心裸库地址，如 ssh://hub-server/data/ai-memory.git 或 /data/ai-memory.git")
     p_init.add_argument("--repo", default=str(Path.home() / ".ai-memory"), help="本地记忆目录")
     p_init.add_argument("--role", choices=["primary", "assistant", "client"], default="client")
     p_init.add_argument("--branch", default="main")
@@ -536,7 +582,7 @@ def main():
         cdir = be.repo / "conflicts"
         if args.resolve:
             target = cdir / Path(args.resolve).name
-            if not target.is_file():
+            if cdir.is_symlink() or target.is_symlink() or not target.is_file():
                 print(f"未找到冲突文件：{target}", file=sys.stderr)
                 return 1
             target.unlink()
@@ -550,7 +596,7 @@ def main():
                 return 0
             print("已删除本地文件，但同步锁忙，稍后自动同步。")
             return 0
-        files = sorted(p.name for p in cdir.glob("*.conflict.md")) if cdir.is_dir() else []
+        files = be._open_conflicts()
         if not files:
             print("当前没有待审冲突快照。")
         else:

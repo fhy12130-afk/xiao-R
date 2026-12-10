@@ -18,6 +18,9 @@
 | `WORKBENCH_PORT` | `8788` | HTTP 监听端口 |
 | `WORKBENCH_STATIC_DIR` | `${XIAOR_HOME}/workbench/static` | 免构建前端静态文件目录 |
 | `WORKBENCH_MODE` | 自动识别（存在 `workers/` 则 `cluster`，否则 `standalone`） | 运行模式 |
+| `XIAOR_WORKBENCH_TOKEN` | `workbench.auth_token` 或空 | 配置后重启。浏览器输入令牌登录，API 客户端发送 `Authorization: Bearer <token>` 或 `X-Xiaor-Token` |
+| `XIAOR_ALLOWED_ORIGINS` | `workbench.allowed_origins` 或空 | 额外信任的完整来源，包含协议、主机和端口。环境变量用逗号分隔，YAML 用列表 |
+| `XIAOR_ALLOWED_HOSTS` | 空 | 用逗号分隔的额外工作台主机名，例如反向代理使用的域名。回环主机、具体监听地址和已配置来源的主机自动获准 |
 | `AGENT_MAIL_URL` | `http://127.0.0.1:8765` | 本机 `mcp_agent_mail` 内部地址；置空表示关闭第 3 页签 |
 | `AGENT_MAIL_TOKEN` | 空 | 可选内部 Bearer Token |
 | `BESZEL_URL` | 读取 `xiaor.yaml` | 可选 Beszel 监控入口 URL |

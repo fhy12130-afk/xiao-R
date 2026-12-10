@@ -16,6 +16,7 @@ import {
 
 let container = null;
 let pollTimer = null;
+let viewRevision = 0;
 
 const chatState = {
   targets: [],
@@ -119,7 +120,7 @@ function renderThinkingCapsule(text) {
         <span class="chev">${icon('chevronRight', 13)}</span>
         ${icon('sparkles', 13)}
         <span>思考过程</span>
-        <span style="color:var(--text-tertiary);font-size:11px;margin-left:4px">${text.length} 字</span>
+        <span style="color:var(--text-tertiary);font-size:11px;margin-left:4px">${esc(text.length)} 字</span>
       </summary>
       <div class="thinking-body">${esc(text)}</div>
     </details>`;
@@ -324,7 +325,7 @@ function renderTargetsPane() {
           <div class="target-ctx">
             <div class="progress-track thin" style="flex:1"><div class="progress-fill ${pctCls}" style="width:${Math.min(100, pct)}%"></div></div>
             <span class="tabular">${pct.toFixed(0)}%</span>
-            <span>${t.sessions || 0}段</span>
+            <span>${esc(t.sessions || 0)}段</span>
           </div>` : ''}
       </div>`;
   };
@@ -388,7 +389,7 @@ function renderSessionsPane() {
         </div>
         <div class="session-meta">
           <span>${formatRelativeTime(s.mtime || s.last)}</span>
-          <span class="tabular">${s.percent ? `${Number(s.percent).toFixed(0)}%` : `${s.turns || 0}轮`}</span>
+          <span class="tabular">${s.percent ? `${Number(s.percent).toFixed(0)}%` : `${esc(s.turns || 0)}轮`}</span>
         </div>
         <div class="session-actions">
           <button type="button" class="icon-btn subtle" data-pin-sid="${esc(s.id)}" title="${s.pinned ? '取消置顶' : '置顶'}">${icon('pin', 12)}</button>
@@ -546,9 +547,9 @@ function renderChatHeader() {
       </div>
     </div>
     <div class="chat-header-right">
-      ${chatState.tokens ? `<span class="pill tabular" title="当前会话上下文占用">${formatTokens(chatState.tokens)} · ${Number(chatState.percent || 0).toFixed(1)}%</span>` : ''}
+      ${chatState.tokens ? `<span class="pill tabular" title="当前会话上下文占用">${esc(formatTokens(chatState.tokens))} · ${Number(chatState.percent || 0).toFixed(1)}%</span>` : ''}
       <button type="button" class="btn btn-xs ${chatState.showTodos ? 'btn-primary' : ''}" id="chat-btn-todos" title="查看任务清单">
-        ${icon('listChecks', 13)} 任务${todosCount ? ` (${todosCount})` : ''}
+        ${icon('listChecks', 13)} 任务${todosCount ? ` (${esc(todosCount)})` : ''}
       </button>
       <button type="button" class="icon-btn subtle" id="chat-btn-reload-tr" title="重新拉取对话记录">${icon('refresh', 14)}</button>
     </div>`;
@@ -694,7 +695,7 @@ function renderComposerBar() {
           <span class="attach-chip">
             ${a.is_image && a.preview_url ? `<img src="${esc(a.preview_url)}" alt="" style="width:18px;height:18px;border-radius:3px;object-fit:cover" />` : icon('fileText', 12)}
             <span>${esc(a.orig_name || a.name)}</span>
-            <span style="opacity:0.7">${formatBytes(a.size)}</span>
+            <span style="opacity:0.7">${esc(formatBytes(a.size))}</span>
             <button type="button" class="icon-btn subtle" data-rm-attach="${idx}" style="width:16px;height:16px">${icon('x', 11)}</button>
           </span>
         `).join('')}
@@ -713,7 +714,10 @@ function renderComposerBar() {
   const stopBtn = container?.querySelector('#chat-btn-stop');
   const sendBtn = container?.querySelector('#chat-btn-send');
   const inp = container?.querySelector('#chat-input');
-  if (stopBtn) stopBtn.classList.toggle('hidden', !chatState.streaming);
+  if (stopBtn) {
+    stopBtn.classList.toggle('hidden', !chatState.streaming);
+    stopBtn.disabled = !chatState.currentJobId;
+  }
   if (sendBtn) {
     sendBtn.innerHTML = chatState.streaming && chatState.currentJobId
       ? `${icon('bolt', 14)} 插话`
@@ -758,9 +762,21 @@ function renderComposerBar() {
       </div>`;
 
     foot.querySelector('#chat-sel-model')?.addEventListener('change', async (e) => {
-      chatState.model = e.target.value;
-      if (e.target.value) {
-        try { await api.patchTargetConfig(chatState.currentTarget, { model: e.target.value }); } catch {}
+      const target = chatState.currentTarget;
+      const model = e.target.value;
+      const previousModel = chatState.model;
+      const previousDefault = cfg.model;
+      chatState.model = model;
+      cfg.model = model;
+      try {
+        await api.patchTargetConfig(target, { model });
+      } catch (err) {
+        showToast(err.message, 'error');
+        if (chatState.currentTarget === target && chatState.model === model) {
+          cfg.model = previousDefault;
+          chatState.model = previousModel;
+          renderComposerBar();
+        }
       }
     });
     foot.querySelector('#chat-sel-perm')?.addEventListener('change', async (e) => {
@@ -998,7 +1014,8 @@ async function toggleTargetSchedule(name, wantRunning) {
 }
 
 function startNewSession() {
-  if (chatState.streaming) handleStop();
+  viewRevision++;
+  detachStream();
   chatState.currentSid = null;
   chatState.history = [];
   chatState.liveMessages = [];
@@ -1012,9 +1029,14 @@ function startNewSession() {
 }
 
 async function selectTarget(name) {
-  if (chatState.streaming && name !== chatState.currentTarget) {
-    handleStop();
-  }
+  if (chatState.streaming && chatState.currentTarget === name) return;
+  const revision = ++viewRevision;
+  detachStream();
+  chatState.sessions = [];
+  chatState.config = null;
+  chatState.commands = null;
+  chatState.todos = null;
+  chatState.model = '';
   chatState.currentTarget = name;
   chatState.currentSid = null;
   chatState.history = [];
@@ -1036,7 +1058,7 @@ async function selectTarget(name) {
 
     renderAllPanes();
     // Auto-select latest session if available
-    if (chatState.sessions.length) {
+    if (viewRevision === revision && chatState.sessions.length) {
       await loadSessionTranscript(chatState.sessions[0].id);
     }
   } catch (err) {
@@ -1057,18 +1079,21 @@ function updateRunningSids(jobs) {
 }
 
 async function loadSessionTranscript(sid) {
-  if (!sid) return;
-  if (chatState.streaming && sid !== chatState.currentSid) {
-    handleStop();
-  }
+  if (!sid || (chatState.streaming && chatState.currentSid === sid)) return;
+  const revision = ++viewRevision;
+  detachStream();
+  chatState.history = [];
+  chatState.tokens = 0;
+  chatState.percent = 0;
   chatState.currentSid = sid;
   chatState.liveMessages = [];
-  renderSessionsPane();
+  renderAllPanes();
 
   const target = chatState.currentTarget;
   try {
     const tr = await api.getTranscript(target, sid, 500);
-    if (chatState.currentTarget !== target || chatState.currentSid !== sid) return;
+    if (viewRevision !== revision || chatState.currentTarget !== target || chatState.currentSid !== sid) return;
+    if ((tr.sid ?? tr.id) !== sid) throw new Error('返回的会话 ID 不匹配');
     chatState.history = tr.messages || [];
     chatState.tokens = tr.tokens || 0;
     chatState.percent = tr.percent || 0;
@@ -1080,28 +1105,25 @@ async function loadSessionTranscript(sid) {
     const scroller = container?.querySelector('#chat-stream');
     if (scroller) scroller.scrollTop = scroller.scrollHeight;
   } catch (err) {
-    showToast(`加载对话历史失败：${err.message}`, 'error');
+    if (viewRevision === revision) showToast(`加载对话历史失败：${err.message}`, 'error');
   }
+}
+
+function detachStream() {
+  chatState.abortController?.abort();
+  chatState.abortController = null;
+  chatState.streaming = false;
+  chatState.currentJobId = null;
 }
 
 async function handleStop() {
   const jobId = chatState.currentJobId;
-  if (chatState.abortController) {
-    chatState.abortController.abort();
-    chatState.abortController = null;
-  }
-  chatState.streaming = false;
-  chatState.currentJobId = null;
-  const last = chatState.liveMessages[chatState.liveMessages.length - 1];
-  if (last) last.finished = true;
-  renderComposerBar();
-  renderStream(false);
-
-  if (jobId) {
-    try {
-      await api.cancelJob(jobId);
-      showToast('已请求取消当前任务', 'info');
-    } catch {}
+  if (!jobId) return;
+  try {
+    await api.cancelJob(jobId);
+    showToast('已请求取消当前任务', 'info');
+  } catch (err) {
+    showToast(`取消任务失败：${err.message}`, 'error');
   }
 }
 
@@ -1122,8 +1144,10 @@ async function handleSend() {
   if (chatState.streaming && chatState.currentJobId) {
     inp.value = '';
     autoResizeTextarea(inp);
+    const controller = chatState.abortController;
     try {
       await api.injectJob(chatState.currentJobId, text);
+      if (controller.signal.aborted) return;
       chatState.liveMessages.push({
         role: 'user',
         blocks: [{ kind: 'text', text: `[插话] ${text}` }],
@@ -1138,6 +1162,8 @@ async function handleSend() {
     return;
   }
 
+  if (chatState.streaming) return; // The start request has not returned its job ID yet.
+  viewRevision++;
   const images = chatState.attachments.map((a) => a.path);
   const attachNames = chatState.attachments.map((a) => a.orig_name || a.name);
   inp.value = '';
@@ -1165,7 +1191,8 @@ async function handleSend() {
   chatState.liveMessages.push(assistantMsg);
   chatState.streaming = true;
   chatState.currentJobId = null;
-  chatState.abortController = new AbortController();
+  const controller = new AbortController();
+  chatState.abortController = controller;
 
   renderComposerBar();
   renderStream(true);
@@ -1184,9 +1211,9 @@ async function handleSend() {
 
   try {
     await api.sendChatSSE(target, payload, {
-      signal: chatState.abortController.signal,
+      signal: controller.signal,
       onEvent: (eventName, data) => {
-        if (!data || typeof data !== 'object') return;
+        if (controller.signal.aborted || !data || typeof data !== 'object') return;
         if (eventName === 'job') {
           chatState.currentJobId = data.job_id || null;
           renderComposerBar();
@@ -1199,6 +1226,9 @@ async function handleSend() {
           renderComposerBar();
         } else if (eventName === 'delta') {
           applyDeltaBlock(assistantMsg, data);
+          renderStream(true);
+        } else if (eventName === 'error') {
+          assistantMsg.blocks.push({ kind: 'error', text: data.error || '读取任务事件失败' });
           renderStream(true);
         } else if (eventName === 'done') {
           if (data.session_id) chatState.currentSid = data.session_id;
@@ -1214,35 +1244,56 @@ async function handleSend() {
       },
     });
   } catch (err) {
-    if (err.name !== 'AbortError') {
+    if (!controller.signal.aborted && err.name !== 'AbortError') {
       assistantMsg.blocks.push({ kind: 'error', text: err.message || '流式连接中断' });
       showToast(`发送失败：${err.message}`, 'error');
     }
   } finally {
     assistantMsg.finished = true;
-    chatState.streaming = false;
-    chatState.currentJobId = null;
-    chatState.abortController = null;
-    renderComposerBar();
-    renderStream(true);
-    // Refresh sessions & targets silently after turn completes
-    refreshAfterTurn(target);
+    if (chatState.abortController === controller) {
+      chatState.streaming = false;
+      chatState.currentJobId = null;
+      chatState.abortController = null;
+      renderComposerBar();
+      renderStream(true);
+      refreshAfterTurn(target);
+    }
   }
 }
 
 function applyDeltaBlock(msg, delta) {
   const kind = delta.kind || 'text';
   const text = delta.text || '';
-  if (delta.append && (kind === 'text' || kind === 'thinking')) {
-    const last = msg.blocks[msg.blocks.length - 1];
-    if (last && last.kind === kind) {
-      last.text += text;
-      return;
+  if (kind === 'text' || kind === 'thinking') {
+    // Claude streams indexed partial blocks, then confirms them in an assistant message.
+    const matches = (b) => b.partial && b.kind === kind
+      && (!delta.message_id || !b.messageId || b.messageId === delta.message_id);
+    if (delta.complete) {
+      // Some runners emit a separate one-element confirmation for each block.
+      const partial = msg.blocks.find((b) => matches(b) && b.text === text)
+        || msg.blocks.find((b) => matches(b) && b.blockIndex === delta.block_index);
+      if (partial) {
+        partial.text = text;
+        partial.partial = false;
+        return;
+      }
+    } else if (delta.append) {
+      const last = msg.blocks[msg.blocks.length - 1];
+      const partial = delta.block_index != null
+        ? msg.blocks.find((b) => matches(b) && b.blockIndex === delta.block_index)
+        : last && matches(last) && last;
+      if (partial) {
+        partial.text += text;
+        return;
+      }
     }
   }
   msg.blocks.push({
     kind,
     text,
+    partial: !!delta.append,
+    messageId: delta.message_id,
+    blockIndex: delta.block_index,
     name: delta.name || undefined,
     error: !!delta.error,
     todos: delta.todos || undefined,

@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import sys
 from pathlib import Path
@@ -13,6 +12,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from ..config import settings
+from ..security import redact_mcp_secrets
 from ..services.agentctl_svc import call_agentctl, validate_target_name
 from ..services.shell_util import backup_file, parse_json_output, run_cmd, safe_child, write_atomic
 
@@ -405,7 +405,6 @@ async def skills_matrix_toggle(body: MatrixToggleRequest) -> dict[str, Any]:
     manifest_path = hub_dir / "manifest.yaml"
 
     output = ""
-    cli_handled = False
     applied = False
     if settings.skills_sync_bin:
         sub = "enable" if body.enabled else "disable"
@@ -413,20 +412,14 @@ async def skills_matrix_toggle(body: MatrixToggleRequest) -> dict[str, Any]:
         if body.apply:
             argv.append("--apply")
         code, parsed, out, err = await _run_skills_sync(argv, timeout=30)
-        if code == 0:
-            cli_handled = True
-            output = (out or "").strip()
-            applied = bool((parsed or {}).get("applied", body.apply)) if isinstance(parsed, dict) else body.apply
-
-    if not cli_handled:
+        if code != 0:
+            raise _err(409, (err or out or "skills-sync 拒绝修改清单")[:300], "TOGGLE_FAILED")
+        output = (out or "").strip()
+        applied = bool(parsed.get("applied", body.apply)) if isinstance(parsed, dict) else body.apply
+    else:
         ok = _mutate_manifest_target(manifest_path, body.target_id, body.skill_id, body.enabled)
         if not ok:
             raise _err(404, f"未在 manifest.yaml 中找到目标 {body.target_id}", "TARGET_NOT_FOUND")
-        if body.apply and settings.skills_sync_bin:
-            code, _, out, err = await _run_skills_sync(["apply", "--json"], timeout=35)
-            applied = code == 0
-            if out or err:
-                output = (output + "\n" + (out or err)).strip()
 
     refreshed = await skills_matrix()
     target = next((t for t in refreshed["targets"] if t["id"] == body.target_id), None)
@@ -631,7 +624,7 @@ async def save_mcp_server(target: str, body: McpSaveRequest) -> dict[str, Any]:
         )
         if not isinstance(parsed, dict) or not parsed.get("ok"):
             raise _err(400, str((parsed or {}).get("error") or err or out or "保存 MCP 失败")[:300])
-        return parsed
+        return redact_mcp_secrets(parsed)
 
     # Standalone fallback when agentctl is absent
     _, cfg_dir = await _get_target_cfg_dir(target)
@@ -653,7 +646,7 @@ async def save_mcp_server(target: str, body: McpSaveRequest) -> dict[str, Any]:
             entry["headers"] = body.headers
     servers[body.name] = entry
     _write_json_600(cj_path, cj)
-    return {"ok": True, "name": body.name, "entry": entry}
+    return {"ok": True, "name": body.name, "entry": redact_mcp_secrets(entry)}
 
 
 @router.delete("/api/mcp/targets/{target}/servers/{name}")

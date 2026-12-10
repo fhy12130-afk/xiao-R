@@ -6,7 +6,6 @@ import re
 import sqlite3
 import sys
 import time
-from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -14,7 +13,7 @@ import yaml
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from ..config import load_yaml_safe, settings
+from ..config import load_yaml_safe, load_yaml_strict, settings
 from ..services.shell_util import backup_file, now_iso, run_cmd, write_atomic
 
 router = APIRouter(prefix="/api/patrol", tags=["patrol"])
@@ -116,7 +115,10 @@ async def get_patrol_config() -> dict[str, Any]:
 @router.put("/config")
 async def put_patrol_config(body: PatrolConfigUpdateRequest) -> dict[str, Any]:
     cfg_path = settings.xiaor_config
-    raw = load_yaml_safe(cfg_path)
+    try:
+        raw = load_yaml_strict(cfg_path)
+    except ValueError as exc:
+        raise _err(400, str(exc), "INVALID_CONFIG") from exc
 
     if body.patrol is not None:
         p = dict(raw.get("patrol") or {}) if isinstance(raw.get("patrol"), dict) else {}

@@ -66,6 +66,23 @@ def load_yaml_safe(path: Path) -> dict[str, Any]:
         return {}
 
 
+def load_yaml_strict(path: Path) -> dict[str, Any]:
+    """An absent configuration may be created. An unreadable one must survive."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        if path.is_symlink():
+            raise ValueError("xiaor.yaml 指向的文件不存在")
+        return {}
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        raise ValueError("xiaor.yaml 的 YAML 语法无效") from exc
+    if not isinstance(data, dict):
+        raise ValueError("xiaor.yaml 的根节点必须是映射")
+    return data
+
+
 @dataclass(frozen=True)
 class Settings:
     xiaor_home: Path
@@ -93,6 +110,10 @@ class Settings:
     memory_dir_override: str
     skills_hub_dir_override: str
     mode: str
+    auth_token: str = ""
+    allowed_origins: tuple[str, ...] = ()
+    allowed_hosts: tuple[str, ...] = ()
+    security_config_unreadable: bool = False
 
     @property
     def memory_dir(self) -> Path:
@@ -170,6 +191,26 @@ def build_settings() -> Settings:
     xiaor_home = _default_xiaor_home()
     router_dir = Path(os.environ.get("XIAOR_ROUTER_DIR", "") or (xiaor_home / "router")).expanduser()
     xiaor_config = Path(os.environ.get("XIAOR_CONFIG", "") or (router_dir / "xiaor.yaml")).expanduser()
+
+    try:
+        workbench = load_yaml_strict(xiaor_config).get("workbench", {})
+        security_config_unreadable = False
+    except (OSError, ValueError):
+        # A malformed configuration may contain the only authentication token.
+        # Keep the health endpoint available while denying protected requests.
+        workbench = {}
+        security_config_unreadable = True
+    if not isinstance(workbench, dict):
+        raise ValueError("workbench 必须是映射")
+    auth_token = os.environ.get("XIAOR_WORKBENCH_TOKEN", "").strip() or workbench.get("auth_token", "")
+    if not isinstance(auth_token, str):
+        raise ValueError("workbench.auth_token 必须是字符串")
+    origins = os.environ.get("XIAOR_ALLOWED_ORIGINS", workbench.get("allowed_origins", []))
+    if isinstance(origins, str):
+        origins = origins.split(",")
+    if not isinstance(origins, list) or not all(isinstance(item, str) for item in origins):
+        raise ValueError("workbench.allowed_origins 必须是来源列表")
+    allowed_hosts = os.environ.get("XIAOR_ALLOWED_HOSTS", "").split(",")
 
     raw_hosts = os.environ.get("WORKBENCH_HOST", "127.0.0.1").strip()
     hosts = tuple(h.strip() for h in raw_hosts.split(",") if h.strip()) or ("127.0.0.1",)
@@ -257,6 +298,10 @@ def build_settings() -> Settings:
         memory_dir_override=os.environ.get("MEMORY_DIR", "").strip(),
         skills_hub_dir_override=os.environ.get("SKILLS_HUB_DIR", "").strip(),
         mode=mode,
+        auth_token=auth_token.strip(),
+        security_config_unreadable=security_config_unreadable,
+        allowed_origins=tuple(item.strip() for item in origins if item.strip()),
+        allowed_hosts=tuple(item.strip() for item in allowed_hosts if item.strip()),
     )
 
 

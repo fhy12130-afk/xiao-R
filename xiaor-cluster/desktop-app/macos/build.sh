@@ -83,7 +83,8 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null 2>&1 || true
+codesign --force --deep --sign - "$APP_BUNDLE"
+codesign --verify --deep --strict "$APP_BUNDLE"
 echo "[build] Built: ${APP_BUNDLE}"
 
 if [[ "$DO_INSTALL" == "1" ]]; then
@@ -94,8 +95,23 @@ if [[ "$DO_INSTALL" == "1" ]]; then
       cp -a "/Applications/Router.app" "/Applications/Router-Legacy.app"
     fi
   fi
-  rm -rf "/Applications/Router.app"
-  cp -a "$APP_BUNDLE" "/Applications/Router.app"
+  stage_dir="$(mktemp -d "/Applications/.router-install.XXXXXX")"
+  trap 'rm -rf "$stage_dir"' EXIT
+  cp -a "$APP_BUNDLE" "$stage_dir/Router.app"
+  codesign --verify --deep --strict "$stage_dir/Router.app"
+
+  # Both paths reside on the destination volume. Swap existing bundles in one syscall.
+  swift - "$stage_dir/Router.app" "/Applications/Router.app" <<'SWIFT'
+import Darwin
+let source = CommandLine.arguments[1]
+let destination = CommandLine.arguments[2]
+if renamex_np(source, destination, UInt32(RENAME_EXCL)) != 0 {
+    guard errno == EEXIST, renamex_np(source, destination, UInt32(RENAME_SWAP)) == 0 else {
+        perror("install Router.app")
+        exit(1)
+    }
+}
+SWIFT
   defaults write com.xiaor.router.workbench XiaorWorkbenchURL -string "$DEFAULT_URL"
   echo "[install] Installed /Applications/Router.app (default URL: ${DEFAULT_URL})"
 fi

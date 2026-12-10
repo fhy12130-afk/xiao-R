@@ -3,9 +3,10 @@ from __future__ import annotations
 
 import asyncio
 import json
-import mimetypes
+import os
 import re
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +15,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from ..config import settings
+from ..security import redact_mcp_secrets
 from ..services.agentctl_svc import (
     call_agentctl,
     enrich_sessions,
@@ -30,7 +32,7 @@ from ..services.shell_util import safe_child
 router = APIRouter(prefix="/api/chat", tags=["chat"])
 
 MAX_UPLOAD_BYTES = 30 * 1024 * 1024
-IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg"}
+MAX_EVENT_BYTES = 8 * 1024 * 1024
 SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._\-\u4e00-\u9fff]+")
 
 
@@ -88,12 +90,14 @@ async def get_target_overview(target: str) -> dict[str, Any]:
         validate_target_name(target)
     except ValueError as exc:
         raise _err(400, str(exc), "INVALID_TARGET") from exc
-    code, parsed, out, err = await call_agentctl(settings, ["overview", target], timeout=35)
+    code, parsed, _, _ = await call_agentctl(settings, ["overview", target], timeout=35)
     if code != 0 or not isinstance(parsed, dict):
-        raise _err(500, (err or out or "读取目标详情失败")[:300])
+        raise _err(500, "读取目标详情失败")
     sessions = parsed.get("sessions") or []
     if isinstance(sessions, list):
         parsed["sessions"] = enrich_sessions(settings, target, sessions)
+    if "config" in parsed:
+        parsed["config"] = redact_mcp_secrets(parsed["config"])
     return {"ok": True, **parsed}
 
 
@@ -126,11 +130,20 @@ async def get_transcript(
     if job:
         argv += ["--job", job]
     code, parsed, out, err = await call_agentctl(settings, argv, timeout=30)
+    if isinstance(parsed, dict) and (
+        parsed.get("code") == "SESSION_NOT_FOUND"
+        or parsed.get("error") in ("SESSION_NOT_FOUND", "no such session")
+        or (code == 0 and parsed.get("error"))
+    ):
+        raise _err(404, str(parsed.get("error") or "会话不存在"), "SESSION_NOT_FOUND")
     if code != 0 or not isinstance(parsed, dict):
+        if "SESSION_NOT_FOUND" in (err or "") + (out or ""):
+            raise _err(404, "会话不存在", "SESSION_NOT_FOUND")
         raise _err(500, (err or out or "读取会话记录失败")[:300])
-    if parsed.get("error"):
-        raise _err(404, str(parsed["error"]), "NOT_FOUND")
-    return {"ok": True, **parsed}
+    # Older agentctl versions fall back to the latest transcript for an unknown id.
+    if parsed.get("sid", parsed.get("id")) != sid:
+        raise _err(404, "会话不存在", "SESSION_NOT_FOUND")
+    return {"ok": True, **parsed, "sid": sid}
 
 
 @router.patch("/targets/{target}/sessions/{sid}")
@@ -207,10 +220,10 @@ async def get_target_config(target: str) -> dict[str, Any]:
         validate_target_name(target)
     except ValueError as exc:
         raise _err(400, str(exc), "INVALID_TARGET") from exc
-    code, parsed, out, err = await call_agentctl(settings, ["config", "get", target], timeout=20)
+    code, parsed, _, _ = await call_agentctl(settings, ["config", "get", target], timeout=20)
     if code != 0 or not isinstance(parsed, dict):
-        raise _err(500, (err or out or "读取配置失败")[:300])
-    return {"ok": True, "config": parsed}
+        raise _err(500, "读取配置失败")
+    return {"ok": True, "config": redact_mcp_secrets(parsed)}
 
 
 @router.patch("/targets/{target}/config")
@@ -270,7 +283,20 @@ async def _stream_job_sse(
     offset = max(0, int(start_offset))
     last_sid = ""
     last_emit = time.monotonic()
-    finished_grace = 0
+    terminal_state = None
+    next_state_check = 0.0
+    pending = bytearray()
+    cursor = offset  # byte immediately after the last complete line
+
+    def emit_line(end_offset: int):
+        nonlocal last_sid
+        line = pending.decode("utf-8", errors="replace")
+        pending.clear()
+        for name, data in normalize_stream_line(line, end_offset):
+            if name == "meta" and data.get("session_id"):
+                last_sid = str(data["session_id"])
+            yield _sse_pack(name, data)
+        yield _sse_pack("raw", {"line": line, "offset": end_offset})
 
     while True:
         if await request.is_disconnected():
@@ -286,55 +312,51 @@ async def _stream_job_sse(
                 chunk = b""
 
             if chunk:
-                cut = chunk.rfind(b"\n") + 1
-                if cut > 0:
-                    block = chunk[:cut]
-                    cursor = offset
-                    for raw_b in block.split(b"\n"):
-                        if not raw_b:
-                            cursor += 1
-                            continue
-                        line_len = len(raw_b) + 1
-                        cursor += line_len
-                        line_str = raw_b.decode("utf-8", errors="replace")
-                        for ev_name, ev_data in normalize_stream_line(line_str, cursor):
-                            if ev_name == "meta" and ev_data.get("session_id"):
-                                last_sid = str(ev_data["session_id"])
-                            yield _sse_pack(ev_name, ev_data)
-                        yield _sse_pack("raw", {"line": line_str, "offset": cursor})
-                    offset += cut
-                    read_any = True
-                    last_emit = time.monotonic()
+                offset += len(chunk)
+                read_any = True
+                parts = chunk.split(b"\n")
+                for index, part in enumerate(parts):
+                    pending.extend(part)
+                    if len(pending) > MAX_EVENT_BYTES:
+                        yield _sse_pack("error", {"error": "单条任务事件超过 8 MiB 上限", "offset": cursor})
+                        return
+                    if index == len(parts) - 1:
+                        break
+                    cursor += len(pending) + 1
+                    if pending:
+                        for frame in emit_line(cursor):
+                            yield frame
+                last_emit = time.monotonic()
 
-        state = read_job_state(settings, jid)
-        if state != "running":
-            if read_any:
-                finished_grace = 0
-                continue
-            finished_grace += 1
-            if finished_grace >= 2:
-                sid_file = job_dir(settings, jid) / "session_id"
-                if not last_sid and sid_file.is_file():
-                    last_sid = sid_file.read_text(encoding="utf-8", errors="replace").strip()
-                err_txt = read_job_error(settings, jid) if state != "done" else ""
-                yield _sse_pack(
-                    "done",
-                    {
-                        "job_id": jid,
-                        "state": state,
-                        "session_id": last_sid,
-                        "error": err_txt,
-                        "offset": offset,
-                    },
-                )
-                break
+        if read_any:
+            continue
+        if terminal_state is not None:
+            if pending:
+                for frame in emit_line(offset):
+                    yield frame
+            sid_file = job_dir(settings, jid) / "session_id"
+            if not last_sid and sid_file.is_file():
+                last_sid = sid_file.read_text(encoding="utf-8", errors="replace").strip()
+            err_txt = read_job_error(settings, jid) if terminal_state != "done" else ""
+            yield _sse_pack("done", {"job_id": jid, "state": terminal_state, "session_id": last_sid,
+                                     "error": err_txt, "offset": offset})
+            break
 
-        if not read_any:
-            now = time.monotonic()
-            if now - last_emit >= 15.0:
-                yield ": keepalive\n\n"
-                last_emit = now
-            await asyncio.sleep(0.12)
+        now = time.monotonic()
+        if now >= next_state_check:
+            try:
+                state = await read_job_state(settings, jid)
+            except (OSError, RuntimeError) as exc:
+                yield _sse_pack("error", {"error": str(exc), "offset": cursor})
+                return
+            next_state_check = now + 1.0
+            if state in ("done", "cancelled", "failed"):
+                terminal_state = state
+                continue  # Drain events written between the last read and job exit.
+        if now - last_emit >= 15.0:
+            yield ": keepalive\n\n"
+            last_emit = now
+        await asyncio.sleep(0.12)
 
 
 @router.post("/targets/{target}/send")
@@ -353,8 +375,8 @@ async def send_message(target: str, body: SendRequest, request: Request) -> Stre
         argv += ["--model", body.model]
     if body.resume:
         argv += ["--resume", body.resume]
-        if body.fork and target != "router":
-            argv += ["--fork"]
+    if body.fork:
+        argv += ["--fork"]
     if body.perm:
         argv += ["--perm", body.perm]
     if body.effort:
@@ -362,11 +384,23 @@ async def send_message(target: str, body: SendRequest, request: Request) -> Stre
 
     # Router currently rejects --images directly; embed uploaded paths cleanly in prompt
     if body.images:
+        root = settings.upload_dir.resolve()
+        images = []
+        for item in body.images:
+            try:
+                path = Path(item).resolve(strict=True)
+                relative = path.relative_to(root)
+                if (not relative.parts or not path.is_file() or relative.name.startswith(".")
+                        or "," in str(path)):
+                    raise ValueError
+            except (ValueError, OSError, RuntimeError) as exc:
+                raise _err(400, "附件必须是上传目录内的文件", "INVALID_ATTACHMENT") from exc
+            images.append(str(path))
         if target == "router":
-            attached = "\n".join(f"- {p}" for p in body.images)
+            attached = "\n".join(f"- {p}" for p in images)
             prompt = (prompt or "请查看我上传的附件") + f"\n\n【附件】以下文件已上传到本机：\n{attached}"
         else:
-            argv += ["--images", ",".join(body.images)]
+            argv += ["--images", ",".join(images)]
 
     _, parsed, out, err = await call_agentctl(settings, argv, stdin_text=prompt + "\n", timeout=30)
     if not isinstance(parsed, dict) or not parsed.get("ok") or not parsed.get("job"):
@@ -444,6 +478,21 @@ async def cancel_job(job_id: str) -> dict[str, Any]:
     return {"ok": True, "job_id": job_id}
 
 
+def _raster_type(path: Path) -> str | None:
+    with path.open("rb") as fh:
+        head = fh.read(12)
+    ext = path.suffix.lower()
+    if ext == ".png" and head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if ext in {".jpg", ".jpeg"} and head.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if ext == ".gif" and head[:6] in {b"GIF87a", b"GIF89a"}:
+        return "image/gif"
+    if ext == ".webp" and head.startswith(b"RIFF") and head[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
 @router.post("/upload")
 async def upload_files(
     file: UploadFile | None = File(default=None),
@@ -464,32 +513,43 @@ async def upload_files(
     for idx, up in enumerate(incoming):
         orig = Path(up.filename or f"upload-{idx}").name
         safe_base = SAFE_FILENAME_RE.sub("_", orig).strip("._") or f"file-{idx}"
-        stored_name = f"{ts}-{idx}-{safe_base}" if len(incoming) > 1 else f"{ts}-{safe_base}"
-        dest = safe_child(settings.upload_dir, stored_name)
+        # Leave room for the ASCII timestamp, UUID and temporary suffix in NAME_MAX.
+        safe_base = safe_base.encode("utf-8")[:220].decode("utf-8", errors="ignore")
+        while True:
+            stored_name = f"{ts}-{uuid.uuid4().hex[:12]}-{safe_base}"
+            dest = settings.upload_dir.resolve() / stored_name
+            temp = dest.with_name(f".{stored_name}.tmp")
+            try:
+                fh = temp.open("xb")
+            except FileExistsError:
+                continue
+            if not os.path.lexists(dest):
+                break
+            fh.close()
+            temp.unlink()
 
         size = 0
-        with dest.open("wb") as fh:
-            while True:
-                chunk = await up.read(256 * 1024)
-                if not chunk:
-                    break
-                size += len(chunk)
-                if size > MAX_UPLOAD_BYTES:
-                    fh.close()
-                    dest.unlink(missing_ok=True)
-                    raise _err(413, f"文件 {orig} 超过 30MB 上限", "FILE_TOO_LARGE")
-                fh.write(chunk)
+        try:
+            with fh:
+                while chunk := await up.read(256 * 1024):
+                    size += len(chunk)
+                    if size > MAX_UPLOAD_BYTES:
+                        raise _err(413, f"文件 {orig} 超过 30MB 上限", "FILE_TOO_LARGE")
+                    fh.write(chunk)
+            os.replace(temp, dest)
+        except BaseException:
+            temp.unlink(missing_ok=True)
+            raise
 
-        mime = up.content_type or mimetypes.guess_type(orig)[0] or "application/octet-stream"
-        is_image = mime.startswith("image/") or dest.suffix.lower() in IMAGE_EXTS
+        mime = _raster_type(dest)
         saved_items.append(
             {
                 "name": stored_name,
                 "orig_name": orig,
                 "path": str(dest),
                 "size": size,
-                "mime": mime,
-                "is_image": is_image,
+                "mime": mime or "application/octet-stream",
+                "is_image": bool(mime),
                 "preview_url": f"/api/chat/upload/{stored_name}",
             }
         )
@@ -503,6 +563,11 @@ async def preview_upload(filename: str) -> FileResponse:
         path = safe_child(settings.upload_dir, filename)
     except ValueError as exc:
         raise _err(400, str(exc), "INVALID_FILENAME") from exc
-    if not path.is_file():
+    if filename.startswith(".") or path != settings.upload_dir.resolve() / filename or not path.is_file():
         raise _err(404, "文件不存在", "NOT_FOUND")
-    return FileResponse(path)
+    mime = _raster_type(path)
+    headers = {"X-Content-Type-Options": "nosniff"}
+    if mime:
+        return FileResponse(path, media_type=mime, headers=headers)
+    headers["Content-Security-Policy"] = "default-src 'none'; sandbox"
+    return FileResponse(path, filename=filename, media_type="application/octet-stream", headers=headers)

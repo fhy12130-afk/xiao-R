@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import sys
-from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
@@ -10,7 +9,9 @@ from pydantic import BaseModel, Field
 
 from ..config import settings
 from ..services.memory_parser import (
+    RestoreConflict,
     add_memory_entry,
+    conflict_files,
     delete_memory_entry,
     delete_memory_file,
     list_memory_state,
@@ -22,7 +23,7 @@ from ..services.memory_parser import (
     trash_read,
     update_memory_entry,
 )
-from ..services.shell_util import parse_json_output, run_cmd, safe_child, write_atomic
+from ..services.shell_util import parse_json_output, run_cmd, write_atomic
 
 router = APIRouter(prefix="/api/memory", tags=["memory"])
 
@@ -65,8 +66,7 @@ async def get_mem_sync_status_data() -> dict[str, Any]:
     mem_dir = settings.memory_dir
     trash_cnt = len(trash_read(settings.memory_trash_file))
     if not settings.mem_sync_bin or not settings.mem_sync_config.is_file():
-        cdir = mem_dir / "conflicts"
-        conflicts = sorted(p.name for p in cdir.glob("*.conflict.md")) if cdir.is_dir() else []
+        conflicts = [p.name for p in conflict_files(mem_dir)]
         return {
             "available": mem_dir.is_dir(),
             "ok": mem_dir.is_dir(),
@@ -206,6 +206,8 @@ async def get_trash() -> dict[str, Any]:
 async def restore_trash(trash_id: str) -> dict[str, Any]:
     try:
         restore_from_trash(settings.memory_dir, settings.memory_trash_file, trash_id)
+    except RestoreConflict as exc:
+        raise _err(409, str(exc), "ENTRY_CONFLICT") from exc
     except ValueError as exc:
         raise _err(400, str(exc), "RESTORE_ERROR") from exc
     except LookupError as exc:
@@ -215,24 +217,25 @@ async def restore_trash(trash_id: str) -> dict[str, Any]:
 
 @router.get("/conflicts")
 async def list_conflicts() -> dict[str, Any]:
-    cdir = settings.memory_dir / "conflicts"
-    if not cdir.is_dir():
-        return {"ok": True, "conflicts": []}
-    items = [parse_conflict_file(settings.memory_dir, p) for p in sorted(cdir.glob("*.conflict.md"))]
+    items = []
+    for path in conflict_files(settings.memory_dir):
+        try:
+            items.append(parse_conflict_file(settings.memory_dir, path))
+        except (ValueError, FileNotFoundError):
+            continue
     return {"ok": True, "conflicts": items}
 
 
 @router.post("/conflicts/{filename}/resolve")
 async def resolve_conflict(filename: str, body: ConflictResolveRequest) -> dict[str, Any]:
-    cdir = settings.memory_dir / "conflicts"
-    try:
-        snap_path = safe_child(cdir, filename)
-    except ValueError as exc:
-        raise _err(400, str(exc), "INVALID_FILENAME") from exc
-    if not snap_path.is_file():
+    snap_path = next((p for p in conflict_files(settings.memory_dir) if p.name == filename), None)
+    if snap_path is None:
         raise _err(404, f"冲突快照不存在：{filename}", "NOT_FOUND")
 
-    parsed = parse_conflict_file(settings.memory_dir, snap_path)
+    try:
+        parsed = parse_conflict_file(settings.memory_dir, snap_path)
+    except ValueError as exc:
+        raise _err(400, str(exc), "INVALID_FILENAME") from exc
     target_rel = parsed.get("target_file") or ""
 
     if body.action in ("apply_remote", "apply_custom"):
@@ -241,7 +244,10 @@ async def resolve_conflict(filename: str, body: ConflictResolveRequest) -> dict[
         new_content = parsed["remote_content"] if body.action == "apply_remote" else (body.custom_content or "")
         if not new_content.strip():
             raise _err(400, "要写回的内容为空", "EMPTY_CONTENT")
-        target_path = safe_child(settings.memory_dir, *Path(target_rel).parts)
+        try:
+            target_path = resolve_md_path(settings.memory_dir, target_rel, must_exist=False, allow_subdirs=True)
+        except ValueError as exc:
+            raise _err(400, str(exc), "INVALID_FILENAME") from exc
         if target_path.is_file():
             trash_append(
                 settings.memory_trash_file,

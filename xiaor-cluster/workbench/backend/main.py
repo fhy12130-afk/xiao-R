@@ -6,21 +6,39 @@ default 127.0.0.1). Refuses 0.0.0.0 / :: unless WORKBENCH_ALLOW_PUBLIC=1.
 from __future__ import annotations
 
 import asyncio
+import logging
 import socket
 import sys
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
+from pydantic import BaseModel, SecretStr
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
 from . import __version__
 from .config import load_yaml_safe, settings
 from .routers import chat, mail_proxy, memory, overview, patrol, skills
+from .security import SESSION_COOKIE, WorkbenchAccess, session_cookie, token_matches
 from .services.shell_util import now_iso
 
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    if settings.security_config_unreadable:
+        logging.getLogger("uvicorn.error").error("无法解析 xiaor.yaml。请修复配置并重启工作台。")
+    elif not settings.auth_token and any(
+        host.lower() not in ("127.0.0.1", "localhost", "::1") for host in settings.workbench_hosts
+    ):
+        logging.getLogger("uvicorn.error").warning(
+            "安全警告：工作台监听非回环地址且未启用鉴权。请配置 XIAOR_WORKBENCH_TOKEN 或 workbench.auth_token。"
+        )
+    yield
+
+
 app = FastAPI(
+    lifespan=lifespan,
     title="Router Web Workbench",
     version=__version__,
     docs_url="/api/docs",
@@ -49,10 +67,33 @@ async def _unhandled_exc_handler(_request: Request, exc: Exception) -> JSONRespo
 @app.middleware("http")
 async def _security_headers(request: Request, call_next):
     resp = await call_next(request)
+    if request.url.path.startswith(("/mail", "/mcp")) and (settings.auth_token or settings.agent_mail_token):
+        resp.headers["Cache-Control"] = "no-store"
     if request.url.path.startswith("/api/"):
         resp.headers.setdefault("Cache-Control", "no-store")
     resp.headers.setdefault("X-Content-Type-Options", "nosniff")
     return resp
+
+
+app.add_middleware(WorkbenchAccess)
+
+
+class LoginRequest(BaseModel):
+    token: SecretStr
+
+
+@app.post("/api/auth/login")
+async def login(body: LoginRequest, request: Request) -> JSONResponse:
+    token = settings.auth_token
+    response = JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
+    if token:
+        if not token_matches(body.token.get_secret_value(), token):
+            raise HTTPException(401, "工作台令牌无效")
+        response.set_cookie(
+            SESSION_COOKIE, session_cookie(token), httponly=True, samesite="strict",
+            secure=request.url.scheme == "https", path="/",
+        )
+    return response
 
 
 @app.get("/api/health")

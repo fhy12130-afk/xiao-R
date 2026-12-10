@@ -18,6 +18,7 @@ TEMPLATES_DIR="${SCRIPT_DIR}/templates"
 # ---- Defaults (all overrideable via flags or env vars; zero personal hardcoding) ----
 MODE=""
 DRY_RUN=0
+RESET_CONFIG=0
 PREFIX=""
 XIAOR_HOME_ARG=""
 NODE_NAME=""
@@ -87,6 +88,7 @@ client 模式选项:
   --skip-remote-sync       跳过安装阶段的远程 SSH 首次 clone/sync（离线预配置时有用）
 
 standalone 模式选项:
+  --reset-config           备份已有 xiaor.yaml 并按模板重新生成
   --host <ip>              工作台监听地址（默认 127.0.0.1，Windows 浏览器直开 http://localhost:<port>）
   --port <port>            工作台端口（默认 8788）
   --with-mail              同时初始化并启用本地 mcp_agent_mail（默认关闭，仅监听 127.0.0.1）
@@ -119,6 +121,10 @@ parse_args() {
         ;;
       --mode=*)
         MODE="${1#*=}"
+        shift
+        ;;
+      --reset-config)
+        RESET_CONFIG=1
         shift
         ;;
       --dry-run)
@@ -883,7 +889,10 @@ run_client_mode() {
   if [[ "${DRY_RUN}" -eq 1 ]]; then
     log_dry "ssh -o BatchMode=yes -o ConnectTimeout=5 ${HUB_SSH} true"
     log_dry "${BIN_DIR}/mem-sync --config ${MEM_SYNC_CONFIG} init --node ${NODE_NAME} --remote ${HUB_MEM_REMOTE} --repo ${MEM_REPO} --role client"
-    log_dry "${BIN_DIR}/skills-sync --config ${SKILLS_SYNC_CONFIG} init --node ${NODE_NAME} --remote ${HUB_SKILLS_REMOTE} --repo ${SKILLS_REPO}"
+    if [[ ! -e "${SKILLS_REPO}/.git" ]]; then
+      log_dry "${BIN_DIR}/skills-sync --config ${SKILLS_SYNC_CONFIG} init --node ${NODE_NAME} --remote ${HUB_SKILLS_REMOTE} --repo ${SKILLS_REPO} --path-var XIAOR_HOME=${XIAOR_HOME}"
+    fi
+    log_dry "${BIN_DIR}/skills-sync --config ${SKILLS_SYNC_CONFIG} sync --quiet"
   elif [[ "${SKIP_REMOTE_SYNC}" -eq 1 ]]; then
     log_info "已按 --skip-remote-sync 跳过首次远程 SSH 同步。"
   else
@@ -896,14 +905,22 @@ run_client_mode() {
           || log_warn "mem-sync init 未完全成功，请稍后手动执行：mem-sync --config ${MEM_SYNC_CONFIG} sync"
       fi
       if [[ -x "${BIN_DIR}/skills-sync" ]]; then
-        HOME="${HOME_ROOT}" "${BIN_DIR}/skills-sync" --config "${SKILLS_SYNC_CONFIG}" sync --quiet >/dev/null 2>&1 \
-          && log_ok "skills-sync 已完成首次同步：${SKILLS_REPO}" \
-          || log_warn "skills-sync 首次同步未完成，请确认中枢裸库后手动运行 skills-sync sync"
+        if [[ ! -e "${SKILLS_REPO}/.git" ]] && ! HOME="${HOME_ROOT}" "${BIN_DIR}/skills-sync" --config "${SKILLS_SYNC_CONFIG}" init \
+          --node "${NODE_NAME}" --remote "${HUB_SKILLS_REMOTE}" --repo "${SKILLS_REPO}" --path-var "XIAOR_HOME=${XIAOR_HOME}"; then
+          log_warn "skills-sync init 未成功，请确认中枢裸库后重试"
+        elif HOME="${HOME_ROOT}" "${BIN_DIR}/skills-sync" --config "${SKILLS_SYNC_CONFIG}" sync --quiet; then
+          log_ok "skills-sync 已完成首次同步：${SKILLS_REPO}"
+        else
+          log_warn "skills-sync 首次同步未完成，请确认中枢裸库后手动运行 skills-sync sync"
+        fi
       fi
     else
       log_warn "当前无法通过免密 SSH 连接 ${HUB_SSH}（可能尚未配置 Headscale/SSH 密钥或处于离线沙盒）。"
       log_info "配好 SSH 后手动执行："
       log_info "  ${BIN_DIR}/mem-sync --config ${MEM_SYNC_CONFIG} init --node ${NODE_NAME} --remote ${HUB_MEM_REMOTE} --repo ${MEM_REPO}"
+      if [[ ! -e "${SKILLS_REPO}/.git" ]]; then
+        log_info "  ${BIN_DIR}/skills-sync --config ${SKILLS_SYNC_CONFIG} init --node ${NODE_NAME} --remote ${HUB_SKILLS_REMOTE} --repo ${SKILLS_REPO} --path-var XIAOR_HOME=${XIAOR_HOME}"
+      fi
       log_info "  ${BIN_DIR}/skills-sync --config ${SKILLS_SYNC_CONFIG} sync"
     fi
   fi
@@ -952,14 +969,41 @@ run_standalone_mode() {
   init_local_bare_and_clone "${HUB_MEM_REMOTE}" "${MEM_REPO}" "ai-memory"
   init_local_bare_and_clone "${HUB_SKILLS_REMOTE}" "${SKILLS_REPO}" "skills-hub"
 
-  # Render standalone config & generic persona (preserve existing persona)
-  render_template "${TEMPLATES_DIR}/xiaor.standalone.yaml.tmpl" "${XIAOR_CONFIG}" 0600 0
+  local router_config="${XIAOR_HOME}/router/xiaor.yaml"
+  local config_file backup
+  if [[ "${RESET_CONFIG}" -eq 1 ]]; then
+    for config_file in "${XIAOR_CONFIG}" "${router_config}"; do
+      [[ -f "${config_file}" ]] || continue
+      if [[ "${config_file}" == "${router_config}" && "${router_config}" -ef "${XIAOR_CONFIG}" ]]; then
+        continue
+      fi
+      if [[ "${DRY_RUN}" -eq 1 ]]; then
+        log_dry "备份 ${config_file}"
+      else
+        backup="$(mktemp "${config_file}.bak.XXXXXX")"
+        cat "${config_file}" > "${backup}"
+        log_ok "配置备份：${backup}"
+      fi
+    done
+  elif [[ ! -e "${XIAOR_CONFIG}" && -f "${router_config}" ]]; then
+    if [[ "${DRY_RUN}" -eq 1 ]]; then
+      log_dry "沿用已有配置 ${router_config} -> ${XIAOR_CONFIG}"
+    else
+      ln -s "router/xiaor.yaml" "${XIAOR_CONFIG}"
+    fi
+  fi
+  render_template "${TEMPLATES_DIR}/xiaor.standalone.yaml.tmpl" "${XIAOR_CONFIG}" 0600 "$((1 - RESET_CONFIG))"
   render_template "${TEMPLATES_DIR}/persona.standalone.md.tmpl" "${XIAOR_HOME}/persona.md" 0644 1
+  if [[ ! -f "${router_config}" || "${RESET_CONFIG}" -eq 1 ]]; then
+    if [[ "${DRY_RUN}" -eq 1 ]]; then
+      log_dry "ln -sfn ../xiaor.yaml ${router_config}"
+    else
+      ln -sfn "../xiaor.yaml" "${router_config}"
+    fi
+  fi
   if [[ "${DRY_RUN}" -eq 1 ]]; then
-    log_dry "ln -sfn ../xiaor.yaml ${XIAOR_HOME}/router/xiaor.yaml"
     log_dry "ln -sfn ../persona.md ${XIAOR_HOME}/router/persona.md"
   else
-    ln -sfn "../xiaor.yaml" "${XIAOR_HOME}/router/xiaor.yaml"
     ln -sfn "../persona.md" "${XIAOR_HOME}/router/persona.md"
   fi
   render_template "${TEMPLATES_DIR}/client.env.tmpl" "${CLIENT_ENV}" 0600 0

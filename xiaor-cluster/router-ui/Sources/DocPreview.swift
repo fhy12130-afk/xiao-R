@@ -296,7 +296,7 @@ struct FilePreviewPanel: View {
             return
         }
         if out.hasPrefix("__NOFILE__") {
-            error = "fhy-center 上找不到这个文件：\n\(abs)"
+            error = "\(Agentctl.host) 上找不到这个文件：\n\(abs)"
             return
         }
         var lines = out.split(separator: "\n", maxSplits: 2, omittingEmptySubsequences: false)

@@ -187,7 +187,7 @@ function renderAgentsSection(d) {
           ${entry.entry ? `<span class="pill">${esc(entry.entry)}</span>` : ''}
         </div>
         <div class="agent-foot">
-          <span>${matched ? `${matched.sessions || 0} 段会话 · ${formatRelativeTime(matched.activity)}` : (entry.status || '全设备户口本')}</span>
+          <span>${esc(matched ? `${matched.sessions || 0} 段会话 · ${formatRelativeTime(matched.activity)}` : (entry.status || '全设备户口本'))}</span>
           ${matched ? `<button class="btn btn-xs" data-jump-chat="${esc(matched.name)}">${icon('messageSquare', 12)} 对话</button>` : ''}
         </div>
       </div>`);
@@ -220,7 +220,7 @@ function renderAgentsSection(d) {
           ${t.sched ? `<span class="pill ${t.paused ? 'amber' : 'green'}">${t.paused ? '自动调度暂停' : '自动调度开启'}</span>` : ''}
         </div>
         <div class="agent-foot">
-          <span>${t.sessions || 0} 段会话 · ${formatRelativeTime(t.activity)}</span>
+          <span>${esc(t.sessions || 0)} 段会话 · ${formatRelativeTime(t.activity)}</span>
           <button class="btn btn-xs" data-jump-chat="${esc(t.name)}">${icon('messageSquare', 12)} 对话</button>
         </div>
       </div>`);
@@ -383,7 +383,7 @@ function render() {
   const memHealthPill = !mem.available
     ? '<span class="pill">未接入</span>'
     : conflicts.length > 0
-      ? `<span class="pill red">${conflicts.length} 个冲突</span>`
+      ? `<span class="pill red">${esc(conflicts.length)} 个冲突</span>`
       : mem.ok
         ? '<span class="pill green">同步健康</span>'
         : '<span class="pill amber">需关注</span>';
@@ -391,7 +391,7 @@ function render() {
   const skillsHealthPill = !skills.available
     ? '<span class="pill">未接入</span>'
     : (skills.broken_links || 0) > 0
-      ? `<span class="pill red">${skills.broken_links} 断链</span>`
+      ? `<span class="pill red">${esc(skills.broken_links)} 断链</span>`
       : '<span class="pill green">0 断链</span>';
 
   const svcEntries = Object.entries(services);
@@ -454,9 +454,9 @@ function render() {
               <span>skills-hub 中央技能</span>
               ${skillsHealthPill}
             </div>
-            <div class="kpi-val">${skills.skills_count ?? '—'} <span style="font-size:13px;font-weight:500;color:var(--text-tertiary)">项技能</span></div>
+            <div class="kpi-val">${esc(skills.skills_count ?? '—')} <span style="font-size:13px;font-weight:500;color:var(--text-tertiary)">项技能</span></div>
             <div class="kpi-sub">
-              <span class="mono">${esc(skills.head ? `@${skills.head}` : '—')} · ${skills.targets_count ?? 0} 个分发目标</span>
+              <span class="mono">${esc(skills.head ? `@${skills.head}` : '—')} · ${esc(skills.targets_count ?? 0)} 个分发目标</span>
               <span>点击管理</span>
             </div>
           </div>
@@ -464,9 +464,9 @@ function render() {
           <div class="card card-interactive kpi-card" id="ov-kpi-decisions" style="cursor:pointer">
             <div class="kpi-top">
               <span>待拍板事项</span>
-              ${decisionsCount > 0 ? `<span class="pill amber">${decisionsCount} 项待定</span>` : '<span class="pill green">已清零</span>'}
+              ${decisionsCount > 0 ? `<span class="pill amber">${esc(decisionsCount)} 项待定</span>` : '<span class="pill green">已清零</span>'}
             </div>
-            <div class="kpi-val">${decisionsCount}</div>
+            <div class="kpi-val">${esc(decisionsCount)}</div>
             <div class="kpi-sub">
               <span>OPEN-DECISIONS &amp; 审批门控</span>
               <span>查看清单 ↓</span>
@@ -540,8 +540,14 @@ function bindEvents() {
 
   container.querySelectorAll('[data-jump-mail]').forEach((el) => {
     el.addEventListener('click', () => {
-      const url = el.getAttribute('data-jump-mail') || '/mail';
-      navigateTo('mail', { mailUrl: url });
+      let mailUrl = '/mail';
+      try {
+        const url = new URL(el.getAttribute('data-jump-mail'), window.location.origin);
+        if (url.origin === window.location.origin && (url.pathname === '/mail' || url.pathname.startsWith('/mail/'))) {
+          mailUrl = url.pathname + url.search + url.hash;
+        }
+      } catch {}
+      navigateTo('mail', { mailUrl });
     });
   });
 

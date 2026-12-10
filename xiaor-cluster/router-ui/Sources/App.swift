@@ -524,7 +524,7 @@ struct SessionColumn: View {
             }
             Button("取消", role: .cancel) { confirmDelete = nil }
         } message: { r in
-            Text("「\(r.title)」的对话记录会从 fhy-center 上删掉，不能恢复。")
+            Text("「\(r.title)」的对话记录会从 \(Agentctl.host) 上删掉，不能恢复。")
         }
     }
 

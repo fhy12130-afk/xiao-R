@@ -6,7 +6,6 @@ to `agentctl`; never creates a second task/scheduling ledger.
 from __future__ import annotations
 
 import json
-import os
 import re
 import sys
 from pathlib import Path
@@ -41,8 +40,8 @@ async def call_agentctl(
 ) -> tuple[int, Any, str, str]:
     if not cfg.agentctl_bin:
         return 127, None, "", "agentctl 未安装或未配置（当前可能处于无 worker 单机模式）"
-    env = None
-    extra = {"AGENTS": str(cfg.xiaor_home)}
+    extra = {"AGENTS": str(cfg.xiaor_home), "XIAOR_HOME": str(cfg.xiaor_home),
+             "XIAOR_CONFIG": str(cfg.xiaor_config)}
     from .shell_util import cli_env
 
     env = cli_env(extra)
@@ -117,10 +116,8 @@ def job_dir(cfg: Settings, jid: str) -> Path:
     return cfg.jobs_dir / jid
 
 
-def read_job_state(cfg: Settings, jid: str) -> str:
+async def read_job_state(cfg: Settings, jid: str) -> str:
     d = job_dir(cfg, jid)
-    if not d.is_dir():
-        return "failed"
     if (d / "cancelled").exists():
         return "cancelled"
     exit_file = d / "exit"
@@ -128,22 +125,11 @@ def read_job_state(cfg: Settings, jid: str) -> str:
         code = exit_file.read_text(encoding="utf-8", errors="replace").strip()
         if code != "":
             return "done" if code == "0" else "failed"
-    pid_file = d / "pid"
-    if pid_file.is_file():
-        pid_s = pid_file.read_text(encoding="utf-8", errors="replace").strip()
-        if pid_s.isdigit():
-            try:
-                os.kill(int(pid_s), 0)
-                return "running"
-            except OSError:
-                return "failed"
-    meta_file = d / "meta.json"
-    if meta_file.is_file():
-        import time
-
-        if time.time() - meta_file.stat().st_mtime < 10:
-            return "running"
-    return "failed"
+    # Only agentctl knows whether the transient unit is still queued or starting.
+    code, result, _, err = await call_agentctl(cfg, ["job-state", jid], timeout=10)
+    if code or not isinstance(result, dict) or not result.get("state"):
+        raise RuntimeError(err or "agentctl 未能返回任务状态")
+    return result["state"]
 
 
 def read_job_error(cfg: Settings, jid: str) -> str:
@@ -188,11 +174,12 @@ def normalize_stream_line(raw_line: str, offset: int) -> list[tuple[str, dict[st
         if itype == "content_block_delta":
             delta = inner.get("delta") or {}
             dtype = delta.get("type")
+            block = {"message_id": obj.get("api_message_id"), "block_index": inner.get("index")}
             if dtype == "text_delta" and delta.get("text"):
-                events.append(("delta", {"kind": "text", "text": delta["text"], "append": True, "offset": offset}))
+                events.append(("delta", {**block, "kind": "text", "text": delta["text"], "append": True, "offset": offset}))
             elif dtype == "thinking_delta" and delta.get("thinking"):
                 events.append(
-                    ("delta", {"kind": "thinking", "text": delta["thinking"], "append": True, "offset": offset})
+                    ("delta", {**block, "kind": "thinking", "text": delta["thinking"], "append": True, "offset": offset})
                 )
         elif itype == "content_block_start":
             cb = inner.get("content_block") or {}
@@ -227,30 +214,21 @@ def normalize_stream_line(raw_line: str, offset: int) -> list[tuple[str, dict[st
                 meta_ev["percent"] = round(tokens * 100.0 / 1_000_000, 1)
             events.append(("meta", meta_ev))
         content = msg.get("content") or []
-        if isinstance(content, str) and content.strip():
-            events.append(("delta", {"kind": "text", "text": content, "append": False, "offset": offset}))
-        elif isinstance(content, list):
-            for b in content:
+        if isinstance(content, str):
+            content = [{"type": "text", "text": content}]
+        if isinstance(content, list):
+            for index, b in enumerate(content):
                 if not isinstance(b, dict):
                     continue
                 bt = b.get("type")
-                if bt == "text" and b.get("text"):
-                    events.append(
-                        ("delta", {"kind": "text", "text": b["text"], "append": False, "complete": True, "offset": offset})
-                    )
-                elif bt == "thinking" and (b.get("thinking") or b.get("text")):
-                    events.append(
-                        (
-                            "delta",
-                            {
-                                "kind": "thinking",
-                                "text": b.get("thinking") or b.get("text") or "",
-                                "append": False,
-                                "complete": True,
-                                "offset": offset,
-                            },
-                        )
-                    )
+                if bt in {"text", "thinking"}:
+                    text = b.get(bt) or b.get("text")
+                    if text:
+                        events.append(("delta", {
+                            "kind": bt, "text": text, "append": False, "complete": True,
+                            "message_id": msg.get("id"), "offset": offset,
+                            "block_index": obj.get("apiBlockIndex", index),
+                        }))
                 elif bt == "tool_use":
                     inp = b.get("input") or {}
                     detail = ""

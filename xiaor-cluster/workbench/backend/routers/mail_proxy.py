@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import re
 from typing import Any
 from urllib.parse import urlparse
@@ -11,6 +12,7 @@ from fastapi import APIRouter, Query, Request, Response, WebSocket, WebSocketDis
 from fastapi.responses import HTMLResponse, StreamingResponse
 
 from ..config import settings
+from ..security import SESSION_COOKIE
 
 router = APIRouter(tags=["mail"])
 
@@ -32,29 +34,32 @@ FRAME_BLOCKING_HEADERS = {
 }
 
 
-def _upstream_headers(req_headers: dict[str, str], request_host: str = "") -> dict[str, str]:
+def _upstream_headers(req_headers: dict[str, str]) -> dict[str, str]:
     out: dict[str, str] = {}
     upstream_parsed = urlparse(settings.agent_mail_url)
     upstream_origin = f"{upstream_parsed.scheme}://{upstream_parsed.netloc}" if upstream_parsed.netloc else ""
 
     for k, v in req_headers.items():
         kl = k.lower()
-        if kl in HOP_BY_HOP_HEADERS or kl == "host":
+        if kl == "cookie":
+            cookies = [pair.strip() for pair in v.split(";") if pair.partition("=")[0].strip() != SESSION_COOKIE]
+            if cookies:
+                out[k] = "; ".join(cookies)
             continue
-        # Rewrite same-origin browser Origin/Referer to upstream origin so CSRF checks pass cleanly
+        if kl == "authorization" and (settings.auth_token or settings.agent_mail_token):
+            continue
+        if kl in HOP_BY_HOP_HEADERS or kl in {"host", "x-xiaor-token"}:
+            continue
+        # WorkbenchAccess has validated these browser headers before dispatch.
         if kl == "origin" and upstream_origin:
-            if not request_host or urlparse(v).netloc == request_host:
-                out[k] = upstream_origin
-            else:
-                out[k] = v
+            out[k] = upstream_origin
             continue
-        if kl == "referer" and upstream_origin and request_host:
+        if kl == "referer" and upstream_origin:
             rp = urlparse(v)
-            if rp.netloc == request_host:
-                out[k] = f"{upstream_origin}{rp.path}" + (f"?{rp.query}" if rp.query else "")
-                continue
+            out[k] = f"{upstream_origin}{rp.path}" + (f"?{rp.query}" if rp.query else "")
+            continue
         out[k] = v
-    if settings.agent_mail_token and "authorization" not in {k.lower() for k in out}:
+    if settings.agent_mail_token:
         out["Authorization"] = f"Bearer {settings.agent_mail_token}"
     return out
 
@@ -250,7 +255,7 @@ async def _proxy_http(request: Request, target_path: str) -> Response:
     qs = request.url.query
     url = f"{settings.agent_mail_url}{target_path}" + (f"?{qs}" if qs else "")
     body = await request.body()
-    headers = _upstream_headers(dict(request.headers), request_host=request.headers.get("host", ""))
+    headers = _upstream_headers(dict(request.headers))
 
     client = httpx.AsyncClient(timeout=httpx.Timeout(60.0, read=None), trust_env=False, follow_redirects=False)
     try:
@@ -260,7 +265,7 @@ async def _proxy_http(request: Request, target_path: str) -> Response:
         await client.aclose()
         return HTMLResponse(
             f"<!doctype html><meta charset='utf-8'><body style='font-family:sans-serif;padding:2rem;color:#a33'>"
-            f"<h3>无法连接本机 mcp_agent_mail 服务</h3><p>{type(exc).__name__}: {exc}</p></body>",
+            f"<h3>无法连接本机 mcp_agent_mail 服务</h3><p>{html.escape(type(exc).__name__)}</p></body>",
             status_code=503,
         )
 

@@ -1,0 +1,557 @@
+"""Workbench security and sync regressions, isolated from installed tools and user data."""
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from importlib import import_module
+import asyncio
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from fastapi.testclient import TestClient
+from starlette.testclient import WebSocketDenialResponse
+
+CLUSTER = Path(__file__).resolve().parents[1] / "xiaor-cluster"
+BACKEND = "xiaor-cluster.workbench.backend"
+
+
+@pytest.fixture
+def bench(tmp_path, monkeypatch):
+    monkeypatch.setenv("XIAOR_HOME", str(tmp_path))
+    monkeypatch.setenv("XIAOR_CONFIG", str(tmp_path / "xiaor.yaml"))
+    monkeypatch.setenv("MEMORY_TRASH_FILE", str(tmp_path / "trash.jsonl"))
+    monkeypatch.delenv("XIAOR_WORKBENCH_TOKEN", raising=False)
+    monkeypatch.delenv("XIAOR_ALLOWED_ORIGINS", raising=False)
+    monkeypatch.delenv("XIAOR_ALLOWED_HOSTS", raising=False)
+    config = import_module(f"{BACKEND}.config")
+    main = import_module(f"{BACKEND}.main")
+
+    def configure(**overrides):
+        settings = replace(
+            config.build_settings(), upload_dir=tmp_path / "uploads", jobs_dir=tmp_path / "jobs",
+            memory_dir_override=str(tmp_path / "memory"), agentctl_bin=None, mem_sync_bin=None,
+            skills_sync_bin=None, agent_mail_url="disabled", agent_mail_token="test-upstream",
+            static_dir=CLUSTER / "workbench/static", **overrides,
+        )
+        for module in (config, main, main.chat, main.memory, main.mail_proxy, main.skills, main.patrol, main.overview):
+            monkeypatch.setattr(module, "settings", settings)
+        return settings
+
+    settings = configure()
+    with TestClient(main.app, base_url="http://127.0.0.1:8788") as client:
+        yield SimpleNamespace(client=client, cfg=settings, configure=configure, main=main, config=config)
+
+
+@pytest.mark.parametrize("method", ["POST", "PUT", "PATCH", "DELETE"])
+@pytest.mark.parametrize("header", ["Origin", "Referer"])
+def test_cross_origin_rejected_before_writes(bench, method, header):
+    response = bench.client.request(method, "/api/unused", headers={header: "https://elsewhere.example"})
+    assert response.status_code == 403
+
+
+def test_origin_host_scheme_port_and_allowlist(bench):
+    bench.configure(allowed_origins=("https://team.example",))
+    path = "/api/patrol/config"
+    for origin in ("http://127.0.0.1:8788", "https://team.example:443"):
+        assert bench.client.put(path, json={}, headers={"Origin": origin}).status_code == 200
+    for origin in ("http://127.0.0.1", "https://127.0.0.1:8788", "null"):
+        assert bench.client.put(path, json={}, headers={"Origin": origin}).status_code == 403
+    assert bench.client.put(path, json={}, headers={"Referer": "http://127.0.0.1:8788/page"}).status_code == 200
+    assert bench.client.get("/api/chat/targets").status_code == 200
+
+
+def test_protected_routes_validate_host_first(bench):
+    for path in ("/api/health", "/api/chat/targets", "/mail", "/mcp/"):
+        headers = {"Host": "unknown.example", "Origin": "http://unknown.example"}
+        assert bench.client.get(path, headers=headers).status_code == 403
+    with pytest.raises(WebSocketDenialResponse) as denied:
+        with bench.client.websocket_connect("ws://unknown.example/mail/events"):
+            pass
+    assert denied.value.status_code == 403
+
+
+def test_host_allowlist_and_loopback(bench, monkeypatch):
+    monkeypatch.setenv("XIAOR_ALLOWED_HOSTS", "alias.example, second.example")
+    bench.configure(workbench_hosts=("0.0.0.0", "::", "bind.example"),
+                    allowed_origins=("https://team.example:8080",))
+    with TestClient(bench.main.app, client=("127.0.0.1", 12345)) as client:
+        for host in ("localhost", "127.0.0.1:8788", "[::1]:8788", "bind.example",
+                     "team.example:8080", "alias.example", "second.example"):
+            assert client.get("/api/chat/targets", headers={"Host": host}).status_code == 200
+        for host in ("0.0.0.0", "[::]", "testserver", "testclient", "localhost/",
+                     "[::1]bad", "user@localhost", "localhost:65536"):
+            assert client.get("/api/chat/targets", headers={"Host": host}).status_code == 403
+        assert client.get("/api/health", headers=[("Host", "localhost"), ("Host", "localhost")]).status_code == 403
+        monkeypatch.setenv("XIAOR_ALLOWED_HOSTS", "testserver")
+        bench.configure()
+        assert client.get("/api/health").status_code == 200
+
+
+def test_testclient_peer_name_on_server_requires_explicit_host(bench):
+    async def server_app(scope, receive, send):
+        await bench.main.app({**scope, "asgi": {"version": "3.0"}}, receive, send)
+
+    with TestClient(server_app) as client:
+        assert client.get("/api/health").status_code == 403
+        bench.configure(allowed_hosts=("testserver",))
+        assert client.get("/api/health").status_code == 200
+
+
+def test_token_settings_and_startup_warning(bench, monkeypatch, caplog):
+    bench.cfg.xiaor_config.write_text("workbench:\n  auth_token: yaml-secret\n  allowed_origins: [https://team.example]\n")
+    settings = bench.config.build_settings()
+    assert (settings.auth_token, settings.allowed_origins) == ("yaml-secret", ("https://team.example",))
+    monkeypatch.setenv("XIAOR_WORKBENCH_TOKEN", "env-secret")
+    monkeypatch.setenv("XIAOR_ALLOWED_ORIGINS", "https://one.example, https://two.example")
+    settings = bench.config.build_settings()
+    assert (settings.auth_token, settings.allowed_origins) == ("env-secret", ("https://one.example", "https://two.example"))
+    bench.configure(workbench_hosts=("0.0.0.0",), auth_token="")
+    with TestClient(bench.main.app):
+        assert "非回环" in caplog.text
+
+
+def test_token_headers_login_cookie_and_proxy(bench):
+    client = bench.client
+    bench.configure(auth_token="local-secret")
+    for path in ("/", "/js/utils.js", "/api/health"):
+        assert client.get(path).status_code == 200
+    for path in ("/api/chat/targets", "/api/docs", "/mail", "/mail/sub", "/mcp/"):
+        assert client.get(path).status_code == 401
+    with TestClient(bench.main.app, root_path="/workbench") as mounted:
+        assert mounted.get("/workbench/api/chat/targets").status_code == 401
+    for headers in ({"Authorization": "Bearer local-secret"}, {"X-Xiaor-Token": "local-secret"}):
+        assert client.get("/api/chat/targets", headers=headers).status_code == 200
+    assert client.post("/api/auth/login", json={"token": "wrong"}).status_code == 401
+    body = {"token": "local-secret"}
+    assert client.post("/api/auth/login", json=body, headers={"Origin": "http://other.example"}).status_code == 403
+    login = client.post("/api/auth/login", json=body)
+    cookie = login.headers["set-cookie"].lower()
+    assert login.status_code == 200 and "httponly" in cookie and "samesite=strict" in cookie
+    assert client.get("/api/chat/targets").status_code == 200
+    assert client.get("/mail/sub", headers={"Origin": "https://other.example"}).status_code == 403
+    assert client.get("/mail").status_code == 503  # authenticated; upstream is disabled in this fixture
+    headers = bench.main.mail_proxy._upstream_headers({
+        "Authorization": "Bearer local-secret", "X-Xiaor-Token": "local-secret",
+        "Cookie": login.headers["set-cookie"].split(";")[0] + "; mail_theme=dark",
+    })
+    assert headers == {"Cookie": "mail_theme=dark", "Authorization": "Bearer test-upstream"}
+
+
+@pytest.mark.parametrize(("headers", "status"), [
+    ({"Origin": "https://other.example", "X-Xiaor-Token": "secret"}, 403),
+    ({"Origin": "http://127.0.0.1:8788"}, 401),
+])
+def test_websocket_denial(bench, headers, status):
+    bench.configure(auth_token="secret")
+    with pytest.raises(WebSocketDenialResponse) as denied:
+        with bench.client.websocket_connect("ws://127.0.0.1:8788/mail/events", headers=headers):
+            pass
+    assert denied.value.status_code == status
+
+
+def test_target_config_redaction(bench, monkeypatch):
+    env = {"Api_Key": "private", "nested": [{"db_PASSWORD": "private", "LANG": "zh"}],
+           "secret_file": "private", "ToKeN": "private"}
+    mcp = [{"env": env, "headers": {"Authorization": "private", "Set-Cookie": "private", "Accept": "json"}}]
+    monkeypatch.setattr(bench.main.chat, "call_agentctl", AsyncMock(return_value=(0, {"mcp": mcp}, "", "")))
+    response = bench.client.get("/api/chat/targets/router/config")
+    assert response.status_code == 200 and "private" not in response.text
+    spec = response.json()["config"]["mcp"][0]
+    assert spec["env"]["Api_Key"] == "***" and spec["env"]["nested"][0]["LANG"] == "zh"
+    assert spec["headers"] == {"Authorization": "***", "Set-Cookie": "***", "Accept": "json"}
+    assert env["Api_Key"] == "private"  # redaction affects only the response
+
+
+def upload(client, name, content):
+    response = client.post("/api/chat/upload", files={"file": (name, content, "application/octet-stream")})
+    assert response.status_code == 200, response.text
+    return response.json()["files"][0]
+
+
+def test_same_name_concurrent_uploads_and_failed_upload(bench, monkeypatch):
+    bodies = [f"body-{i}".encode() for i in range(8)]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        saved = list(pool.map(lambda body: upload(bench.client, "same.txt", body), bodies))
+    assert len({item["name"] for item in saved}) == len(bodies)
+    for item, body in zip(saved, bodies):
+        stamp, suffix, base = item["name"].split("-", 2)
+        assert stamp.isdigit() and re.fullmatch(r"[0-9a-f]{12}", suffix) and base == "same.txt"
+        assert Path(item["path"]).read_bytes() == body
+    monkeypatch.setattr(bench.main.chat, "MAX_UPLOAD_BYTES", 2)
+    response = bench.client.post("/api/chat/upload", files={"file": ("same.txt", b"large")})
+    assert response.status_code == 413
+    assert sorted(p.name for p in bench.cfg.upload_dir.iterdir()) == sorted(item["name"] for item in saved)
+
+
+@pytest.mark.parametrize(("name", "content"), [
+    ("figure.svg", b"<svg/>"), ("index.html", b"<title>example</title>"),
+    ("note.js", b"// note"), ("not-image.png", b"plain text"),
+])
+def test_download_headers(bench, name, content):
+    item = upload(bench.client, name, content)
+    response = bench.client.get(item["preview_url"])
+    assert response.status_code == 200 and response.content == content
+    assert response.headers["content-disposition"].startswith("attachment")
+    assert response.headers["content-type"] == "application/octet-stream"
+    assert {"default-src 'none'", "sandbox"} <= set(response.headers["content-security-policy"].split("; "))
+
+
+def test_raster_preview(bench):
+    item = upload(bench.client, "pixel.gif", b"GIF89a\x01\x00\x01\x00")
+    response = bench.client.get(item["preview_url"])
+    assert response.headers["content-type"] == "image/gif"
+    assert not response.headers.get("content-disposition", "").startswith("attachment")
+
+
+def test_send_rejects_external_paths_and_symlinks(bench, tmp_path, monkeypatch):
+    upload_dir = bench.cfg.upload_dir
+    upload_dir.mkdir()
+    outside = tmp_path / "outside.png"
+    outside.write_bytes(b"test")
+    link = upload_dir / "link.png"
+    link.symlink_to(outside)
+    cli = AsyncMock()
+    monkeypatch.setattr(bench.main.chat, "call_agentctl", cli)
+    for path in (link, outside, upload_dir, upload_dir / ".." / "outside.png"):
+        response = bench.client.post("/api/chat/targets/router/send", json={"prompt": "test", "images": [str(path)]})
+        assert response.status_code == 400
+    cli.assert_not_awaited()
+
+
+def test_memory_lists_ignore_symlinks(bench, tmp_path):
+    root = bench.cfg.memory_dir
+    root.mkdir()
+    (root / "visible.md").write_text("visible")
+    outside = tmp_path / "outside.md"
+    outside.write_text("external-marker")
+    (root / "MEMORY.md").symlink_to(outside)
+    (root / "shortcut.md").symlink_to(outside)
+    assert [f["name"] for f in bench.client.get("/api/memory/files").json()["files"]] == ["visible.md"]
+    assert bench.client.get("/api/memory/files?q=external-marker").json()["files"] == []
+    (tmp_path / "outside.conflict.md").write_text("external-marker")
+    cdir = root / "conflicts"
+    cdir.symlink_to(tmp_path, target_is_directory=True)
+    assert bench.client.get("/api/memory/conflicts").json()["conflicts"] == []
+    cdir.unlink()
+    cdir.mkdir()
+    (cdir / "link.conflict.md").symlink_to(outside)
+    assert bench.client.get("/api/memory/conflicts").json()["conflicts"] == []
+
+
+@pytest.mark.parametrize("kind", ["file_edit", "conflict_backup"])
+def test_restore_whole_file_backs_up_replaced_version(bench, kind):
+    parser = import_module(f"{BACKEND}.services.memory_parser")
+    root, trash = bench.cfg.memory_dir, bench.cfg.memory_trash_file
+    root.mkdir()
+    path = root / "notes.md"
+    path.write_text("current\n")
+    tid = parser.trash_append(trash, {"kind": kind, "file": path.name, "text": "previous\n"})
+    assert bench.client.post(f"/api/memory/trash/{tid}/restore").status_code == 200
+    assert path.read_text() == "previous\n"
+    records = parser.trash_read(trash)
+    assert len(records) == 1 and records[0]["text"] == "current\n"
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_restore_edited_entry(bench, conflict):
+    parser = import_module(f"{BACKEND}.services.memory_parser")
+    root, trash = bench.cfg.memory_dir, bench.cfg.memory_trash_file
+    root.mkdir()
+    path = root / "notes.md"
+    original = "- first\n- second\n"
+    path.write_text(original)
+    updated = parser.update_memory_entry(root, trash, path.name, parser.entry_id("- first"), "- revised")
+    if conflict:
+        path.write_text("- newer\n- second\n")
+    tid = updated["trash_id"]
+    response = bench.client.post(f"/api/memory/trash/{tid}/restore")
+    if conflict:
+        assert response.status_code == 409 and path.read_text() == "- newer\n- second\n"
+        assert any(rec["id"] == tid for rec in parser.trash_read(trash))
+    else:
+        assert response.status_code == 200 and path.read_text() == original
+
+
+@pytest.mark.parametrize("contents", [b"unclosed: [\n", b"- sequence\n", b"", b"\xff"])
+def test_invalid_yaml_preserved(bench, contents):
+    path = bench.cfg.xiaor_config
+    path.write_bytes(contents)
+    response = bench.client.put("/api/patrol/config", json={"patrol": {"enabled": True}})
+    assert response.status_code in (400, 500) and path.read_bytes() == contents
+    assert not list(path.parent.glob("xiaor.yaml.bak*"))
+
+
+@pytest.mark.parametrize("tool", ["mem-sync", "skills-sync"])
+def test_nul_status_entries(tool, tmp_path, monkeypatch):
+    monkeypatch.delenv("SKILLS_HUB_DIR", raising=False)
+    backend = runpy.run_path(str(CLUSTER / tool / tool))["GitSyncBackend"](
+        {"node": "test", "repo": str(tmp_path), "remote": "local"}
+    )
+
+    def status(*args, binary=False):
+        assert args == ("status", "--porcelain", "-z") and binary
+        raw = "R  新名\0UU 旧名\0UU 笔记 甲.md\0DU 换\n行.md\0"
+        return SimpleNamespace(stdout=raw.encode())
+    monkeypatch.setattr(backend, "_git", status)
+    assert backend._status_entries() == [("R ", "新名"), ("UU", "笔记 甲.md"), ("DU", "换\n行.md")]
+
+
+@pytest.mark.parametrize("invalid", ["skill", "group", "collision", "unmanaged", "empty-mapping"])
+def test_skills_apply_preserves_existing_links(tmp_path, monkeypatch, invalid):
+    cli = runpy.run_path(str(CLUSTER / "skills-sync/skills-sync"))
+    repo, target, state = (tmp_path / name for name in ("hub", "target", "state"))
+    monkeypatch.setenv("SKILLS_HUB_DIR", str(repo))
+    monkeypatch.setenv("SKILLS_SYNC_STATE_DIR", str(state))
+    for sid in ("core/old", "core/new", "tools/new"):
+        (repo / sid).mkdir(parents=True)
+        (repo / sid / "SKILL.md").write_text("# Skill")
+    target_conf = {"path": str(target), "skills": ["core/old"]}
+    manifest = {"categories": ["core", "tools"], "nodes": {"test": {"targets": {"cli": target_conf}}}}
+    cfg = tmp_path / "config.json"
+    cfg.write_text(json.dumps({"repo": str(repo), "remote": "local", "node": "test"}))
+    args = ["--config", str(cfg), "apply", "--json"]
+    cli["save_manifest"](repo, manifest)
+    assert cli["main"](args) == 0
+    old = target / "old"
+    assert old.resolve() == repo / "core/old"
+    target_conf["skills"] = ["core/new"]
+    if invalid == "skill":
+        target_conf["skills"].append("core/absent")
+    elif invalid == "empty-mapping":
+        target_conf["skills"] = {}
+    elif invalid == "group":
+        target_conf["groups"] = ["absent"]
+    elif invalid == "collision":
+        target_conf["skills"].append("tools/new")
+    else:
+        (target / "new").symlink_to(tmp_path / "external")
+    cli["save_manifest"](repo, manifest)
+    assert cli["main"](args) != 0
+    if invalid == "unmanaged":
+        assert (target / "new").readlink() == tmp_path / "external"
+    else:
+        assert old.is_symlink() and old.resolve() == repo / "core/old"
+        assert not (target / "new").is_symlink()
+
+
+def test_malformed_startup_config_cannot_disable_auth(bench):
+    path = bench.cfg.xiaor_config
+    path.write_text("workbench: [")
+    bench.configure()
+    assert bench.client.get("/api/health").status_code == 200
+    assert bench.client.get("/api/chat/targets").status_code == 500
+    response = bench.client.put("/api/patrol/config", json={"patrol": {"enabled": False}})
+    assert response.status_code == 500 and path.read_text() == "workbench: ["
+
+
+@pytest.mark.parametrize(("parsed", "code"), [
+    ({"code": "SESSION_NOT_FOUND"}, 1), ({"id": "another"}, 0),
+])
+def test_explicit_missing_session_is_404(bench, monkeypatch, parsed, code):
+    monkeypatch.setattr(bench.main.chat, "call_agentctl", AsyncMock(return_value=(code, parsed, "", "")))
+    response = bench.client.get("/api/chat/targets/router/sessions/wanted/transcript")
+    assert response.status_code == 404 and response.json()["code"] == "SESSION_NOT_FOUND"
+
+
+def test_stream_handles_long_jsonl_and_reports_limit(bench, monkeypatch):
+    job = "20261210-123456-abcdef"
+    folder = bench.cfg.jobs_dir / job
+    folder.mkdir(parents=True)
+    (folder / "exit").write_text("0")
+    content = "文本" * 100_000
+    raw = json.dumps({"type": "assistant", "message": {"content": content}}, ensure_ascii=False)
+    events = folder / "events.jsonl"
+    events.write_text(raw + "\n", encoding="utf-8")
+    route = f"/api/chat/jobs/{job}/stream"
+    frames = bench.client.get(route).text.split("\n\n")
+    payload = next(json.loads(frame.split("data: ", 1)[1]) for frame in frames if frame.startswith("event: delta"))
+    assert payload["text"] == content and payload["offset"] == events.stat().st_size
+    monkeypatch.setattr(bench.main.chat, "MAX_EVENT_BYTES", 512 * 1024)
+    frames = bench.client.get(route).text
+    assert "event: error\n" in frames and "event: delta\n" not in frames
+
+
+@pytest.mark.parametrize("unit_state", ["ActiveState=inactive\\nJob=42", "ActiveState=activating\\nJob=0"])
+def test_stream_waits_for_delayed_unit(bench, tmp_path, monkeypatch, unit_state):
+    job = "20261210-123456-abcdef"
+    folder = bench.cfg.jobs_dir / job
+    folder.mkdir(parents=True)
+    (folder / "meta.json").write_text("{}")
+    (folder / "unit").write_text(f"agentctl-job-{job}")
+    os.utime(folder / "meta.json", (1, 1))
+    # Deliver the worker's final event while agentctl is checking the queued unit.
+    systemctl = tmp_path / "systemctl"
+    systemctl.write_text(
+        '#!/bin/sh\ncd "$JOB_FOLDER" || exit 1\n'
+        "printf '%s\\n' '{\"thread_id\":\"delayed-thread\"}' > events.jsonl\n"
+        f"echo 0 > exit\nprintf 'LoadState=loaded\\n{unit_state}\\n'\n"
+    )
+    systemctl.chmod(0o700)
+    monkeypatch.setenv("JOB_FOLDER", str(folder))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    settings = replace(bench.cfg, agentctl_bin=CLUSTER / "control-plane/agentctl")
+    monkeypatch.setattr(bench.main.chat, "settings", settings)
+    stream = bench.client.get(f"/api/chat/jobs/{job}/stream").text.split("\n\n")
+    final = next(frame for frame in stream if frame.startswith("event: done\n"))
+    data = json.loads(final.split("data: ", 1)[1])
+    assert data["state"] == "done" and data["session_id"] == "delayed-thread"
+
+
+def test_job_stream_state_with_pgid_only(bench):
+    svc = import_module(f"{BACKEND}.services.agentctl_svc")
+    job = "20261210-123456-abcdef"
+    folder = bench.cfg.jobs_dir / job
+    folder.mkdir(parents=True)
+    (folder / "pgid").write_text(str(os.getpid()))
+    settings = replace(bench.cfg, agentctl_bin=CLUSTER / "control-plane/agentctl")
+    assert asyncio.run(svc.read_job_state(settings, job)) == "running"
+
+
+def test_model_patch_for_default_forwards_empty_model(bench, monkeypatch):
+    cli = AsyncMock(return_value=(0, {"ok": True}, "", ""))
+    monkeypatch.setattr(bench.main.chat, "call_agentctl", cli)
+    response = bench.client.patch("/api/chat/targets/router/config", json={"model": ""})
+    assert response.json()["updated"] == {"model": ""}
+    assert cli.await_args.args[1] == ["config", "model", "router", ""]
+
+
+def test_tokenless_mail_rejects_external_origin(bench):
+    bench.configure(allowed_origins=("https://team.example",))
+    assert bench.client.get("/mail", headers={"Origin": "https://team.example"}).status_code == 403
+    assert bench.client.get("/mcp/", headers={"Sec-Fetch-Site": "cross-site"}).status_code == 403
+    assert bench.client.get("/mail", headers={"Origin": "http://127.0.0.1:8788"}).status_code == 503
+
+
+@pytest.mark.parametrize("tool", ["mem-sync", "skills-sync"])
+def test_conflict_archives_use_only_index_blobs(tool, bench, tmp_path, monkeypatch):
+    import subprocess
+
+    repo = bench.cfg.memory_dir
+    repo.mkdir()
+    monkeypatch.delenv("SKILLS_HUB_DIR", raising=False)
+    backend = runpy.run_path(str(CLUSTER / tool / tool))["GitSyncBackend"](
+        {"node": "test", "repo": str(repo), "remote": "local"}
+    )
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    outside = tmp_path / "outside.md"
+    outside.write_text("external body")
+    rel = "notes 甲.md"
+    (repo / rel).symlink_to(outside)
+
+    stages = []
+    remote_body = "before\n````markdown\nexample\n````\n`````\n\nafter\n"
+    (repo / "regular.md").write_text("worktree only")
+    for mode, path, versions in [
+        ("120000", rel, ["base.md", str(outside), "remote.md"]),
+        ("100644", "regular.md", ["base", "local", remote_body]),
+    ]:
+        for stage, version in enumerate(versions, 1):
+            oid = subprocess.check_output(
+                ["git", "-C", str(repo), "hash-object", "-w", "--stdin"], input=version.encode()
+            ).strip()
+            stages.append(mode.encode() + b" " + oid + f" {stage}\t{path}\0".encode())
+    subprocess.run(["git", "-C", str(repo), "update-index", "-z", "--index-info"],
+                   input=b"".join(stages), check=True)
+
+    git = backend._git
+
+    def skip_commit(*args, **kwargs):
+        if args[0] != "commit":
+            return git(*args, **kwargs)
+
+    monkeypatch.setattr(backend, "_git", skip_commit)
+    snapshots = repo / "conflicts"
+    snapshots.symlink_to(tmp_path, target_is_directory=True)
+    with pytest.raises(ValueError):
+        backend._archive_and_resolve_conflicts()
+    snapshots.unlink()
+    snapshots.mkdir()
+    occupied = snapshots / "existing.conflict.md"
+    occupied.symlink_to(outside)
+    with pytest.raises(FileExistsError):
+        backend._create_snapshot(occupied, "unwanted")
+    occupied.unlink()
+
+    names = backend._archive_and_resolve_conflicts()
+    assert len(names) == 2
+    snapshot = next(snapshots.glob("*notes*conflict.md")).read_text()
+    assert str(outside) in snapshot and "remote.md" in snapshot
+    assert "external body" not in snapshot and outside.read_text() == "external body"
+    assert (repo / rel).readlink() == outside
+    assert not git("ls-files", "-u").stdout
+    regular = next(snapshots.glob("*regular.md.conflict.md"))
+    raw = regular.read_text()
+    assert "worktree only" not in raw and "``````" in raw
+    if tool == "mem-sync":
+        for text in [raw, raw.replace("``````", "````")]:  # new and legacy delimiters
+            regular.write_text(text)
+            item, = bench.client.get("/api/memory/conflicts").json()["conflicts"]
+            assert item["remote_content"] == remote_body
+            response = bench.client.post(f"/api/memory/conflicts/{regular.name}/resolve",
+                                         json={"action": "apply_remote"})
+            assert response.status_code == 200 and (repo / "regular.md").read_text() == remote_body
+
+
+
+@pytest.mark.parametrize("rel", [".git/config", ".git/notes.md", "link/notes.md", "alias.md", "notes.txt"])
+def test_memory_conflict_targets_and_trash_share_path_validation(bench, rel):
+    parser = import_module(f"{BACKEND}.services.memory_parser")
+    root = bench.cfg.memory_dir
+    cdir = root / "conflicts"
+    cdir.mkdir(parents=True)
+    (root / "docs").mkdir()
+    (root / "link").symlink_to(root / "docs", target_is_directory=True)
+    (root / "alias.md").symlink_to(root / "docs/notes.md")
+    protected = root / rel
+    protected.parent.mkdir(parents=True, exist_ok=True)
+    protected.write_text("private fixture")
+    snap = cdir / "issue.conflict.md"
+    snap.write_text(f"# 同步冲突归档：{rel}\n")
+
+    assert bench.client.get("/api/memory/conflicts").json()["conflicts"] == []
+    response = bench.client.post(f"/api/memory/conflicts/{snap.name}/resolve",
+                                 json={"action": "apply_custom", "custom_content": "replacement"})
+    assert response.status_code == 400 and snap.is_file()
+    tid = parser.trash_append(bench.cfg.memory_trash_file, {
+        "kind": "conflict_backup", "file": rel, "text": "backup",
+    })
+    assert bench.client.post(f"/api/memory/trash/{tid}/restore").status_code == 400
+    assert protected.read_text() == "private fixture"
+    assert [r["id"] for r in parser.trash_read(bench.cfg.memory_trash_file)] == [tid]
+
+
+def test_conflict_nested_markdown_can_be_previewed_resolved_and_restored(bench):
+    root = bench.cfg.memory_dir
+    (root / "docs").mkdir(parents=True)
+    (root / "conflicts").mkdir()
+    path = root / "docs/notes.md"
+    path.write_text("current")
+    snap = root / "conflicts/notes.conflict.md"
+    snap.write_text("# 同步冲突归档：docs/notes.md\n")
+    item, = bench.client.get("/api/memory/conflicts").json()["conflicts"]
+    assert item["current_content"] == "current"
+    response = bench.client.post(f"/api/memory/conflicts/{snap.name}/resolve",
+                                 json={"action": "apply_custom", "custom_content": "new"})
+    assert response.status_code == 200 and path.read_text() == "new"
+    record, = bench.client.get("/api/memory/trash").json()["records"]
+    assert bench.client.post(f"/api/memory/trash/{record['id']}/restore").status_code == 200
+    assert path.read_text() == "current"
+
+
+def test_overview_rejects_symlink_registry(bench, tmp_path):
+    root = bench.cfg.memory_dir
+    root.mkdir()
+    existing = tmp_path / "registry-data.md"
+    existing.write_text("registry fixture")
+    registry = root / "AGENTS-REGISTRY.md"
+    registry.symlink_to(existing)
+    summary = bench.main.overview._read_agents_registry()
+    assert not summary["available"] and not summary["raw_md"]
+    registry.unlink()
+    registry.write_text("normal registry")
+    assert bench.main.overview._read_agents_registry()["raw_md"] == "normal registry"

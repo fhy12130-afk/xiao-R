@@ -1,19 +1,21 @@
 /* 小r 集群工作台 Service Worker — 网络优先静态缓存 + API/SSE/反代直通网络 */
-const CACHE_NAME = 'xiaor-workbench-v4';
+const CACHE_PREFIX = 'xiaor-workbench-';
+const CACHE_NAME = CACHE_PREFIX + 'v5';
 
 const SHELL_ASSETS = [
   '/',
   '/index.html',
-  '/manifest.webmanifest',
-  '/css/tokens.css',
-  '/css/layout.css',
-  '/css/components.css',
+  '/manifest.webmanifest?v=20261209',
+  '/css/tokens.css?v=20261209',
+  '/css/layout.css?v=20261209',
+  '/css/components.css?v=20261209',
   '/vendor/marked.min.js',
   '/icons/avatar-64.png?v=20261209',
   '/icons/favicon-32.png?v=20261209',
   '/icons/icon-192.png?v=20261209',
   '/icons/apple-touch-icon.png?v=20261209',
-  '/js/app.js',
+  '/icons/icon-512.png?v=20261209',
+  '/js/app.js?v=20261210',
   '/js/api.js',
   '/js/state.js',
   '/js/utils.js',
@@ -29,7 +31,7 @@ const SHELL_ASSETS = [
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME)
-      .then((cache) => cache.addAll(SHELL_ASSETS).catch(() => {}))
+      .then((cache) => cache.addAll(SHELL_ASSETS))
       .then(() => self.skipWaiting())
   );
 });
@@ -37,7 +39,7 @@ self.addEventListener('install', (event) => {
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys()
-      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k))))
+      .then((keys) => Promise.all(keys.filter((k) => k.startsWith(CACHE_PREFIX) && k !== CACHE_NAME).map((k) => caches.delete(k))))
       .then(() => self.clients.claim())
   );
 });
@@ -70,6 +72,6 @@ self.addEventListener('fetch', (event) => {
         }
         return response;
       })
-      .catch(() => caches.match(request))
+      .catch(() => caches.open(CACHE_NAME).then((cache) => cache.match(request)))
   );
 });

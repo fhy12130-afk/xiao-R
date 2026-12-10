@@ -72,21 +72,21 @@ function renderShell() {
       <div class="page-header-left">
         <h1 class="page-title">
           共享记忆中心
-          ${st?.available ? `<span class="pill ${conflictCount ? 'red' : 'green'}">${conflictCount ? `${conflictCount} 待审冲突` : '同步健康'}</span>` : ''}
+          ${st?.available ? `<span class="pill ${conflictCount ? 'red' : 'green'}">${conflictCount ? `${esc(conflictCount)} 待审冲突` : '同步健康'}</span>` : ''}
         </h1>
         <div class="page-subtitle mono" style="font-size:11.5px">${esc(syncMeta)}</div>
       </div>
       <div class="page-actions">
         <div class="segmented">
           <button type="button" class="seg-btn ${memState.view === 'files' ? 'active' : ''}" data-mem-view="files">
-            ${icon('fileText', 13)} 记忆文件 (${memState.files.length})
+            ${icon('fileText', 13)} 记忆文件 (${esc(memState.files.length)})
           </button>
           <button type="button" class="seg-btn ${memState.view === 'conflicts' ? 'active' : ''}" data-mem-view="conflicts">
             ${icon('alertTriangle', 13)} 待审冲突
-            ${conflictCount ? `<span class="pill red" style="padding:0 6px;font-size:10px">${conflictCount}</span>` : ''}
+            ${conflictCount ? `<span class="pill red" style="padding:0 6px;font-size:10px">${esc(conflictCount)}</span>` : ''}
           </button>
           <button type="button" class="seg-btn ${memState.view === 'trash' ? 'active' : ''}" data-mem-view="trash">
-            ${icon('history', 13)} 回收站 ${trashCount ? `(${trashCount})` : ''}
+            ${icon('history', 13)} 回收站 ${trashCount ? `(${esc(trashCount)})` : ''}
           </button>
         </div>
 
@@ -158,7 +158,7 @@ function renderFilesView(body) {
                 <div class="mem-file-name" title="${esc(f.name)}">${esc(f.name)}</div>
                 ${f.description ? `<div style="font-size:11px;color:var(--text-tertiary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(f.description)}</div>` : ''}
               </div>
-              <span class="pill" style="font-size:10.5px">${f.entry_count ?? (f.entries?.length || 0)}</span>
+              <span class="pill" style="font-size:10.5px">${esc(f.entry_count ?? (f.entries?.length || 0))}</span>
             </div>
           `).join('')}
         `).join('')}
@@ -207,7 +207,7 @@ function renderSelectedFilePane(f) {
       <div style="min-width:0">
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
           <span class="mono" style="font-weight:650;font-size:14px">${esc(f.name)}</span>
-          <span class="pill">${entries.length} 条</span>
+          <span class="pill">${esc(entries.length)} 条</span>
           ${f.type ? `<span class="pill accent">${esc(f.type)}</span>` : ''}
           ${f.mtime ? `<span style="font-size:11.5px;color:var(--text-tertiary)">更新于 ${formatRelativeTime(f.mtime)}</span>` : ''}
         </div>
@@ -245,7 +245,7 @@ function renderEntryCards(f, entries) {
           <div class="mem-entry-head">
             <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
               ${e.date ? `<span class="pill accent mono">${esc(e.date)}${e.approx ? ' ~' : ''}</span>` : '<span class="pill">无日期</span>'}
-              ${e.line != null ? `<span class="mono" style="font-size:11px;color:var(--text-tertiary)">L${e.line}</span>` : ''}
+              ${e.line != null ? `<span class="mono" style="font-size:11px;color:var(--text-tertiary)">L${esc(e.line)}</span>` : ''}
             </div>
             <div style="display:flex;align-items:center;gap:4px">
               ${isEditing ? `
@@ -458,7 +458,7 @@ function renderConflictsView(body) {
   body.innerHTML = `
     <aside class="split-sidebar">
       <div class="pane-header">
-        <div class="pane-title">${icon('alertTriangle', 14)} 待审冲突 (${memState.conflicts.length})</div>
+        <div class="pane-title">${icon('alertTriangle', 14)} 待审冲突 (${esc(memState.conflicts.length)})</div>
       </div>
       <div class="pane-scroll">
         ${memState.conflicts.map((c) => `

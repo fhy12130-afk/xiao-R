@@ -1,12 +1,12 @@
 #!/bin/bash
-# 编译并打包成 /Applications/Router.app
+# 编译并打包成 /Applications/RouterLegacy.app
 set -euo pipefail
 cd "$(dirname "$0")"
 
-APP=build/Router.app
+APP=build/RouterLegacy.app
 SDK=$(xcrun --show-sdk-path)
 
-rm -rf build
+rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 echo "== 编译"
@@ -39,8 +39,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleName</key><string>Router</string>
-  <key>CFBundleDisplayName</key><string>Router</string>
+  <key>CFBundleName</key><string>RouterLegacy</string>
+  <key>CFBundleDisplayName</key><string>Router Legacy</string>
   <key>CFBundleIdentifier</key><string>fun.fhy.router</string>
   <key>CFBundleExecutable</key><string>Router</string>
   <key>CFBundlePackageType</key><string>APPL</string>
@@ -55,9 +55,10 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 PLIST
 
 echo "== 签名"
-codesign --force --deep --sign - "$APP" 2>&1 | sed 's/^/  /' || true
+codesign --force --deep --sign - "$APP"
+codesign --verify --deep --strict "$APP"
 
 echo "== 安装"
-rm -rf /Applications/Router.app
-cp -R "$APP" /Applications/Router.app
-echo "装好了：/Applications/Router.app"
+rm -rf /Applications/RouterLegacy.app
+cp -R "$APP" /Applications/RouterLegacy.app
+echo "装好了：/Applications/RouterLegacy.app"

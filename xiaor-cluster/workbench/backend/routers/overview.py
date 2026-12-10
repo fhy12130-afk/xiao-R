@@ -4,13 +4,13 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Query
 
 from ..config import settings
 from ..services.agentctl_svc import call_agentctl
+from ..services.memory_parser import resolve_md_path
 from ..services.shell_util import now_iso, parse_json_output, run_cmd
 from .mail_proxy import fetch_recent_mail
 from .memory import get_mem_sync_status_data
@@ -87,8 +87,9 @@ async def _read_ultra_quota() -> dict[str, Any]:
 
 
 def _read_agents_registry() -> dict[str, Any]:
-    path = settings.memory_dir / "AGENTS-REGISTRY.md"
-    if not path.is_file():
+    try:
+        path = resolve_md_path(settings.memory_dir, "AGENTS-REGISTRY.md")
+    except (ValueError, FileNotFoundError):
         return {"available": False, "path": "AGENTS-REGISTRY.md", "entries": [], "raw_md": ""}
     raw = path.read_text(encoding="utf-8", errors="replace")
     entries: list[dict[str, str]] = []

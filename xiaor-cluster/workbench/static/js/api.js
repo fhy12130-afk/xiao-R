@@ -2,6 +2,40 @@
  * Unified API Client strictly aligned with xiaor-cluster/workbench/API_SPEC.md (v1).
  */
 
+function showLogin() {
+  if (document.getElementById('workbench-login')) return;
+  const dialog = document.createElement('dialog');
+  dialog.id = 'workbench-login';
+  dialog.innerHTML = `
+    <form>
+      <label>工作台令牌 <input class="input" type="password" autocomplete="current-password" required></label>
+      <p role="alert"></p>
+      <button class="btn btn-primary" type="submit">登录工作台</button>
+    </form>`;
+  dialog.addEventListener('close', () => dialog.remove(), { once: true });
+  dialog.querySelector('form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const input = dialog.querySelector('input');
+    try {
+      const response = await fetch('/api/auth/login', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: input.value }),
+      });
+      if (response.ok) {
+        input.value = '';
+        window.location.reload();
+      } else {
+        dialog.querySelector('[role=alert]').textContent = '登录失败，请检查工作台令牌。';
+        input.select();
+      }
+    } catch {
+      dialog.querySelector('[role=alert]').textContent = '连接失败，请重试。';
+    }
+  });
+  document.body.append(dialog);
+  dialog.showModal();
+}
+
 async function request(url, options = {}) {
   const opts = {
     cache: 'no-store',
@@ -24,6 +58,7 @@ async function request(url, options = {}) {
     throw new Error(`无法连接中枢后端：${err.message || '网络异常'}`);
   }
 
+  if (res.status === 401) showLogin();
   let data = null;
   const ct = res.headers.get('content-type') || '';
   if (ct.includes('application/json')) {
@@ -62,6 +97,7 @@ async function consumeSSE(url, options, handlers = {}) {
   });
 
   if (!res.ok) {
+    if (res.status === 401) showLogin();
     let msg = `HTTP ${res.status}`;
     try {
       const errData = await res.json();

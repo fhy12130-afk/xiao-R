@@ -35,7 +35,7 @@ function ensureMarked() {
   renderer.image = (token) => {
     const href = typeof token === 'string' ? token : (token?.href || '');
     const text = typeof token === 'string' ? '' : (token?.text || '');
-    if (/^\/stickers\/[a-z0-9_-]{1,32}\.png$/i.test(href)) {
+    if (stickerUrls.has(href)) {
       return `<img class="chat-sticker" src="${esc(href)}" alt="${esc(text || '小r表情')}" loading="lazy" />`;
     }
     const safeHref = /^(https?:|\/)/i.test(href) ? href : '';
@@ -66,13 +66,36 @@ function ensureMarked() {
   });
 }
 
+// Resolve the same manifest as the WeChat sender before the first Markdown render.
+const stickerFiles = new Map();
+const stickerUrls = new Set();
+try {
+  const response = await fetch('/stickers/manifest.json', { signal: AbortSignal.timeout(3000) });
+  if (response.ok) {
+    const manifest = await response.json();
+    const items = Array.isArray(manifest) ? manifest : manifest.stickers;
+    for (const item of Array.isArray(items) ? items : []) {
+      const id = String(item?.id || '').trim().toLowerCase();
+      const file = String(item?.file || `${id}.png`).trim();
+      if (!/^[a-z0-9_-]{1,32}$/.test(id) || /[\/\\\u0000-\u001f]/.test(file) || file.includes('..')) continue;
+      // Markdown treats parentheses as URL delimiters even after encodeURIComponent.
+      const url = '/stickers/' + encodeURIComponent(file).replace(/\(/g, '%28').replace(/\)/g, '%29');
+      stickerFiles.set(id, url);
+      stickerUrls.add(url);
+    }
+  }
+} catch {
+  // Keep the original text token when the manifest is unavailable.
+}
+
 function expandStickerTokens(raw) {
   const parts = String(raw).split(/(```[\s\S]*?```|`[^`\n]+`)/g);
   return parts.map((seg, idx) => {
     if (idx % 2 === 1) return seg;
-    return seg.replace(/\[STICKER:([a-z0-9_-]{1,32})\]/gi, (_, id) => {
+    return seg.replace(/\[STICKER\s*[:：]\s*([a-z0-9_-]{1,32})\s*\]/gi, (token, id) => {
       const clean = id.toLowerCase();
-      return `\n\n![小r表情:${clean}](/stickers/${clean}.png)\n\n`;
+      const url = stickerFiles.get(clean);
+      return url ? `\n\n![小r表情:${clean}](${url})\n\n` : token;
     });
   }).join('');
 }
@@ -104,7 +127,7 @@ export function formatRelativeTime(input) {
       s += 'Z';
     }
     const parsed = Date.parse(s);
-    if (Number.isNaN(parsed)) return String(input);
+    if (Number.isNaN(parsed)) return '无效时间';
     ms = parsed;
   }
   const diffSec = Math.floor((Date.now() - ms) / 1000);
@@ -133,7 +156,7 @@ export function formatShortDateTime(input) {
   if (typeof input === 'number') ms = input > 1e12 ? input : input * 1000;
   else {
     const parsed = Date.parse(input);
-    if (Number.isNaN(parsed)) return String(input);
+    if (Number.isNaN(parsed)) return '无效时间';
     ms = parsed;
   }
   const d = new Date(ms);
@@ -145,6 +168,7 @@ export function formatShortDateTime(input) {
 }
 
 export function formatTokens(n) {
+  n = Number(n);
   if (!n || n <= 0) return '0';
   if (n >= 1000000) return `${(n / 1000000).toFixed(1)}M`;
   if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
@@ -152,6 +176,7 @@ export function formatTokens(n) {
 }
 
 export function formatBytes(bytes) {
+  bytes = Number(bytes);
   if (!bytes || bytes <= 0) return '0 B';
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
