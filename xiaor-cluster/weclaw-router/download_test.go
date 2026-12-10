@@ -13,6 +13,15 @@ import (
 	"testing"
 )
 
+// Exercise the HTTP client and redirect policy without opening a listener.
+type fixtureTransport http.HandlerFunc
+
+func (handle fixtureTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	recorder := httptest.NewRecorder()
+	handle(recorder, r)
+	return recorder.Result(), nil
+}
+
 func TestEncryptDecryptRoundTripAndParseAESKey(t *testing.T) {
 	mk, err := GenerateMediaKey()
 	if err != nil {
@@ -75,8 +84,11 @@ func TestDownloadMediaAndSaveAttachment(t *testing.T) {
 	}
 
 	wantParam := "abc+def/ghi=123"
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	const fixtureURL = "https://media.test"
+	transport := fixtureTransport(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
+		case "/redirect":
+			http.Redirect(w, r, "http://media.test/full", http.StatusFound)
 		case "/download":
 			if got := r.URL.Query().Get("encrypted_query_param"); got != wantParam {
 				http.Error(w, "bad query param: "+got, http.StatusBadRequest)
@@ -88,11 +100,18 @@ func TestDownloadMediaAndSaveAttachment(t *testing.T) {
 		default:
 			http.NotFound(w, r)
 		}
-	}))
-	defer srv.Close()
+	})
 
-	c := NewClient(&Credentials{BaseURL: srv.URL})
-	c.cdnBaseURL = srv.URL
+	c := NewClient(&Credentials{BaseURL: fixtureURL})
+	c.cdnBaseURL = fixtureURL
+	c.mediaClient = &http.Client{Transport: transport}
+	if _, err := c.CDNDownload(context.Background(), nil, "http://example.invalid/file"); err == nil || !strings.Contains(err.Error(), "HTTPS") {
+		t.Fatalf("expected HTTPS validation, got %v", err)
+	}
+
+	if _, err := c.CDNDownload(context.Background(), nil, fixtureURL+"/redirect"); err == nil || !strings.Contains(err.Error(), "HTTPS") {
+		t.Fatalf("expected downgrade rejection, got %v", err)
+	}
 
 	// 1. FileItem style: encrypt_query_param with special chars + base64(hex) key
 	gotDocx, err := c.DownloadMedia(context.Background(), &MediaInfo{
@@ -109,7 +128,7 @@ func TestDownloadMediaAndSaveAttachment(t *testing.T) {
 
 	// 2. ImageItem style: full_url + item-level hex aeskey
 	gotJpg, err := c.DownloadMedia(context.Background(), &MediaInfo{
-		FullURL:     srv.URL + "/full",
+		FullURL:     fixtureURL + "/full",
 		EncryptType: 1,
 	}, "", hex.EncodeToString(mk.Raw))
 	if err != nil {

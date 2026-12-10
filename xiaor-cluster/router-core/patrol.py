@@ -25,6 +25,7 @@ import argparse
 import collections
 import datetime
 import fcntl
+import functools
 import glob
 import hashlib
 import json
@@ -32,6 +33,7 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -122,10 +124,16 @@ def _load_state(cfg: dict) -> dict:
 
 def _save_state(cfg: dict, state: dict) -> None:
     p = _state_dir(cfg) / "patrol_state.json"
-    tmp = p.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, p)
+    with tempfile.NamedTemporaryFile(dir=p.parent, prefix=p.name + ".", delete=False,
+                                     mode="w", encoding="utf-8") as out:
+        tmp = Path(out.name)
+        try:
+            json.dump(state, out, ensure_ascii=False, indent=2)
+            out.write("\n")
+            out.flush()
+            os.replace(tmp, p)
+        finally:
+            tmp.unlink(missing_ok=True)
 
 
 def _append_history(cfg: dict, kind: str, level: str, title: str, summary: str, source: str = "patrol.py") -> None:
@@ -332,6 +340,17 @@ def _worker_is_paused(workers_dir: Path, worker: str) -> bool:
     return (workers_dir / worker / "sched" / "PAUSE").is_file()
 
 
+def _lock_generation(path: Path) -> dict:
+    def identity(st):
+        return [st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_uid]
+    st = path.lstat()
+    if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):
+        raise ValueError("unsupported lock type")
+    # Some schedulers update an existing owner/pid file inside the lock directory.
+    members = {p.name: identity(p.lstat()) for p in path.iterdir()} if stat.S_ISDIR(st.st_mode) else {}
+    return {"identity": identity(st), "members": members}
+
+
 def _find_deadlocks(cfg: dict, live: list) -> list[dict]:
     workers_dir = xc.resolve_path(cfg, "workers_dir", "workers")
     if not workers_dir.is_dir():
@@ -341,8 +360,10 @@ def _find_deadlocks(cfg: dict, live: list) -> list[dict]:
     dead = []
     for p in sorted(workers_dir.glob("*/sched/*.lock")):
         try:
-            age_min = (now - p.stat().st_mtime) / 60.0
-        except OSError:
+            generation = _lock_generation(p)
+            stamps = [generation["identity"][2], *(member[2] for member in generation["members"].values())]
+            age_min = (now - max(stamps) / 1e9) / 60.0
+        except (OSError, ValueError):
             continue
         if age_min < min_age:
             continue
@@ -356,6 +377,7 @@ def _find_deadlocks(cfg: dict, live: list) -> list[dict]:
                 "role": role,
                 "age_min": round(age_min),
                 "paused": _worker_is_paused(workers_dir, worker),
+                "generation": generation,
             })
     return dead
 
@@ -641,21 +663,29 @@ def _auto_heal_deadlocks(cfg: dict, deadlocks: list[dict], dry: bool) -> tuple[l
     workers_dir = xc.resolve_path(cfg, "workers_dir", "workers").resolve()
     healed, failed = [], []
     for item in deadlocks:
-        lp = Path(item["path"]).resolve()
+        lp = Path(item["path"]).absolute()
         # Strict allowlist: only *.lock directly inside <workers_dir>/*/sched/
-        if lp.suffix != ".lock" or lp.parent.name != "sched" or lp.parent.parent.parent != workers_dir:
+        if (lp.suffix != ".lock" or lp.parent.name != "sched" or lp.parent.parent.parent != workers_dir
+                or lp != lp.resolve()):
             failed.append(f"skip_unsafe:{lp}")
             continue
-        if dry:
-            healed.append(f"[dry-run]{item['worker']}/{lp.name}")
-            continue
         try:
+            if any(t == item["worker"] and (item["role"] in pr or not pr)
+                   for _, _, t, pr in _active_job_targets(cfg)):
+                continue
+            if _lock_generation(lp) != item.get("generation"):
+                continue
+            if dry:
+                healed.append(f"[dry-run]{item['worker']}/{lp.name}")
+                continue
             if lp.is_dir():
                 shutil.rmtree(lp)
-            elif lp.exists():
+            else:
                 lp.unlink()
             healed.append(f"{item['worker']}/{lp.name}")
-        except OSError as exc:
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError) as exc:
             failed.append(f"{item['worker']}/{lp.name}:{exc}")
     return healed, failed
 
@@ -698,6 +728,23 @@ def _push_via_alwayson(cfg: dict, text: str, urgent: bool = False) -> str:
         c.close()
 
 
+def _state_writer(run):
+    @functools.wraps(run)
+    def serialized(cfg, **kwargs):
+        if kwargs.get("dry"):
+            return run(cfg, **kwargs)
+        with (_state_dir(cfg) / "patrol-state.flock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                message = "another patrol or briefing is running"
+                print(json.dumps({"ok": True, "skipped": True, "message": message}) if kwargs.get("as_json") else message)
+                return 0
+            return run(cfg, **kwargs)
+    return serialized
+
+
+@_state_writer
 def run_patrol(cfg: dict, *, dry: bool = False, if_due: bool = False, force: bool = False,
                no_llm: bool = False, as_json: bool = False) -> int:
     if not xc.is_patrol_enabled(cfg):
@@ -1191,6 +1238,7 @@ def _match_due_slot(cfg: dict, state: dict, now_dt: datetime.datetime) -> str | 
     return None
 
 
+@_state_writer
 def run_briefing(cfg: dict, *, dry: bool = False, if_due: bool = False, force: bool = False,
                  slot: str | None = None, no_llm: bool = False, as_json: bool = False) -> int:
     if not xc.is_patrol_enabled(cfg) or not (cfg.get("patrol") or {}).get("briefing_enabled", True):
@@ -1233,10 +1281,10 @@ def run_briefing(cfg: dict, *, dry: bool = False, if_due: bool = False, force: b
         if hpc_block:
             snap_parts.append(hpc_block)
         snap_parts.extend([
-            f"=== 主人已确认/已消账事实（confirmed_facts，优先级高于旧看板与旧待决；已结案项严禁再催） ===\n"
+            "=== 主人已确认/已消账事实（confirmed_facts，优先级高于旧看板与旧待决；已结案项严禁再催） ===\n"
             + (json.dumps(snap.get("confirmed_facts") or [], ensure_ascii=False)[:2200] if snap.get("confirmed_facts") else "(无)"),
             f"=== OPEN-DECISIONS.md（文件更新时间：{snap.get('open_decisions_mtime', '未知')}） ===\n{snap['open_decisions']}",
-            f"=== 活跃 Worker 现状 ===\n" + "\n".join(
+            "=== 活跃 Worker 现状 ===\n" + "\n".join(
                 f"[{w['name']} · {'PAUSE已暂停' if w['paused'] else '运行中'} · 看板更新 {w.get('board_mtime', '未知')}]\n{w['board_tail'][:900]}"
                 for w in snap["workers"]
             ),
@@ -1314,17 +1362,19 @@ def run_briefing(cfg: dict, *, dry: bool = False, if_due: bool = False, force: b
 
     sent = state.get("briefings_sent") or {}
     today = now_dt.strftime("%Y-%m-%d")
-    sent[f"{today} {slot}"] = now_dt.isoformat(timespec="seconds")
+    if pushed in ("queued", "sent", "disabled"):
+        sent[f"{today} {slot}"] = now_dt.isoformat(timespec="seconds")
     # Keep last 14 days
     cutoff_day = (now_dt - datetime.timedelta(days=14)).strftime("%Y-%m-%d")
     state["briefings_sent"] = {k: v for k, v in sent.items() if k[:10] >= cutoff_day}
     _save_state(cfg, state)
 
-    _append_history(cfg, "briefing", "info", f"定时简报 · {slot}", f"{data['headline']} (push={pushed})")
+    ok = not pushed.startswith("error:")
+    _append_history(cfg, "briefing", "info" if ok else "error", f"定时简报 · {slot}", f"{data['headline']} (push={pushed})")
     _append_board(cfg, f"briefing-{slot}", data.get("board_line") or data["headline"])
     out_msg = f"[briefing] slot={slot} used_llm={used_llm} push={pushed} | {data['headline']}"
-    print(json.dumps({"ok": True, "slot": slot, "used_llm": used_llm, "push": pushed, "headline": data["headline"]}, ensure_ascii=False) if as_json else out_msg)
-    return 0
+    print(json.dumps({"ok": ok, "slot": slot, "used_llm": used_llm, "push": pushed, "headline": data["headline"]}, ensure_ascii=False) if as_json else out_msg)
+    return 0 if ok else 1
 
 
 def run_status(cfg: dict, *, as_json: bool = False, cfg_path: str | None = None) -> int:
@@ -1382,18 +1432,9 @@ def main() -> int:
     if args.mode == "status":
         return run_status(cfg, as_json=args.as_json, cfg_path=args.config)
 
-    # Non-blocking flock to prevent overlapping patrol/briefing executions
-    lock_path = _state_dir(cfg) / f"patrol-{args.mode}.flock"
-    with lock_path.open("a") as lf:
-        if not args.dry:
-            try:
-                fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                print(f"[{args.mode}] another instance is running, skip")
-                return 0
-        if args.mode in ("patrol", "check"):
-            return run_patrol(cfg, dry=args.dry, if_due=args.if_due, force=args.force, no_llm=args.no_llm, as_json=args.as_json)
-        return run_briefing(cfg, dry=args.dry, if_due=args.if_due, force=args.force, slot=args.slot, no_llm=args.no_llm, as_json=args.as_json)
+    if args.mode in ("patrol", "check"):
+        return run_patrol(cfg, dry=args.dry, if_due=args.if_due, force=args.force, no_llm=args.no_llm, as_json=args.as_json)
+    return run_briefing(cfg, dry=args.dry, if_due=args.if_due, force=args.force, slot=args.slot, no_llm=args.no_llm, as_json=args.as_json)
 
 
 if __name__ == "__main__":

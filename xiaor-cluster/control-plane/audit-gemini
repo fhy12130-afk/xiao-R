@@ -4,7 +4,8 @@
 保持原有命令行与输出格式 100% 兼容，底层复用 ~/opt/bin/agy-task 的全局串行锁、
 429 自动冷却、用量审计与只读沙箱护栏。
 """
-import json, os, subprocess, sys
+import json, os, shutil, subprocess, sys, tempfile
+from pathlib import Path
 
 AGY_TASK = os.path.expanduser("~/opt/bin/agy-task")
 MODEL = os.environ.get("AUDIT_GEMINI_MODEL", "gemini-4-neon-high")
@@ -28,7 +29,7 @@ SCHEMA = {
 
 PREAMBLE = """你是独立审计员（Gemini），和执行方（Codex）、验证方（Claude）不是同一家模型，职责是挑错，不是附和。
 规则：
-1. 只依据本目录 evidence/ 下的原始文件（以及题目里列出的其他只读路径）下判断；不要猜，没有证据就写 inconclusive。
+1. 只依据本目录 evidence/ 下的原始文件（额外获准的证据在 evidence/extra/ 内）下判断；不要猜，没有证据就写 inconclusive。
 2. 你看不到执行方的结论，这是故意的（盲审）。请独立回答题目里的问题，answer 只能是 yes / no / inconclusive / n/a。
 3. 重点查：数据泄漏（测试集混进训练/调参）、种子数不够（<2 个种子只能算初步）、和基线（B_zero 或题目指定的基线）比没比、
    差异是不是在噪声内、参数和实验名对不上、代码改动会不会悄悄改变口径或默认值。
@@ -44,33 +45,67 @@ def write_json(path, obj):
     os.replace(tmp, path)
 
 
+def stage_evidence(src, dest):
+    if src.is_symlink() or not src.is_dir():
+        raise ValueError(f"证据目录无效：{src}")
+    # 保留链接本身以免复制它所指的复核申请，校验通过才启动审计进程。
+    shutil.copytree(src, dest, symlinks=True)
+    for p in dest.rglob("*"):
+        if p.is_symlink() or p.name in {"req.json", "decision.json", "claude.json", "user.txt"}:
+            raise ValueError(f"证据包含未获准的文件：{p.relative_to(dest)}")
+
+
+def audit(review, workspace, schema_path):
+    question = review / "gemini_task.md"
+    if question.is_symlink() or not question.is_file():
+        raise ValueError("缺少独立题目 gemini_task.md 或题目是符号链接")
+    staged_question = workspace / question.name
+    shutil.copyfile(question, staged_question)
+    evidence = review / "evidence"
+    if evidence.exists() or evidence.is_symlink():
+        stage_evidence(evidence, workspace / "evidence")
+
+    extra = review / "gemini_dirs.txt"
+    if extra.is_symlink():
+        raise ValueError("证据清单不能是符号链接")
+    if extra.exists():
+        for i, line in enumerate(extra.read_text(encoding="utf-8").splitlines()):
+            if not line.strip():
+                continue
+            src = Path(line.strip())
+            if not src.is_absolute():
+                src = review / src
+            resolved = src.resolve()
+            if (resolved == review or resolved in review.parents or
+                    (review in resolved.parents and not resolved.is_relative_to(evidence)) or
+                    resolved in workspace.parents):
+                raise ValueError("额外证据目录包含复核材料或审计工作区")
+            stage_evidence(src, workspace / "evidence" / "extra" / f"{i}-{src.name}")
+
+    write_json(str(schema_path), SCHEMA)
+    prompt = PREAMBLE + "\n---\n" + staged_question.read_text(encoding="utf-8")
+    cmd = [AGY_TASK, "--name", "audit-gemini", "--tier", "deep", "--model", MODEL,
+           "--cwd", str(workspace), "--schema", str(schema_path), "--timeout", str(TIMEOUT),
+           "--raw-log", str(review / "gemini_raw.log")]
+    return subprocess.run(cmd, input=prompt, capture_output=True, text=True, cwd=workspace)
+
+
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == "--status":
         return subprocess.run([AGY_TASK, "--status"]).returncode
     if len(sys.argv) < 2:
         print("用法：audit-gemini <复核目录> | --status")
         return 2
-    rdir = os.path.abspath(sys.argv[1])
-    task = os.path.join(rdir, "gemini_task.md")
-    out = os.path.join(rdir, "gemini.json")
-    if not os.path.exists(task):
-        write_json(out, {"verdict": "unavailable", "reason": "缺 gemini_task.md"})
+    review = Path(sys.argv[1]).resolve()
+    out = str(review / "gemini.json")
+    try:
+        with tempfile.TemporaryDirectory(prefix="blind-audit-") as temp:
+            workspace = Path(temp) / "task"
+            workspace.mkdir()
+            p = audit(review, workspace, Path(temp) / "schema.json")
+    except (ValueError, OSError) as e:
+        write_json(out, {"verdict": "unavailable", "reason": str(e)})
         return 1
-
-    schema_path = os.path.join(rdir, ".gemini_schema.json")
-    write_json(schema_path, SCHEMA)
-    prompt = PREAMBLE + "\n---\n" + open(task, encoding="utf-8").read()
-    cmd = [AGY_TASK, "--name", "audit-gemini", "--tier", "deep", "--model", MODEL,
-           "--cwd", rdir, "--schema", schema_path, "--timeout", str(TIMEOUT),
-           "--raw-log", os.path.join(rdir, "gemini_raw.log")]
-    extra = os.path.join(rdir, "gemini_dirs.txt")
-    if os.path.exists(extra):
-        for d in open(extra):
-            d = d.strip()
-            if d and os.path.isdir(d):
-                cmd += ["--add-dir", d]
-
-    p = subprocess.run(cmd, input=prompt, capture_output=True, text=True)
     env = None
     try:
         env = json.loads(p.stdout.strip().splitlines()[-1])

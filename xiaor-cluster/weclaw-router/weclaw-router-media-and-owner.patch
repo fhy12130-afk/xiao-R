@@ -1,21 +1,111 @@
 diff --git a/cmd/send.go b/cmd/send.go
-index f4d4c78..8846316 100644
+index f4d4c78..78ead0e 100644
 --- a/cmd/send.go
 +++ b/cmd/send.go
-@@ -59,7 +59,7 @@ func runSend(_ *cobra.Command, _ []string) error {
+@@ -11,6 +11,7 @@ import (
+ 
+ 	"github.com/shp-ai/weclaw/internal/bridge"
+ 	"github.com/shp-ai/weclaw/internal/ilink"
++	"github.com/shp-ai/weclaw/internal/router"
+ 	"github.com/shp-ai/weclaw/internal/sender"
+ 	"github.com/spf13/cobra"
+ )
+@@ -40,8 +41,12 @@ func runSend(_ *cobra.Command, _ []string) error {
+ 		return fmt.Errorf("must provide --text or --media")
+ 	}
+ 
+-	// Load first account credentials
+-	creds, err := loadFirstAccount()
++	home, err := os.UserHomeDir()
++	if err != nil {
++		return err
++	}
++	owner := router.ReadPairedOwner(home)
++	creds, err := loadSendAccount(owner.Account)
+ 	if err != nil {
+ 		return fmt.Errorf("load account: %w", err)
+ 	}
+@@ -49,17 +54,18 @@ func runSend(_ *cobra.Command, _ []string) error {
+ 	client := ilink.NewClient(creds)
+ 	snd := sender.New()
+ 	ctx := context.Background()
++	token := router.New(router.RouterConfig{}).ReplyToken(creds.ILinkUserID, flagSendTo)
+ 
+ 	if flagSendText != "" {
+ 		plainText := sender.MarkdownToPlainText(flagSendText)
+-		if err := snd.SendText(ctx, client, flagSendTo, "", plainText); err != nil {
++		if err := snd.SendText(ctx, client, flagSendTo, token, plainText); err != nil {
+ 			return fmt.Errorf("send text: %w", err)
+ 		}
+ 		fmt.Println("Text sent.")
  	}
  
  	if flagSendMedia != "" {
 -		if err := snd.SendMedia(ctx, client, flagSendTo, flagSendMedia); err != nil {
-+		if err := snd.SendMedia(ctx, client, flagSendTo, "", flagSendMedia); err != nil {
++		if err := snd.SendMedia(ctx, client, flagSendTo, token, flagSendMedia); err != nil {
  			return fmt.Errorf("send media: %w", err)
  		}
  		fmt.Println("Media sent.")
+@@ -68,7 +74,7 @@ func runSend(_ *cobra.Command, _ []string) error {
+ 	return nil
+ }
+ 
+-func loadFirstAccount() (*ilink.Credentials, error) {
++func loadSendAccount(account string) (*ilink.Credentials, error) {
+ 	accountsDir := bridge.AccountsDir()
+ 	entries, err := os.ReadDir(accountsDir)
+ 	if err != nil {
+@@ -90,12 +96,18 @@ func loadFirstAccount() (*ilink.Credentials, error) {
+ 		if err := json.Unmarshal(data, &creds); err != nil {
+ 			continue
+ 		}
++		if account != "" && creds.ILinkUserID != account {
++			continue
++		}
+ 		if creds.BaseURL == "" {
+ 			creds.BaseURL = "https://ilinkai.weixin.qq.com"
+ 		}
+ 		return &creds, nil
+ 	}
+ 
++	if account != "" {
++		return nil, fmt.Errorf("paired account is unavailable")
++	}
+ 	return nil, fmt.Errorf("no accounts found — run 'weclaw login' first")
+ }
+ 
 diff --git a/internal/bridge/bridge.go b/internal/bridge/bridge.go
-index 4f61c55..a62443b 100644
+index 4f61c55..75df57c 100644
 --- a/internal/bridge/bridge.go
 +++ b/internal/bridge/bridge.go
-@@ -334,7 +334,7 @@ func (b *Bridge) handleSend(w http.ResponseWriter, r *http.Request) {
+@@ -174,13 +174,25 @@ func (b *Bridge) AccountCount() int {
+ 	return len(b.monitors)
+ }
+ 
+-// FirstClient returns the first account's iLink client (for proactive send).
++// FirstClient prefers the paired account for proactive sends.
+ func (b *Bridge) FirstClient() *ilink.Client {
+ 	b.mu.RLock()
+ 	defer b.mu.RUnlock()
+ 	if len(b.monitors) == 0 {
+ 		return nil
+ 	}
++	home, err := os.UserHomeDir()
++	if err == nil {
++		owner := router.ReadPairedOwner(home)
++		if owner.Account != "" {
++			for _, monitor := range b.monitors {
++				if monitor.id == owner.Account {
++					return monitor.client
++				}
++			}
++			return nil // Paired account is offline.
++		}
++	}
+ 	return b.monitors[0].client
+ }
+ 
+@@ -334,7 +346,7 @@ func (b *Bridge) handleSend(w http.ResponseWriter, r *http.Request) {
  
  	if req.Text != "" {
  		plainText := sender.MarkdownToPlainText(req.Text)
@@ -24,7 +114,7 @@ index 4f61c55..a62443b 100644
  			writeJSONError(w, "send failed: "+err.Error(), http.StatusInternalServerError)
  			return
  		}
-@@ -342,7 +342,7 @@ func (b *Bridge) handleSend(w http.ResponseWriter, r *http.Request) {
+@@ -342,7 +354,7 @@ func (b *Bridge) handleSend(w http.ResponseWriter, r *http.Request) {
  	}
  
  	if req.MediaURL != "" {
@@ -230,7 +320,7 @@ index 4d3fc85..6c0432b 100644
 +	return "", fmt.Errorf("too many filename collisions for %s", base)
 +}
 diff --git a/internal/ilink/client.go b/internal/ilink/client.go
-index fdf04d3..0834c1d 100644
+index fdf04d3..4aaca40 100644
 --- a/internal/ilink/client.go
 +++ b/internal/ilink/client.go
 @@ -9,31 +9,37 @@ import (
@@ -303,7 +393,7 @@ index fdf04d3..0834c1d 100644
  	if resp.ErrCode != 0 {
  		return &iLinkError{code: resp.ErrCode, msg: resp.ErrMsg}
  	}
-@@ -278,3 +290,60 @@ func (c *Client) CDNUpload(ctx context.Context, uploadParam, fileKeyHex string,
+@@ -278,3 +290,79 @@ func (c *Client) CDNUpload(ctx context.Context, uploadParam, fileKeyHex string,
  	}
  	return downloadParam, nil
  }
@@ -333,6 +423,21 @@ index fdf04d3..0834c1d 100644
 +		hc = c.httpClient
 +	}
 +
++	// Check every redirect before the transport makes another request.
++	client := *hc
++	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
++		if req.URL.Scheme != "https" {
++			return fmt.Errorf("cdn redirect requires HTTPS")
++		}
++		if hc.CheckRedirect != nil {
++			return hc.CheckRedirect(req, via)
++		}
++		if len(via) >= 10 {
++			return fmt.Errorf("too many cdn redirects")
++		}
++		return nil
++	}
++
 +	var lastErr error
 +	for _, dlURL := range urls {
 +		req, err := http.NewRequestWithContext(ctx, http.MethodGet, dlURL, nil)
@@ -340,7 +445,11 @@ index fdf04d3..0834c1d 100644
 +			lastErr = fmt.Errorf("cdn download request: %w", err)
 +			continue
 +		}
-+		resp, err := hc.Do(req)
++		if req.URL.Scheme != "https" || req.URL.Hostname() == "" {
++			lastErr = fmt.Errorf("cdn download requires an absolute HTTPS URL")
++			continue
++		}
++		resp, err := client.Do(req)
 +		if err != nil {
 +			lastErr = fmt.Errorf("cdn download failed: %w", err)
 +			continue
@@ -525,7 +634,7 @@ index 02ffcc6..bf3b1c1 100644
  	ErrMsg  string `json:"errmsg"`
  }
 diff --git a/internal/router/router.go b/internal/router/router.go
-index cd76894..9fd22b1 100644
+index cd76894..3adef38 100644
 --- a/internal/router/router.go
 +++ b/internal/router/router.go
 @@ -2,7 +2,13 @@ package router
@@ -571,32 +680,33 @@ index cd76894..9fd22b1 100644
  }
  
  // SetDefaultAgent updates the global default agent.
-@@ -82,9 +94,24 @@ func (r *Router) HandleMessage(msg *ilink.WeixinMessage, accountID string, clien
+@@ -82,9 +94,23 @@ func (r *Router) HandleMessage(msg *ilink.WeixinMessage, accountID string, clien
  	contextToken := msg.ContextToken
  	contextKey := accountID + "|" + userID
  
+-	// Store context token
 +	// Only the paired owner may reach the local dispatcher, download attachments, or switch agents.
 +	home, err := os.UserHomeDir()
 +	if err != nil {
 +		return
 +	}
-+	raw, err := os.ReadFile(filepath.Join(home, ".weclaw", "router-owner.json"))
-+	var owner struct {
-+		Account string
-+		User    string
-+	}
-+	if err != nil || json.Unmarshal(raw, &owner) != nil || userID == "" || owner.User != userID || owner.Account != accountID {
++	owner := ReadPairedOwner(home)
++	if owner.Account == "" || accountID != owner.Account || userID != owner.User {
 +		return
 +	}
 +
- 	// Store context token
  	r.mu.Lock()
- 	r.contextTokens[contextKey] = contextToken
-+	r.saveContextTokensLocked(home)
+-	r.contextTokens[contextKey] = contextToken
++	if contextToken != "" {
++		r.contextTokens[contextKey] = contextToken
++		r.saveContextTokensLocked(home)
++	} else {
++		contextToken = r.contextTokens[contextKey]
++	}
  	r.mu.Unlock()
  
  	route := r.resolveRoute(accountID, userID)
-@@ -103,78 +130,31 @@ func (r *Router) HandleMessage(msg *ilink.WeixinMessage, accountID string, clien
+@@ -103,78 +129,31 @@ func (r *Router) HandleMessage(msg *ilink.WeixinMessage, accountID string, clien
  		cmdCtx.DefaultAgent = route.EffectiveAgent
  	}
  
@@ -666,11 +776,11 @@ index cd76894..9fd22b1 100644
 -		reply := "Switched to " + targetAgent + " (" + info + ")"
 -		if route.Space.Name != "" {
 -			reply += " in space " + route.Space.Name
--		}
--		if err := snd.SendText(context.Background(), client, userID, contextToken, reply); err != nil {
--			log.Printf("[router] send switch reply: %v", err)
 +			text = strings.TrimSpace(text) + "\n\n" + attachBlock
  		}
+-		if err := snd.SendText(context.Background(), client, userID, contextToken, reply); err != nil {
+-			log.Printf("[router] send switch reply: %v", err)
+-		}
 -		return
  	}
  
@@ -689,7 +799,7 @@ index cd76894..9fd22b1 100644
  
  	// Get or create agent
  	a, err := r.pool.Get(targetAgent)
-@@ -198,6 +178,15 @@ func (r *Router) HandleMessage(msg *ilink.WeixinMessage, accountID string, clien
+@@ -198,6 +177,15 @@ func (r *Router) HandleMessage(msg *ilink.WeixinMessage, accountID string, clien
  		log.Printf("[router] agent %s chat error: %v", targetAgent, agentErr)
  		response = "Agent error: " + agentErr.Error()
  	}
@@ -705,7 +815,7 @@ index cd76894..9fd22b1 100644
  	if strings.TrimSpace(response) == "" {
  		response = "[" + targetAgent + " returned empty response]"
  	}
-@@ -213,7 +202,7 @@ func (r *Router) HandleMessage(msg *ilink.WeixinMessage, accountID string, clien
+@@ -213,7 +201,7 @@ func (r *Router) HandleMessage(msg *ilink.WeixinMessage, accountID string, clien
  
  	// Send extracted images
  	for _, imgURL := range imageURLs {
@@ -714,10 +824,28 @@ index cd76894..9fd22b1 100644
  			log.Printf("[router] send image %s: %v", imgURL, err)
  		}
  	}
-@@ -296,3 +285,201 @@ func isSlashLikeAgentPassthrough(text, parsedAgent string, pool *agent.Pool) boo
+@@ -296,3 +284,221 @@ func isSlashLikeAgentPassthrough(text, parsedAgent string, pool *agent.Pool) boo
  
  	return true
  }
++
++// PairedOwner identifies the local dispatcher account and its authorized user.
++type PairedOwner struct {
++	Account string
++	User    string
++}
++
++func ReadPairedOwner(home string) PairedOwner {
++	if home == "" {
++		return PairedOwner{}
++	}
++	raw, err := os.ReadFile(filepath.Join(home, ".weclaw", "router-owner.json"))
++	var owner PairedOwner
++	if err != nil || json.Unmarshal(raw, &owner) != nil || owner.User == "" {
++		return PairedOwner{}
++	}
++	return owner
++}
 +
 +// ReplyToken reuses the paired chat context for a notification.
 +func (r *Router) ReplyToken(account, user string) string {
@@ -825,6 +953,8 @@ index cd76894..9fd22b1 100644
 +				got := hex.EncodeToString(sum[:])
 +				if !strings.EqualFold(got, strings.TrimSpace(fi.MD5)) {
 +					log.Printf("[router] file %q md5 mismatch: got=%s want=%s", name, got, fi.MD5)
++					lines = append(lines, fmt.Sprintf("[%s微信收到文件但校验失败] 文件名：%s｜MD5 不匹配", prefix, name))
++					return
 +				}
 +			}
 +			saved, err := ilink.SaveAttachment(uploadDir, "file", name, data)

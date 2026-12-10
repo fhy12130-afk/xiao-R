@@ -9,6 +9,7 @@
   sessions <target>           该 target 的会话列表
   transcript <target> <sid>   一段会话的历史（归一化）
   todos <target>              最新 TodoWrite + 任务板
+  job-state <job>             查询单个后台任务的状态
   send <target> ...           派一次活（stream-json 直接透传）
   newworker <名字> [kind]     新建 worker（调 wnew）
   delworker <名字> [--force]  删除 worker
@@ -21,18 +22,25 @@
   side <target> <sid> <问题>  旁支提问（复制会话跑，--keep 保留副本）
 """
 
+import fcntl
 import glob
+import hashlib
 import json
 import os
 import re
+import shlex
+import shutil
+import signal
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 
-AGENTS = os.environ.get("AGENTS", "/data/agents")
+AGENTS = os.path.abspath(os.path.expanduser(os.environ.get("XIAOR_HOME") or os.environ.get("AGENTS") or "/data/agents"))
+XIAOR_CONFIG = os.path.abspath(os.path.expanduser(os.environ.get("XIAOR_CONFIG") or f"{AGENTS}/router/xiaor.yaml"))
 HOME = os.path.expanduser("~")
-CTX_WINDOW = 1_000_000
+CLAUDE_CTX_WINDOW = 1_000_000
 
 # 2026-12-07 统一为 CLI 子进程（Claude/Codex/Gemini）补齐本机代理环境，避免 cron/systemd/非交互 SSH 下漏走代理直连中转站
 DEFAULT_PROXY = os.environ.get("AGENTCTL_PROXY", "http://127.0.0.1:7890")
@@ -69,12 +77,15 @@ AGY_RUNS_DIR = f"{AGY_STATE}/runs"
 def _agy_recent_consec_errors():
     """统计最近后台 agy 连续 error 次数，用于防异常连打熔断。"""
     n = 0
+    cutoff = _agy_cooldown_record().get("until", 0)
     try:
         lines = open(AGY_USAGE, encoding="utf-8").read().splitlines()[-20:]
         for line in reversed(lines):
             try:
                 rec = json.loads(line)
             except ValueError:
+                continue
+            if rec.get("ts", 0) <= cutoff:
                 continue
             if rec.get("lane") == "interactive" or rec.get("status") in ("cooldown", "rate_limited", "busy"):
                 continue
@@ -94,14 +105,17 @@ def _agy_open_run_log(target_name):
     return os.path.join(day_dir, f"{time.strftime('%H%M%S')}-{safe}-{os.getpid()}")
 
 
-def _agy_get_cooldown():
+def _agy_cooldown_record():
     try:
-        d = json.load(open(AGY_COOLDOWN, encoding="utf-8"))
-        if d.get("until", 0) > time.time():
-            return d
+        with open(AGY_COOLDOWN, encoding="utf-8") as f:
+            return json.load(f)
     except (OSError, ValueError):
-        pass
-    return None
+        return {}
+
+
+def _agy_get_cooldown():
+    record = _agy_cooldown_record()
+    return record if record.get("until", 0) > time.time() else None
 
 
 def _agy_set_cooldown(model, err_text):
@@ -113,10 +127,15 @@ def _agy_set_cooldown(model, err_text):
     d = {"until": time.time() + sec, "until_str": time.strftime("%F %T", time.localtime(time.time() + sec)),
          "model": model, "reason": (err_text or "")[:240]}
     os.makedirs(AGY_STATE, exist_ok=True)
-    tmp = AGY_COOLDOWN + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(d, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, AGY_COOLDOWN)
+    with open(AGY_COOLDOWN + ".lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        current = _agy_cooldown_record()
+        if current.get("until", 0) >= d["until"]:
+            return current
+        tmp = AGY_COOLDOWN + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, AGY_COOLDOWN)
     return d
 
 
@@ -148,11 +167,25 @@ def _agy_append_usage(rec):
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
 
+SAFE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+
+
+def fail(message, **extra):
+    json.dump({"ok": False, "error": str(message), **extra}, sys.stdout, ensure_ascii=False)
+    return 1
+
+
 def is_valid_worker(name):
-    """只承认包含 worker.env 的真实 worker 目录，避免误建杂目录污染侧边栏。"""
-    if not name or name in (".", "..") or "/" in name or os.sep in name:
+    if not SAFE_NAME.fullmatch(name or ""):
         return False
-    return os.path.isfile(f"{AGENTS}/workers/{name}/worker.env")
+    workers = f"{AGENTS}/workers"
+    if os.path.islink(workers):
+        return False
+    root = os.path.realpath(workers)
+    w = os.path.join(root, name)
+    registration = os.path.join(w, "worker.env")
+    return (os.path.realpath(w) == w and os.path.isdir(w)
+            and not os.path.islink(registration) and os.path.isfile(registration))
 
 
 def target_dirs(name):
@@ -204,10 +237,27 @@ def gemini_sessions(w):
                   key=os.path.getmtime, reverse=True)
 
 
+def router_sessions(cfg):
+    directory = f"{AGENTS}/router/sessions"
+    checkout = os.path.join(os.path.dirname(os.path.realpath(__file__)), "../router-core")
+    for core in (f"{AGENTS}/router/core", checkout):
+        if os.path.isfile(os.path.join(core, "xiaor_config.py")):
+            if core not in sys.path:
+                sys.path.insert(0, core)
+            from xiaor_config import load_config, resolve_path
+            directory = resolve_path(load_config(XIAOR_CONFIG), "session_dir", "router/sessions")
+            break
+    files = glob.glob(os.path.join(glob.escape(str(directory)), "*.jsonl")) + claude_sessions(cfg)
+    return sorted(dict.fromkeys(files), key=os.path.getmtime, reverse=True)
+
+
 def all_sessions(name, cfg, kind):
     """返回该目标全部会话文件（按 mtime 倒序）。支持同一 worker 同时有 ctx/claude、ctx/codex 与 ctx/gemini。"""
     if name == "router":
-        return claude_sessions(cfg)
+        by_sid = {}
+        for path in router_sessions(cfg):
+            by_sid.setdefault(session_id_of(path), path)
+        return list(by_sid.values())
     w = f"{AGENTS}/workers/{name}"
     out = []
     if os.path.isdir(f"{w}/ctx/claude"):
@@ -312,13 +362,33 @@ def _is_codex_rollout(path, rows):
     return bool(rows and rows[0].get("type") == "session_meta")
 
 
+def codex_context(rows):
+    """Codex includes cached tokens in input_tokens. Cumulative usage spans turns."""
+    used, window = None, None
+    for row in reversed(rows):
+        pl = row.get("payload") or {}
+        if row.get("type") != "event_msg" or not isinstance(pl, dict) or pl.get("type") != "token_count":
+            continue
+        info = pl.get("info") or {}
+        usage = info.get("last_token_usage") or {}
+        count = usage.get("total_tokens", usage.get("input_tokens"))
+        if isinstance(count, int) and count >= 0:
+            used = count
+            window = info.get("model_context_window")
+            if not isinstance(window, int) or window <= 0:
+                window = None
+            break
+    # Swift clients decode percent as Double. A negative value denotes unknown.
+    return {"tokens": used or 0, "model_context_window": window,
+            "percent": round(used * 100.0 / window, 1) if used is not None and window else -1.0}
+
+
 def session_meta(path):
     """从一段会话里提取标题、轮数、token 用量、时间（兼容 Claude 与 Codex rollout）。"""
     rows = read_jsonl(path)
     if _is_codex_rollout(path, rows):
         title = ""
         turns = 0
-        used = 0
         model = ""
         last_ts = ""
         for o in rows:
@@ -334,12 +404,6 @@ def session_meta(path):
                     ts = pl.get("thread_settings") or {}
                     if ts.get("model"):
                         model = str(ts["model"])
-                elif pt == "token_count":
-                    info = pl.get("info") or {}
-                    lu = info.get("last_token_usage") or info.get("total_token_usage") or {}
-                    tot = int(lu.get("input_tokens") or 0) + int(lu.get("cached_input_tokens") or 0)
-                    if tot:
-                        used = tot
                 elif pt == "item_completed":
                     it = pl.get("item") or {}
                     if it.get("type") == "UserMessage":
@@ -357,8 +421,7 @@ def session_meta(path):
             "id": session_id_of(path),
             "title": title or "[Codex] (无标题)",
             "turns": max(turns, 1) if rows else 0,
-            "tokens": used,
-            "percent": round(min(used * 100.0 / CTX_WINDOW, 100.0), 1) if used else 0.0,
+            **codex_context(rows),
             "model": model or "codex",
             "mtime": os.path.getmtime(path),
             "last": last_ts,
@@ -374,7 +437,6 @@ def session_meta(path):
         if o.get("timestamp"):
             last_ts = o["timestamp"]
         m = o.get("message") or {}
-        cont = m.get("content")
         if t == "user":
             s = user_text(o)
             if s and not is_noise(s) and not s.startswith("This session is being continued"):
@@ -394,7 +456,7 @@ def session_meta(path):
         "title": title or "(无标题)",
         "turns": turns,
         "tokens": used,
-        "percent": round(used * 100.0 / CTX_WINDOW, 1),
+        "percent": round(used * 100.0 / CLAUDE_CTX_WINDOW, 1),
         "model": model,
         "mtime": os.path.getmtime(path),
         "last": last_ts,
@@ -761,6 +823,8 @@ def cmd_transcript(args):
         if session_id_of(f) == sid:
             path = f
             break
+    if path is None and sid:
+        return fail("no such session", code="SESSION_NOT_FOUND")
     if path is None and files:
         path = files[0]
     if path is None:
@@ -770,7 +834,6 @@ def cmd_transcript(args):
     rows = read_jsonl(path)
     if _is_codex_rollout(path, rows):
         msgs = []
-        used = 0
         model = ""
         for o in rows:
             ts = o.get("timestamp", "")
@@ -778,12 +841,6 @@ def cmd_transcript(args):
             pl = o.get("payload") if isinstance(o.get("payload"), dict) else {}
             if t == "turn_context" and pl.get("model"):
                 model = str(pl["model"])
-            elif t == "event_msg" and pl.get("type") == "token_count":
-                info = pl.get("info") or {}
-                lu = info.get("last_token_usage") or {}
-                tot = int(lu.get("input_tokens") or 0) + int(lu.get("cached_input_tokens") or 0)
-                if tot:
-                    used = tot
             elif t == "response_item":
                 pt = pl.get("type")
                 if pt == "message" and pl.get("role") in ("user", "assistant"):
@@ -800,8 +857,7 @@ def cmd_transcript(args):
             "cursor": None,
             "model": model or "codex",
             "messages": msgs[-limit:],
-            "tokens": used,
-            "percent": round(min(used * 100.0 / CTX_WINDOW, 100.0), 1) if used else 0.0,
+            **codex_context(rows),
         }, sys.stdout, ensure_ascii=False)
         return
     msgs = []
@@ -842,7 +898,7 @@ def cmd_transcript(args):
         "model": model,
         "messages": msgs[-limit:],
         "tokens": used,
-        "percent": round(used * 100.0 / CTX_WINDOW, 1),
+        "percent": round(used * 100.0 / CLAUDE_CTX_WINDOW, 1),
     }, sys.stdout, ensure_ascii=False)
 
 
@@ -927,8 +983,8 @@ STEER_GRACE = 3.0     # 收尾宽限：拿到 result 后等这么久还没人插
 
 
 _RETRIES = {"n": 0}
-BACKUP_SETTINGS = "/data/agents/secrets/backup_settings.json"   # 2026-11-28：备用 key（600），只有主 key 报错时才用
-FAILOVER_LOG = "/data/agents/secrets/key_failover.log"
+BACKUP_SETTINGS = f"{AGENTS}/secrets/backup_settings.json"   # 2026-11-28：备用 key（600），只有主 key 报错时才用
+FAILOVER_LOG = f"{AGENTS}/secrets/key_failover.log"
 
 
 def _key_failure(events_path):
@@ -1102,46 +1158,27 @@ def user_line(text):
                       ensure_ascii=False) + "\n"
 
 
-def cmd_send(args, fifo=None):
-    """send <target> [--model M] [--resume SID] [--images p1,p2]
-    prompt 从 stdin 读。stdout 直接透传 CLI 的 stream-json。
-
-    fifo 不为空时进入「可插话」模式：claude 的 stdin 改用 --input-format stream-json，
-    首条消息由这里写，之后由 inject 往同一个 fifo 写、这里转发过去（steering），
-    所以进程不退出、也不主动关 stdin，直到一轮结束又没有新话进来才收工。"""
-    name = args[0]
-    if name == "router":
-        # Router owns its runtime. agentctl retains job IDs and stream framing for the Mac client.
-        return subprocess.run([sys.executable, f"{AGENTS}/router/core/router_core.py", "mac", *args[1:]],
-                              stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr).returncode
-    model = None
-    resume = None
-    images = []
-    perm = None
-    effort = None
-    fork = "--fork" in args
+def send_options(args):
+    values = {}
     i = 1
     while i < len(args):
-        if args[i] == "--model":
-            model = args[i + 1]; i += 2
-        elif args[i] == "--resume":
-            resume = args[i + 1]; i += 2
-        elif args[i] == "--images":
-            images = [p for p in args[i + 1].split(",") if p]; i += 2
-        elif args[i] == "--perm":
-            perm = args[i + 1]; i += 2
-        elif args[i] == "--effort":
-            effort = args[i + 1]; i += 2
-        else:
+        option = args[i]
+        if option in ("--model", "--resume", "--images", "--perm", "--effort", "--initiator"):
             i += 1
-    d = target_dirs(name)
-    if not d:
-        print(json.dumps({"type": "error", "message": "no such target"}))
-        return 1
-    cwd, cfg, kind = d
-    orig_cfg, orig_kind = cfg, kind
+            if i >= len(args) or args[i].startswith("--"):
+                raise ValueError(f"missing value for {option}")
+            if option == "--resume" and option in values:
+                raise ValueError("duplicate --resume")
+            values[option] = args[i]
+        i += 1
+    return values
+
+
+def target_executor(name, cfg, kind, model):
+    if name == "router":
+        return cfg, "router", model, False
     # 若调用方未显式传 --model，读取该 worker.env 中配置的默认 WORKER_MODEL
-    if not model and name != "router":
+    if not model:
         we = f"{AGENTS}/workers/{name}/worker.env"
         if os.path.isfile(we):
             try:
@@ -1155,12 +1192,54 @@ def cmd_send(args, fifo=None):
     # 2026-12-02 用户定三权分立：claude worker 的某个角色指定 gpt-* 模型时，改用同一工作树下的 ctx/codex 跑 Codex（API）
     # 2026-12-05 新增：指定 gemini-* 模型时，走用户 Gemini Ultra 订阅（~/opt/bin/agy + 会话级执行配置）
     switched = False
-    if model and model.startswith("gemini-") and name != "router":
+    if model and model.startswith("gemini-"):
         kind, switched = "gemini", True
-    elif model and model.startswith("gpt-") and kind == "claude" and name != "router":
+    elif model and model.startswith("gpt-") and kind == "claude":
         ccfg = f"{AGENTS}/workers/{name}/ctx/codex"
         if os.path.isdir(ccfg):
             cfg, kind, switched = ccfg, "codex", True
+    return cfg, kind, model, switched
+
+
+def fork_error(kind, options):
+    if kind != "claude":
+        return f"{kind} does not support independent session forks (--fork)"
+    if not options.get("--resume"):
+        return "--fork requires --resume SID"
+    return ""
+
+
+def cmd_send(args, fifo=None):
+    """send <target> [--model M] [--resume SID] [--images p1,p2]
+    prompt 从 stdin 读。stdout 直接透传 CLI 的 stream-json。
+
+    fifo 不为空时进入「可插话」模式：claude 的 stdin 改用 --input-format stream-json，
+    首条消息由这里写，之后由 inject 往同一个 fifo 写、这里转发过去（steering），
+    所以进程不退出、也不主动关 stdin，直到一轮结束又没有新话进来才收工。"""
+    name = args[0]
+    d = target_dirs(name)
+    if not d:
+        print(json.dumps({"type": "error", "message": "no such target"}))
+        return 1
+    try:
+        options = send_options(args)
+    except ValueError as error:
+        return fail(error)
+    cwd, orig_cfg, orig_kind = d
+    cfg, kind, model, switched = target_executor(name, orig_cfg, orig_kind, options.get("--model"))
+    fork = "--fork" in args
+    if fork:
+        error = fork_error(kind, options)
+        if error:
+            return fail(error, code="FORK_UNSUPPORTED")
+    if name == "router":
+        # Router owns its runtime. agentctl retains job IDs and stream framing for the Mac client.
+        return subprocess.run([sys.executable, f"{AGENTS}/router/core/router_core.py", "mac", *args[1:]],
+                              stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr).returncode
+    resume = options.get("--resume")
+    images = [p for p in options.get("--images", "").split(",") if p]
+    perm = options.get("--perm")
+    effort = options.get("--effort")
     prompt = sys.stdin.read()
     raw_user_prompt = prompt
 
@@ -1195,7 +1274,6 @@ def cmd_send(args, fifo=None):
     env = _cli_env()
 
     if kind == "gemini":
-        import fcntl, tempfile
         os.makedirs(AGY_STATE, exist_ok=True)
         agy_lock_fh = open(AGY_LOCK, "w")
         fcntl.flock(agy_lock_fh, fcntl.LOCK_EX)
@@ -1262,7 +1340,6 @@ def cmd_send(args, fifo=None):
             prompt += ("\n\n【附件】以下文件已上传到本机，需要时用 Read 工具打开"
                        "（图片也可以直接 Read）：\n" + listed)
     elif kind == "gemini":
-        import tempfile
         # 注入该 worker 的长期指令文件（AGENTS.md / CLAUDE.md），确保切到 agy 后完整保留连接方式、红线与记忆目录
         w_base = f"{AGENTS}/workers/{name}"
         cand_docs = [p for p in (f"{w_base}/ctx/codex/AGENTS.md", f"{w_base}/ctx/claude/CLAUDE.md") if os.path.isfile(p)]
@@ -1355,9 +1432,9 @@ def cmd_send(args, fifo=None):
         for img in images:
             prompt += f"\n\n【附件】{img}"
 
+    errfile = tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace")
     p = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.PIPE,
-                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                         start_new_session=(kind == "gemini"))
+                         stdout=subprocess.PIPE, stderr=errfile, text=True)
     try:
         if kind != "gemini":
             p.stdin.write(user_line(prompt) if steer else prompt)
@@ -1454,7 +1531,9 @@ def cmd_send(args, fifo=None):
     _RETRIES["n"] = state.get("retries", 0)
     sys.stdout.flush()
     p.wait()
-    err = p.stderr.read()
+    errfile.seek(0)
+    err = errfile.read()
+    errfile.close()
     if kind == "gemini":
         if env.get("AGY_PROMPT_FILE"):
             try:
@@ -1578,7 +1657,7 @@ def cmd_newworker(args):
     if not name:
         json.dump({"ok": False, "error": "缺名字"}, sys.stdout)
         return 1
-    if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]*$", name):
+    if not SAFE_NAME.fullmatch(name):
         json.dump({"ok": False, "error": "名字只能用字母数字和 ._-"}, sys.stdout)
         return 1
     if os.path.isdir(worker_dir(name)):
@@ -1595,24 +1674,38 @@ def cmd_newworker(args):
 
 def cmd_delworker(args):
     name = args[0] if args else ""
+    if not is_valid_worker(name):
+        return fail("没有这个已注册 worker")
     w = worker_dir(name)
-    force = "--force" in args
-    if not os.path.isdir(w):
-        json.dump({"ok": False, "error": "没有这个 worker"}, sys.stdout)
-        return 1
     tree = f"{w}/tree"
-    dirty = ""
-    if os.path.isdir(tree):
-        dirty = sh(["git", "-C", tree, "status", "--porcelain"])
-    if dirty and not force:
-        json.dump({"ok": False, "error": "工作树有未提交改动，加 --force 才会删",
-                   "files": dirty.splitlines()[:20]}, sys.stdout, ensure_ascii=False)
-        return 1
-    if os.path.isdir(tree):
-        subprocess.run(["git", "-C", f"{AGENTS}/repo", "worktree", "remove", "--force", tree],
-                       capture_output=True, text=True)
-        sh(["git", "-C", f"{AGENTS}/repo", "branch", "-D", name])
-    subprocess.run(["rm", "-rf", w], capture_output=True, text=True)
+    git = ["git", "-C", f"{AGENTS}/repo"]
+    try:
+        had_tree = os.path.lexists(tree)
+        if had_tree:
+            if os.path.islink(tree) or not os.path.isdir(tree):
+                return fail("工作树目录无效")
+            status = subprocess.run(["git", "-C", tree, "status", "--porcelain"],
+                                    capture_output=True, text=True, check=True)
+            if status.stdout and "--force" not in args:
+                return fail("工作树有未提交改动，加 --force 才会删", files=status.stdout.splitlines()[:20])
+            cmd = git + ["worktree", "remove"]
+            if "--force" in args:
+                cmd.append("--force")
+            subprocess.run(cmd + [tree], capture_output=True, text=True, check=True)
+        # A previous attempt may already have removed the tree or branch.
+        branch_exists = had_tree
+        if not had_tree:
+            branch = subprocess.run(git + ["show-ref", "--verify", "--quiet", f"refs/heads/{name}"])
+            if branch.returncode not in (0, 1):
+                return fail("无法检查 worker 分支")
+            branch_exists = branch.returncode == 0
+        if branch_exists:
+            subprocess.run(git + ["branch", "-D", "--", name], capture_output=True, text=True, check=True)
+        shutil.rmtree(w)
+    except subprocess.CalledProcessError as e:
+        return fail(e.stderr or e)
+    except OSError as e:
+        return fail(e)
     json.dump({"ok": True, "name": name}, sys.stdout)
     return 0
 
@@ -2003,11 +2096,10 @@ def cmd_delsession(args):
     name = args[0] if args else ""
     sid = args[1] if len(args) > 1 else ""
     kind, cfg, tree = cfg_paths(name)
-    files = all_sessions(name, cfg, kind)
+    files = router_sessions(cfg) if name == "router" else all_sessions(name, cfg, kind)
     hit = [f for f in files if session_id_of(f) == sid]
     if not hit:
-        json.dump({"ok": False, "error": "没有这段会话"}, sys.stdout, ensure_ascii=False)
-        return 1
+        return fail("no such session", code="SESSION_NOT_FOUND")
     for f in hit:
         try:
             os.remove(f)
@@ -2035,7 +2127,7 @@ def api_test(name, kind, cfg):
                                 "--no-session-persistence",
                                 "--permission-mode", "plan", "--permission-prompts", "none"],
                                capture_output=True, text=True, timeout=150,
-                               cwd="/data/agents/router", env=e)
+                               cwd=f"{AGENTS}/router", env=e)
             ok, msg = False, (r.stdout or r.stderr or "")[:400]
             try:
                 o = json.loads(r.stdout)
@@ -2061,7 +2153,7 @@ def api_test(name, kind, cfg):
             pass
         exe = f"{HOME}/.npm-global/bin/codex" if os.path.exists(f"{HOME}/.npm-global/bin/codex") else "codex"
         r = subprocess.run([exe, "exec", "--json", "--skip-git-repo-check",
-                            "-C", f"/data/agents/router", probe],
+                            "-C", f"{AGENTS}/router", probe],
                            capture_output=True, text=True, timeout=150, env=e)
         ok = r.returncode == 0
         json.dump({"ok": ok, "msg": ((r.stdout or "")[-400:] if ok else (r.stderr or "")[-400:]),
@@ -2079,14 +2171,14 @@ def cmd_renameworker(args):
     if old == "router":
         json.dump({"ok": False, "error": "router 不能改名"}, sys.stdout)
         return 1
-    if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]*$", new):
+    if new == "router" or not SAFE_NAME.fullmatch(new):
         json.dump({"ok": False, "error": "名字只能用字母数字和 ._-"}, sys.stdout)
         return 1
     src, dst = worker_dir(old), worker_dir(new)
-    if not os.path.isdir(src):
+    if not is_valid_worker(old):
         json.dump({"ok": False, "error": "没有这个 worker"}, sys.stdout)
         return 1
-    if os.path.isdir(dst):
+    if os.path.lexists(dst):
         json.dump({"ok": False, "error": f"{new} 已存在"}, sys.stdout)
         return 1
     if proc_scan(f"{src}/tree", f"{src}/ctx/claude") or proc_scan(f"{src}/tree", f"{src}/ctx/codex"):
@@ -2097,43 +2189,53 @@ def cmd_renameworker(args):
             json.dump({"ok": False, "error": "这个 worker 还有任务在跑"}, sys.stdout)
             return 1
     steps = []
-    os.makedirs(dst, exist_ok=True)   # worktree move 不会自己建父目录
-    r = subprocess.run(["git", "-C", f"{AGENTS}/repo", "worktree", "move",
-                        f"{src}/tree", f"{dst}/tree"], capture_output=True, text=True)
-    steps.append(("worktree move", r.returncode, r.stderr.strip()[:200]))
-    if r.returncode != 0:
-        json.dump({"ok": False, "error": "挪工作树失败", "steps": steps}, sys.stdout, ensure_ascii=False)
-        return 1
-    os.makedirs(dst, exist_ok=True)
-    for sub in ("mailbox", "ctx", "logs"):
-        if os.path.isdir(f"{src}/{sub}"):
-            subprocess.run(["mv", f"{src}/{sub}", f"{dst}/{sub}"])
-    for f in ("worker.env", ".gitref"):
-        if os.path.exists(f"{src}/{f}"):
-            subprocess.run(["mv", f"{src}/{f}", f"{dst}/{f}"])
-    subprocess.run(["rm", "-rf", src])
-    r = subprocess.run(["git", "-C", f"{AGENTS}/repo", "branch", "-m", old, new],
-                       capture_output=True, text=True)
-    steps.append(("branch -m", r.returncode, r.stderr.strip()[:200]))
-    # worker.env 里的路径和名字
-    we = f"{dst}/worker.env"
-    if os.path.exists(we):
-        s = open(we).read().replace(f"/workers/{old}/", f"/workers/{new}/")
-        s = s.replace(f"WORKER_NAME={old}", f"WORKER_NAME={new}")
-        open(we, "w").write(s)
-    # claude 的会话/记忆目录名是按工作目录编码的，跟着改
-    enc_old = re.sub(r"[^A-Za-z0-9]", "-", f"{src}/tree")
-    enc_new = re.sub(r"[^A-Za-z0-9]", "-", f"{dst}/tree")
-    for cfgdir in (f"{dst}/ctx/claude",):
-        po = f"{cfgdir}/projects/{enc_old}"
-        if os.path.isdir(po):
-            subprocess.run(["mv", po, f"{cfgdir}/projects/{enc_new}"])
-            steps.append(("projects dir", 0, enc_new))
-    # 规矩文件里的路径和标题
-    for pf in (f"{dst}/ctx/claude/CLAUDE.md", f"{dst}/ctx/codex/AGENTS.md"):
-        if os.path.exists(pf):
-            s = open(pf).read().replace(src, dst).replace(old, new)
-            open(pf, "w").write(s)
+    git = ["git", "-C", f"{AGENTS}/repo"]
+    try:
+        if os.path.islink(f"{src}/tree"):
+            return fail("工作树目录无效")
+        subprocess.run(git + ["check-ref-format", "--branch", new],
+                       capture_output=True, text=True, check=True)
+        branch = subprocess.run(git + ["show-ref", "--verify", "--quiet", f"refs/heads/{new}"])
+        if branch.returncode == 0:
+            return fail(f"分支 {new} 已存在")
+        if branch.returncode != 1:
+            return fail("无法检查目标分支")
+        os.mkdir(dst)
+        subprocess.run(git + ["worktree", "move", f"{src}/tree", f"{dst}/tree"],
+                       capture_output=True, text=True, check=True)
+        steps.append(("worktree move", 0, ""))
+        subprocess.run(git + ["branch", "-m", old, new], capture_output=True, text=True, check=True)
+        steps.append(("branch -m", 0, ""))
+        for entry in os.listdir(src):
+            dest = os.path.join(dst, entry)
+            if os.path.lexists(dest):
+                return fail(f"目标项已存在: {entry}", steps=steps)
+            os.rename(os.path.join(src, entry), dest)
+
+        we = f"{dst}/worker.env"
+        with open(we) as f:
+            env_text = f.read().replace(f"/workers/{old}/", f"/workers/{new}/")
+        with open(we, "w") as f:
+            f.write(env_text.replace(f"WORKER_NAME={old}", f"WORKER_NAME={new}"))
+
+        enc_old = re.sub(r"[^A-Za-z0-9]", "-", f"{src}/tree")
+        enc_new = re.sub(r"[^A-Za-z0-9]", "-", f"{dst}/tree")
+        projects = f"{dst}/ctx/claude/projects"
+        if enc_old != enc_new and os.path.isdir(f"{projects}/{enc_old}"):
+            if os.path.lexists(f"{projects}/{enc_new}"):
+                return fail("会话目标目录已存在", steps=steps)
+            os.rename(f"{projects}/{enc_old}", f"{projects}/{enc_new}")
+        for pf in (f"{dst}/ctx/claude/CLAUDE.md", f"{dst}/ctx/codex/AGENTS.md"):
+            if os.path.isfile(pf) and not os.path.islink(pf):
+                with open(pf) as f:
+                    rules = f.read().replace(src, dst)
+                with open(pf, "w") as f:
+                    f.write(rules)
+        os.rmdir(src)  # Only succeeds after every item has moved.
+    except subprocess.CalledProcessError as e:
+        return fail(e.stderr or e, steps=steps)
+    except OSError as e:
+        return fail(e, steps=steps)
     json.dump({"ok": True, "old": old, "new": new, "steps": steps}, sys.stdout, ensure_ascii=False)
     return 0
 
@@ -2145,6 +2247,8 @@ def cmd_config(args):
         return 1
     op = args[0]
     name = args[1] if len(args) > 1 else ""
+    if not target_dirs(name):
+        return fail("no such target")
     kind, cfg, tree = cfg_paths(name)
 
     if op == "get":
@@ -2248,24 +2352,43 @@ def cmd_config(args):
         json.dump({"ok": True, "effort": level}, sys.stdout)
         return 0
 
-    if op == "skill-add":
-        skill, desc = args[2], (args[3] if len(args) > 3 else "")
-        body = args[4] if len(args) > 4 else f"被要求使用 {skill} 时按名字照做。"
-        sd = f"{cfg}/skills/{skill}"
-        os.makedirs(sd, exist_ok=True)
-        open(f"{sd}/SKILL.md", "w", encoding="utf-8").write(
-            SKILLS_DEFAULT.format(name=skill, desc=desc or skill, body=body))
-        json.dump({"ok": True, "skill": skill, "path": f"{sd}/SKILL.md"}, sys.stdout)
-        return 0
-
-    if op == "skill-del":
-        skill = args[2]
-        d = f"{cfg}/skills/{skill}"
-        if os.path.isdir(d):
-            subprocess.run(["rm", "-rf", d])
-            json.dump({"ok": True}, sys.stdout)
-        else:
-            json.dump({"ok": False, "error": "没有这个 skill"}, sys.stdout)
+    if op in ("skill-add", "skill-del", "skill-get", "skill-save"):
+        skill = args[2] if len(args) > 2 else ""
+        if op == "skill-save":
+            body = sys.stdin.read()
+            if not body.startswith("---"):
+                return fail("开头必须是 --- frontmatter")
+            match = re.search(r"(?m)^name:\s*(\S+)", body)
+            if match:
+                skill = match.group(1)
+        if not SAFE_NAME.fullmatch(skill) or ".." in skill:
+            return fail("skill 名字无效")
+        root = os.path.join(cfg, "skills")
+        sd = os.path.join(root, skill)
+        md = os.path.join(sd, "SKILL.md")
+        managed_symlink = os.path.islink(sd)
+        if (os.path.islink(root) or os.path.islink(md)
+                or (managed_symlink and (op != "skill-get" or not os.path.isfile(md)))):
+            return fail("skill 路径包含符号链接")
+        try:
+            if op == "skill-del":
+                shutil.rmtree(sd)
+            elif op == "skill-get":
+                with open(md, encoding="utf-8") as f:
+                    json.dump({"ok": True, "name": skill, "text": f.read(), "managed_symlink": managed_symlink},
+                              sys.stdout, ensure_ascii=False)
+                return 0
+            else:
+                if op == "skill-add":
+                    desc = args[3] if len(args) > 3 else skill
+                    body = args[4] if len(args) > 4 else f"被要求使用 {skill} 时按名字照做。"
+                    body = SKILLS_DEFAULT.format(name=skill, desc=desc or skill, body=body)
+                os.makedirs(sd, exist_ok=True)
+                with open(md, "w", encoding="utf-8") as f:
+                    f.write(body)
+        except OSError as e:
+            return fail(e)
+        json.dump({"ok": True, "skill": skill, "path": md}, sys.stdout)
         return 0
 
     if op == "mcp-add":
@@ -2287,6 +2410,10 @@ def cmd_config(args):
 
     if op == "model":
         model = args[2] if len(args) > 2 else ""
+        if model and not re.fullmatch(r"[A-Za-z0-9._:/@-]{1,128}", model):
+            return fail("模型标识无效")
+        if len(args) > 3:
+            return fail("模型标识必须是单个参数")
         if name == "router":
             # router 没有 worker.env，单独存一个文件
             if model:
@@ -2297,7 +2424,7 @@ def cmd_config(args):
             we = f"{worker_dir(name)}/worker.env"
             lines = [l for l in open(we).read().splitlines() if not l.startswith("export WORKER_MODEL=")]
             if model:
-                lines.append(f"export WORKER_MODEL={model}")
+                lines.append(f"export WORKER_MODEL={shlex.quote(model)}")
             open(we, "w").write("\n".join(lines) + "\n")
         json.dump({"ok": True, "model": model}, sys.stdout)
         return 0
@@ -2378,40 +2505,12 @@ def cmd_config(args):
         return api_test(name, kind, cfg)
 
     # ---- skills
-    if op == "skill-get":
-        skill = args[2]
-        md = f"{cfg}/skills/{skill}/SKILL.md"
-        if not os.path.exists(md):
-            json.dump({"ok": False, "error": "没有这个 skill"}, sys.stdout)
-            return 1
-        json.dump({"ok": True, "name": skill, "text": open(md, encoding="utf-8").read()},
-                  sys.stdout, ensure_ascii=False)
-        return 0
-
-    if op == "skill-save":
-        # 从 stdin 读 SKILL.md 全文
-        text = sys.stdin.read()
-        if not text.startswith("---"):
-            json.dump({"ok": False, "error": "开头必须是 --- frontmatter"}, sys.stdout)
-            return 1
-        names = re.findall(r"(?m)^name:\s*(\S+)", text)
-        skill = names[0] if names else (args[2] if len(args) > 2 else "")
-        if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]*$", skill or ""):
-            json.dump({"ok": False, "error": "skill 名字只能用字母数字和 ._-"}, sys.stdout)
-            return 1
-        sd = f"{cfg}/skills/{skill}"
-        os.makedirs(sd, exist_ok=True)
-        open(f"{sd}/SKILL.md", "w", encoding="utf-8").write(text)
-        json.dump({"ok": True, "skill": skill, "path": f"{sd}/SKILL.md"}, sys.stdout,
-                  ensure_ascii=False)
-        return 0
-
     if op == "skill-gen":
         # 让该 worker 自己起草一个 SKILL.md，只返回草稿不落盘（界面里给用户改）
         desc = args[2] if len(args) > 2 else ""
         gcfg = cfg
         if kind != "claude":
-            gcfg = "/data/agents/router/ctx/claude"
+            gcfg = f"{AGENTS}/router/ctx/claude"
         prompt = ("只输出一个 SKILL.md 文件的内容，不要任何解释、不要代码围栏。"
                   "必须以 --- frontmatter 开头，里面有 name（小写字母数字连字符）和 description 两行，"
                   "正文写清楚：什么时候该用这个 skill、具体步骤、注意事项。\n\n"
@@ -2422,7 +2521,7 @@ def cmd_config(args):
                             "--no-session-persistence",
                             "--permission-mode", "plan", "--permission-prompts", "none"],
                            capture_output=True, text=True, timeout=240,
-                           cwd="/data/agents/router", env=e)
+                           cwd=f"{AGENTS}/router", env=e)
         out = (r.stdout or "").strip()
         if out.startswith("```"):
             out = re.sub(r"^```[a-zA-Z]*\n", "", out)
@@ -2499,7 +2598,7 @@ def cmd_config(args):
         e = _cli_env()
         e["CLAUDE_CONFIG_DIR"] = cfg
         r = subprocess.run(["claude", "mcp", "list"], capture_output=True, text=True,
-                           timeout=120, cwd="/data/agents/router", env=e)
+                           timeout=120, cwd=f"{AGENTS}/router", env=e)
         json.dump({"ok": r.returncode == 0, "out": (r.stdout or "")[:1500],
                    "err": (r.stderr or "")[:500]}, sys.stdout, ensure_ascii=False)
         return 0
@@ -2581,7 +2680,7 @@ def real_user_turns(path):
     return rows, out
 
 
-def find_session_file(cfg, sid, kind):
+def find_session_file(name, cfg, sid, kind):
     files = all_sessions(name, cfg, kind)
     alt = os.path.join(os.path.dirname(cfg), "codex" if kind == "claude" else "claude")
     if os.path.isdir(alt):
@@ -2597,10 +2696,9 @@ def cmd_checkpoints(args):
     name = args[0] if args else ""
     sid = args[1] if len(args) > 1 else ""
     kind, cfg, tree = cfg_paths(name)
-    path = find_session_file(cfg, sid, kind)
+    path = find_session_file(name, cfg, sid, kind)
     if not path:
-        json.dump({"error": "no such session", "checkpoints": []}, sys.stdout, ensure_ascii=False)
-        return 0
+        return fail("no such session", code="SESSION_NOT_FOUND")
     _, cps = real_user_turns(path)
     json.dump({"sid": sid, "checkpoints": cps}, sys.stdout, ensure_ascii=False)
     return 0
@@ -2611,7 +2709,7 @@ def fork_at(name, sid, cut_line=None, suffix=None):
     所有出现旧 sid 的地方都换掉——只改 sessionId 字段是不够的，
     文件里还有 api-request-blob 之类的携带完整请求的条目。"""
     kind, cfg, tree = cfg_paths(name)
-    path = find_session_file(cfg, sid, kind)
+    path = find_session_file(name, cfg, sid, kind)
     if not path:
         return None, None
     new = str(uuid.uuid4())
@@ -2636,10 +2734,9 @@ def cmd_rewind(args):
     sid = args[1] if len(args) > 1 else ""
     idx = int(args[2]) if len(args) > 2 else -1
     kind, cfg, tree = cfg_paths(name)
-    path = find_session_file(cfg, sid, kind)
+    path = find_session_file(name, cfg, sid, kind)
     if not path:
-        json.dump({"ok": False, "error": "没有这段会话"}, sys.stdout, ensure_ascii=False)
-        return 1
+        return fail("no such session", code="SESSION_NOT_FOUND")
     rows, cps = real_user_turns(path)
     hit = [c for c in cps if c["index"] == idx]
     if not hit:
@@ -2681,10 +2778,9 @@ def cmd_forkat(args):
     sid = args[1] if len(args) > 1 else ""
     idx = int(args[2]) if len(args) > 2 else 0
     kind, cfg, tree = cfg_paths(name)
-    path = find_session_file(cfg, sid, kind)
+    path = find_session_file(name, cfg, sid, kind)
     if not path:
-        json.dump({"ok": False, "error": "没有这段会话"}, sys.stdout, ensure_ascii=False)
-        return 1
+        return fail("no such session", code="SESSION_NOT_FOUND")
     rows, cps = real_user_turns(path)
     hit = [c for c in cps if c["index"] == idx]
     if not hit:
@@ -2717,8 +2813,7 @@ def cmd_side(args):
     kind, cfg, tree = cfg_paths(name)
     dst, new = fork_at(name, sid)
     if not dst:
-        json.dump({"ok": False, "error": "没有这段会话"}, sys.stdout, ensure_ascii=False)
-        return 1
+        return fail("no such session", code="SESSION_NOT_FOUND")
     if not keep:
         # 把新会话登记成待删，跑完清理
         pass
@@ -2728,7 +2823,7 @@ def cmd_side(args):
     cmd = ["claude", "-p", question, "--resume", new, "--output-format", "stream-json",
            "--verbose", "--include-partial-messages", "--dangerously-skip-permissions"]
     p = subprocess.Popen(cmd, cwd=tree, env=env, stdin=subprocess.DEVNULL,
-                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                         stdout=subprocess.PIPE, stderr=sys.stderr, text=True)
     sys.stdout.write(json.dumps({"type": "side_start", "sid": new, "kept": keep},
                                 ensure_ascii=False) + "\n")
     sys.stdout.flush()
@@ -2736,9 +2831,6 @@ def cmd_side(args):
         sys.stdout.write(line)
         sys.stdout.flush()
     p.wait()
-    err = p.stderr.read()
-    if err.strip():
-        sys.stderr.write(err)
     if not keep:
         try:
             os.remove(dst)
@@ -2780,7 +2872,7 @@ def job_state(jid):
     code = jread(jid, 'exit')
     if code != '':
         return 'done' if code == '0' else 'failed'
-    pid = jread(jid, 'pid')
+    pid = jread(jid, 'pid') or jread(jid, 'pgid')
     if pid.isdigit():
         try:
             os.kill(int(pid), 0)
@@ -2791,32 +2883,66 @@ def job_state(jid):
         age = time.time() - os.path.getmtime(jpath(jid, 'meta.json'))
     except OSError:
         return 'failed'
-    return 'running' if age < 8 else 'failed'
+    if age < 8:
+        return 'running'
+    if os.path.isfile(jpath(jid, "unit")):
+        state = unit_state(jid)
+        if state != "stopped" or os.path.isfile(jpath(jid, "launch-unknown")):
+            # Unreachable manager, pending start, or unacknowledged launch.
+            # Keep the reservation until the runner starts or cancel confirms a stop.
+            return 'running'
+    return 'failed'
+
+
+def unit_state(jid):
+    """Classify systemd's unit and its queued job, including already collected units."""
+    try:
+        r = subprocess.run(
+            ["systemctl", "--user", "show", "--property=LoadState,ActiveState,Job",
+             f"agentctl-job-{jid}.service"], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return "unknown"
+    fields = dict(line.split("=", 1) for line in r.stdout.splitlines() if "=" in line)
+    if fields.get("Job", "") not in ("", "0"):
+        return "running"
+    if fields.get("ActiveState") in ("active", "activating", "reloading", "deactivating"):
+        return "running"
+    if fields.get("LoadState") == "not-found" or fields.get("ActiveState") in ("inactive", "failed"):
+        return "stopped"
+    return "unknown"
 
 
 def job_resume(jid):
     a = job_meta(jid).get('args', [])
-    return a[a.index('--resume') + 1] if '--resume' in a else ''
-
-
-def _events_sid(jid):
-    """事件流里真正的 session_id（不退回 --resume），还没出来返回空。"""
-    try:
-        with open(jpath(jid, 'events.jsonl'), encoding='utf-8', errors='replace') as f:
-            head = f.read(65536)
-    except OSError:
+    # A Claude fork reads this SID as its source but only writes to a new SID.
+    if '--resume' not in a or '--fork' in a:
         return ''
-    for line in head.splitlines():
-        if '"session_id"' not in line and '"thread_id"' not in line and '"conversation_id"' not in line:
-            continue
-        try:
-            _o = json.loads(line)
-            v = _o.get('session_id') or _o.get('thread_id') or _o.get('conversation_id')
-        except ValueError:
-            continue
-        if v:
-            return v
-    return ''
+    index = a.index('--resume') + 1
+    return a[index] if index < len(a) else ''
+
+
+def _events_sid(jid, *, latest=False):
+    """Read the executor's SID from complete event records, without falling back to --resume."""
+    sid = ""
+    try:
+        with open(jpath(jid, "events.jsonl"), encoding="utf-8", errors="replace") as events:
+            for line in events:
+                if not any(field in line for field in ('"session_id"', '"thread_id"', '"conversation_id"')):
+                    continue
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                value = event.get("session_id") or event.get("thread_id") or event.get("conversation_id")
+                if isinstance(value, str) and value:
+                    sid = value
+                    if not latest:
+                        break
+    except OSError:
+        pass
+    return sid
 
 
 def _initiators_path(target):
@@ -2868,41 +2994,48 @@ def cmd_backfill_initiators(args):
 
 def job_sid(jid):
     """任务实际写入的会话 id：从事件流开头的 system 事件里取；还没出来就退回 --resume 的值。"""
-    try:
-        with open(jpath(jid, 'events.jsonl'), encoding='utf-8') as f:
-            head = f.read(65536)
-    except OSError:
-        head = ''
-    for line in head.splitlines():
-        if '"session_id"' not in line:
-            continue
-        try:
-            sid = json.loads(line).get('session_id')
-        except ValueError:
-            continue
-        if sid:
-            return sid
-    a = job_meta(jid).get('args', [])
-    return '' if '--fork' in a else job_resume(jid)
+    return jread(jid, 'session_id') or _events_sid(jid) or job_resume(jid)
 
 
 def cmd_start(args):
     # start <target> [同 send 的参数]；prompt 从 stdin 读；立刻返回任务号，任务脱离 ssh 在后台跑
-    if not args or not target_dirs(args[0]):
-        print(json.dumps({'ok': False, 'error': 'no such target'}))
-        return 1
+    target = target_dirs(args[0]) if args else None
+    if not target:
+        return fail("no such target")
+    try:
+        options = send_options(args)
+    except ValueError as error:
+        return fail(error)
+    if "--fork" in args:
+        _, cfg, kind = target
+        _, kind, _, _ = target_executor(args[0], cfg, kind, options.get("--model"))
+        error = fork_error(kind, options)
+        if error:
+            return fail(error, code="FORK_UNSUPPORTED")
     os.makedirs(JOBS, exist_ok=True)
     # 同一个 worker 可以并行跑多个任务；只有「续接同一段会话」才互斥，
     # 两个进程往同一个会话文件里写会把上下文搅乱。新会话、fork 不受限。
-    want = args[args.index('--resume') + 1] if '--resume' in args else ''
+    want = options.get("--resume", "")
+    if "--resume" in options and not want:
+        return fail("missing resume session ID")
     prompt = sys.stdin.read()
-    raw_user_prompt = prompt
-    if want and '--fork' not in args and args[0] == 'router':
+    if want and '--fork' not in args:
+        key = hashlib.sha256(json.dumps([args[0], want]).encode()).hexdigest()
+        lock_dir = f"{AGENTS}/.session-locks"
+        os.makedirs(lock_dir, mode=0o700, exist_ok=True)
+        with open(os.path.join(lock_dir, key), "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            return _start_job(args, prompt, want)
+    return _start_job(args, prompt, "")
+
+
+def _start_job(args, prompt, want):
+    if want and args[0] == 'router':
         for j in os.listdir(JOBS):
             if job_meta(j).get('target') == 'router' and job_state(j) == 'running' and want in (job_sid(j),job_resume(j)):
                 print(json.dumps({'ok':False,'error':'router is processing this session'}))
                 return 1
-    if want and '--fork' not in args and args[0] != 'router':
+    if want and args[0] != 'router':
         for j in sorted(os.listdir(JOBS)):
             if job_meta(j).get('target') != args[0] or job_state(j) != 'running':
                 continue
@@ -2927,28 +3060,14 @@ def cmd_start(args):
                     return 0
                 except OSError:
                     pass
-            # 那一轮已经收尾、插不进话，进程只是挂着（多半在等后台命令）：结束它，再续接这段会话
-            import signal
-            pid = jread(j, 'pid')
-            with open(jpath(j, 'superseded'), 'w') as fh:
-                fh.write('用户发了新消息，结束挂着的旧任务后续接\n')
-            open(jpath(j, 'cancelled'), 'w').close()
-            if pid.isdigit():
-                try:
-                    os.killpg(int(pid), signal.SIGTERM)
-                except OSError:
-                    pass
-                for _ in range(25):
-                    try:
-                        os.kill(int(pid), 0)
-                    except OSError:
-                        break
-                    time.sleep(0.2)
-                else:
-                    try:
-                        os.killpg(int(pid), signal.SIGKILL)
-                    except OSError:
-                        pass
+            if not os.path.exists(jpath(j, "closed")):
+                return fail("worker is processing this session")
+            try:
+                stop_job(j)
+                with open(jpath(j, 'superseded'), 'w') as fh:
+                    fh.write('用户发了新消息，结束挂着的旧任务后续接\n')
+            except (OSError, subprocess.SubprocessError) as e:
+                return fail(e)
     jid = time.strftime('%Y%m%d-%H%M%S') + '-' + uuid.uuid4().hex[:6]
     d = f'{JOBS}/{jid}'
     os.makedirs(d)
@@ -2960,26 +3079,52 @@ def cmd_start(args):
     if '--initiator' in args:
         _idx = args.index('--initiator')
         _who = args[_idx + 1] if _idx + 1 < len(args) else 'user'
-    with open(d + '/meta.json', 'w', encoding='utf-8') as f:
-        json.dump({'id': jid, 'target': args[0], 'args': args,
-                   'started': time.time(), 'initiator': _who}, f, ensure_ascii=False)
+    with open(jpath(jid, "launcher.lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with open(d + '/meta.json', 'w', encoding='utf-8') as f:
+            json.dump({'id': jid, 'target': args[0], 'args': args,
+                       'started': time.time(), 'initiator': _who}, f, ensure_ascii=False)
+        return launch_job(jid, d)
+
+
+def launch_job(jid, d):
     # 2026-12-09 用 systemd-run --user 把每个后台 worker job 放进独立瞬态 cgroup，
     # 彻底避免调用方（如 xiaor-wechat-* 瞬态服务）退出时被 KillMode=control-group 连坐误杀
     run_cmd = [sys.executable, '-u', os.path.abspath(__file__), '_run', jid]
-    spawned = False
+    unit = f"agentctl-job-{jid}"
+    with open(jpath(jid, "unit"), "w") as f:
+        f.write(unit)
+    cluster_env = {"XIAOR_HOME": AGENTS, "AGENTS": AGENTS, "XIAOR_CONFIG": XIAOR_CONFIG}
     try:
-        r_sr = subprocess.run(
-            ['systemd-run', '--user', '--collect', '--quiet',
-             f'--unit=agentctl-job-{jid}', '--property=KillMode=process', *run_cmd],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL, timeout=15,
+        launch = subprocess.run(
+            ["systemd-run", "--user", "--collect", "--quiet",
+             *(f"--setenv={key}={value}" for key, value in cluster_env.items()),
+             f"--unit={unit}", "--property=KillMode=control-group", *run_cmd],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=15,
         )
-        spawned = (r_sr.returncode == 0)
-    except Exception:
+        spawned = launch.returncode == 0
+    except FileNotFoundError:
         spawned = False
+    except subprocess.TimeoutExpired:
+        # The manager might already have accepted the unit.
+        open(jpath(jid, "launch-unknown"), "a").close()
+        return fail("systemd launch outcome unknown", job=jid)
     if not spawned:
-        subprocess.Popen(run_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
+        os.unlink(jpath(jid, "unit"))
+        try:
+            proc = subprocess.Popen(run_cmd, env={**os.environ, **cluster_env}, stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                    start_new_session=True, close_fds=True)
+        except OSError as e:
+            with open(jpath(jid, "exit"), "w") as f:
+                f.write("1")
+            return fail(e)
+        try:
+            with open(jpath(jid, "pgid"), "w") as f:
+                f.write(str(proc.pid))
+        except OSError as e:
+            return fail(e, job=jid)
     print(json.dumps({'ok': True, 'job': jid}))
     return 0
 
@@ -2987,6 +3132,12 @@ def cmd_start(args):
 def cmd_run(args):
     # 内部命令：由 start 拉起，自己是会话组长，cancel 杀它的进程组
     jid = args[0]
+    with open(jpath(jid, "runner.lock"), "a") as guard:
+        fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return run_worker(jid)
+
+
+def run_worker(jid):
     d = f'{JOBS}/{jid}'
     with open(d + '/pid', 'w') as f:
         f.write(str(os.getpid()))
@@ -3073,8 +3224,7 @@ def cmd_run(args):
             os.environ.pop("AGENTCTL_USE_BACKUP_KEY", None)
         sid = (jread(jid, 'session_id') or '').strip()
         if not sid:
-            m = re.findall(r'"(?:session_id|thread_id)":\s*"([0-9a-f-]{36})"', jread(jid, 'events.jsonl') or '')
-            sid = m[-1] if m else ''
+            sid = _events_sid(jid, latest=True)
         a2, i = [], 0
         while i < len(args):
             if args[i] in ('--resume', '--images'):
@@ -3105,8 +3255,7 @@ def cmd_run(args):
            and _job_last_leaked(d + '/events.jsonl')):
         sid = (jread(jid, 'session_id') or '').strip()
         if not sid:
-            m = re.findall(r'"(?:session_id|thread_id)":\s*"([0-9a-f-]{36})"', jread(jid, 'events.jsonl') or '')
-            sid = m[-1] if m else ''
+            sid = _events_sid(jid, latest=True)
         if not sid:
             break
         _RETRIES['n'] += 1
@@ -3140,10 +3289,9 @@ def cmd_run(args):
 def _bg_tasks_for_session(sid):
     """claude 把 run_in_background 结果写在 /tmp/claude-<uid>/<工作目录哈希>/<sid>/tasks/ 下。
     返回一个列表，每项 {id, size, done, tail}。"""
-    import glob as _glob
     out = []
     base = f"/tmp/claude-{os.getuid()}"
-    if not os.path.isdir(base):
+    if not SAFE_NAME.fullmatch(sid) or not os.path.isdir(base):
         return out
     for top in os.listdir(base):
         td = os.path.join(base, top, sid, "tasks")
@@ -3170,11 +3318,7 @@ def cmd_tail(args):
     # 从事件流里找 session_id，再查后台任务
     _sid = jread(jid, 'session_id')
     if not _sid:
-        for _l in open(jpath(jid, 'events.jsonl'), errors='replace') if os.path.exists(jpath(jid, 'events.jsonl')) else []:
-            if 'session_id' not in _l: continue
-            try: _v = json.loads(_l).get('session_id') or ''
-            except Exception: _v = ''
-            if _v: _sid = _v
+        _sid = _events_sid(jid)
         if _sid:
             try: open(jpath(jid, 'session_id'), 'w').write(_sid)
             except OSError: pass
@@ -3212,19 +3356,89 @@ def cmd_tail(args):
     return 0
 
 
+def stop_job(jid):
+    # A job id may become visible while systemd-run or Popen is still starting.
+    with open(jpath(jid, "launcher.lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if job_state(jid) != "running":
+            raise OSError("not running")
+        _stop_runner(jid)
+
+
+def _stop_runner(jid):
+    unit = f"agentctl-job-{jid}"
+    pid = jread(jid, "pgid") or jread(jid, "pid")
+    # Older jobs have no launcher marker. Try their deterministic unit first.
+    managed = os.path.isfile(jpath(jid, "unit"))
+    if managed or not os.path.isfile(jpath(jid, "pgid")):
+        try:
+            legacy_group = not managed and unit_state(jid) == "running"
+            if legacy_group:
+                # Legacy units used KillMode=process. Target the entire cgroup
+                # while systemd still tracks it, before stopping the unit.
+                subprocess.run(["systemctl", "--user", "kill", "--kill-who=all",
+                                "--signal=SIGKILL", unit], capture_output=True,
+                               text=True, check=True, timeout=15)
+            result = subprocess.run(["systemctl", "--user", "stop", unit],
+                                    capture_output=True, text=True, timeout=60)
+            if (result.returncode == 0 or
+                    ((legacy_group or managed and not pid) and unit_state(jid) == "stopped")):
+                open(jpath(jid, "cancelled"), "a").close()
+                return
+            if managed:
+                raise OSError(result.stderr.strip() or "systemctl stop failed")
+        except FileNotFoundError:
+            if managed:
+                raise
+    if not pid.isdigit() or int(pid) <= 1:
+        raise OSError("job has no process group")
+    pgid = int(pid)
+    # A fallback runner starts its own session and owns this process group.
+    if os.getpgid(pgid) != pgid:
+        raise OSError("job does not own its process group")
+    # A stale pid file must never authorize signalling an unrelated new group.
+    if os.path.isfile(jpath(jid, "pgid")):
+        # Wait for a just-spawned fallback runner to publish its lock and pid.
+        for _ in range(50):
+            if jread(jid, "pid") == str(pgid):
+                break
+            time.sleep(0.05)
+        with open(jpath(jid, "runner.lock")) as guard:
+            try:
+                fcntl.flock(guard, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                runner_matches = False
+            except BlockingIOError:
+                runner_matches = jread(jid, "pid") == str(pgid)
+    elif os.path.isdir("/proc/self"):
+        with open(f"/proc/{pgid}/cmdline", "rb") as cmdline:
+            argv = cmdline.read().rstrip(b"\0").split(b"\0")
+        runner_matches = argv[-2:] == [b"_run", jid.encode()]
+    else:
+        cmdline = subprocess.run(["ps", "-p", str(pgid), "-o", "command="],
+                                 capture_output=True, text=True, check=True, timeout=5)
+        runner_matches = cmdline.stdout.rstrip().endswith(" _run " + jid)
+    if not runner_matches:
+        raise OSError("job process identity changed")
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(pgid, sig)
+            for _ in range(25):
+                os.killpg(pgid, 0)
+                time.sleep(0.2)
+        except ProcessLookupError:
+            open(jpath(jid, "cancelled"), "a").close()
+            return
+    raise OSError("job process group is still present")
+
+
 def cmd_cancel(args):
-    import signal
-    jid = args[0]
-    pid = jread(jid, 'pid')
-    if job_state(jid) != 'running' or not pid.isdigit():
-        print(json.dumps({'ok': False, 'error': 'not running'}))
-        return 1
-    open(jpath(jid, 'cancelled'), 'w').close()
+    jid = args[0] if args else ""
+    if not re.fullmatch(r"[0-9]{8}-[0-9]{6}-[0-9a-f]{6}", jid) or job_state(jid) != "running":
+        return fail("not running")
     try:
-        os.killpg(int(pid), signal.SIGTERM)
-    except OSError as e:
-        print(json.dumps({'ok': False, 'error': str(e)}))
-        return 1
+        stop_job(jid)
+    except (OSError, subprocess.SubprocessError) as e:
+        return fail(e)
     print(json.dumps({'ok': True}))
     return 0
 
@@ -3400,6 +3614,11 @@ def main():
         return cmd_inject(args) or 0
     if sub == "jobs":
         return cmd_jobs(args) or 0
+    if sub == "job-state":
+        if len(args) != 1 or not re.fullmatch(r"[0-9]{8}-[0-9]{6}-[0-9a-f]{6}", args[0]):
+            return fail("invalid job id")
+        print(json.dumps({"state": job_state(args[0])}))
+        return 0
     if sub == "backfill-initiators":
         return cmd_backfill_initiators(args) or 0
     if sub == "newworker":

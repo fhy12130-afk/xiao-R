@@ -1,2 +1,3 @@
 #!/bin/sh
-exec python3 /data/agents/router/core/router_core.py terminal
+root=${XIAOR_HOME:-${AGENTS:-"$HOME/.xiaor"}}
+exec python3 "$root/router/core/router_core.py" terminal

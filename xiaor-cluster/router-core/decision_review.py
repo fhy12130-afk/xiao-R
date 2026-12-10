@@ -15,7 +15,7 @@ REVIEW = """你是小r，在微信发出前替用户核实这一个问题。原�
 读看板时比较记录时间。主机掉线本身不能证明作业受影响。可由负责人先做的核查不发给用户。
 短期状态（费用、掉线、机器空闲等）须有近期直接证据，旧快照不算。长期未决定事项也要看有无后续记录。分工或旧提议单独不能证明用户必须决定。
 发件人的汇总与引用它的旧卡是同一来源。优先引用负责方的直接记录。尤其是不可逆的进一步操作：用户已经完成原先要求时，只有独立证据表明有新问题需要用户选择才能再推。仅凭关机、失联、可能收费、建议释放等记录均不能证明有实际费用或需要释放。
-如果资料显示这件事已经有了结果（用户答过、负责方已按某个选项执行或重投、被后来的安排取代、对象已不存在），返回 {"verdict":"resolved","reason":"哪条记录、什么时间说明已解决"}，这项会被关闭、不再提醒。
+如果资料显示这件事已经有了结果（用户答过、负责方已按某个选项执行或重投、被后来的安排取代、对象已不存在），返回 {"verdict":"resolved","source":"现场资料中的键","quote":"直接说明事项已解决的连续原文","reason":"哪条记录、什么时间说明已解决"}，这项会被关闭、不再提醒。
 判断时以最新时间的记录为准：较早的“等用户定”被较晚的执行记录覆盖。
 如果不能核实，返回 {"verdict":"hold","reason":"具体缺的证据或相反记录"}。
 确实需要决定，返回 {"verdict":"send","source":"现场资料中的键","quote":"该来源里直接支持判断的连续原文",
@@ -77,12 +77,15 @@ def sources(c, row, item):
 def close_resolved(c, row, reason):
     """Stop reminding about a choice whose outcome is already on record."""
     with c:
-        c.execute("update phone_choices set state='answered',reply=? where id=? and state='open'",
-                  ("自动结案：" + reason, row["id"]))
+        changed = c.execute("""update phone_choices set state='answered',reply=? where id=? and event=? and state='open'
+                            and exists(select 1 from events where id=phone_choices.event and status='open')""",
+                            ("自动结案：" + reason, row["id"], row["event"])).rowcount
+        if not changed:
+            return
         core.casebook.receipt(c, row["event"], row["id"], "resolve", "核查", reason)
         if not c.execute("select 1 from phone_choices where event=? and state in ('open','sending')",
                          (row["event"],)).fetchone():
-            c.execute("update events set status='answered' where id=?", (row["event"],))
+            c.execute("update events set status='answered' where id=? and status='open'", (row["event"],))
     print("decision auto-resolved", row["id"], reason[:120], flush=True)
 
 
@@ -110,15 +113,17 @@ def verify_choice(c, choice, item):
             payload["核查时间"] = datetime.fromtimestamp(now,timezone(timedelta(hours=8))).isoformat(timespec="minutes")
             result = mobile.structured(REVIEW,payload)
             reason = str(result.get("reason") or "缺少可验证的原文或说明")[:500]
-            if result.get("verdict") == "resolved":
-                close_resolved(c, row, reason)
+            source = result.get("source")
+            quote = (result.get("quote") or "").strip()
+            summary_only = row["sender"] == "overseer" and source in {"SUMMARY看板", "overseer看板"}
+            verified = not summary_only and source in docs and len(quote) >= 5 and quote in docs[source]
+            if result.get("verdict") == "resolved" and verified and (result.get("reason") or "").strip():
+                close_resolved(c, row, f"{reason}（{source} · {quote}）")
                 return None
             if result.get("verdict") == "send":
                 fields = [result[k].strip() for k in ("context","stakes","advice","question","quote")]
                 context,stakes,advice,question,quote = fields
-                summary_only = (row["sender"]=="overseer" and
-                                result.get("source") in {"SUMMARY看板","overseer看板"})
-                if (not summary_only and all(fields) and len(quote)>=5 and quote in docs.get(result["source"],"")
+                if (verified and all(fields)
                         and len(("".join(fields[:4])+item["title"]).encode()) < 1650):
                     card = dict(item,facts=context,stakes=stakes,advice=advice,question=question)
                     reason = result["source"]+" · "+quote

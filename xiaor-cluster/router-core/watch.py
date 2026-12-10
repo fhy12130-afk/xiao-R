@@ -11,7 +11,6 @@ import re
 import urllib.error
 from router_core import (
     ROOT,
-    HOME,
     STATE,
     db,
     lock,

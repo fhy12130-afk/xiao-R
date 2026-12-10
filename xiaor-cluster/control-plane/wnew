@@ -2,13 +2,16 @@
 # 2026-11-15 新建一个 worker：独立工作树 + 独立分支 + 独立上下文目录 + 信箱
 #   wnew <名字> <claude|codex> [基础分支 main]
 set -euo pipefail
-B=${AGENTS:-/data/agents}; R=$B/repo
+B=${XIAOR_HOME:-${AGENTS:-/data/agents}}; R=$B/repo
 name=${1:?用法: wnew <名字> <claude|codex> [base]}; kind=${2:-claude}; base=${3:-main}
+[[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || { echo 'worker 名字无效' >&2; exit 1; }
 w=$B/workers/$name
-[ -d "$w" ] && { echo "$name 已存在"; exit 1; }
+mkdir -p "$B/workers"
+mkdir "$w" || { echo "$name 已存在或无法创建" >&2; exit 1; }
+# Only this invocation owns the freshly created directory. Create the branch last.
+trap 'rm -rf -- "$w"' EXIT
 mkdir -p "$w"/{mailbox/inbox,mailbox/read,ctx,logs}
-git -C "$R" worktree add -q -B "$name" "$w/tree" "$base"
-ln -s "$R/.git" "$w/.gitref" 2>/dev/null || true
+ln -s "$R/.git" "$w/.gitref"
 cat > "$w/worker.env" <<E
 # worker: $name ($kind)
 export WORKER_NAME=$name
@@ -35,6 +38,8 @@ PY
   fi
 fi
 chmod 600 "$w/worker.env" "$w/ctx/"*/settings.json "$w/ctx/"*config.toml 2>/dev/null || true
+git -C "$R" worktree add -q -b "$name" -- "$w/tree" "$base"
+trap - EXIT
 echo "worker $name [$kind] ready"
 echo "  tree:   $w/tree  (branch $name)"
 echo "  ctx:    $w/ctx   (独立的记忆/会话)"

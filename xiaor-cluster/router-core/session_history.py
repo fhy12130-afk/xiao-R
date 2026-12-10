@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import uuid
 
-from router_core import HOME, SESSION_DIR, db, lock, read_json
+from router_core import SESSION_DIR, db, lock, read_json
 import xiaor_config as xc
 
 NAMESPACE = uuid.UUID("767f7496-5a36-48b4-af31-babd059de7ba")

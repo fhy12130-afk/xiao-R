@@ -8,7 +8,6 @@ import xiaor_config as xc
 
 from router_core import (
     CONF,
-    HOME,
     PERSONA,
     TOOLS,
     db,

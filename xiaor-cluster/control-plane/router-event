@@ -1,3 +1,4 @@
 #!/bin/sh
 # router-event WORKER STABLE_EVENT_ID (message from stdin)
-exec python3 /data/agents/router/core/router_core.py event "$@"
+root=${XIAOR_HOME:-${AGENTS:-"$HOME/.xiaor"}}
+exec python3 "$root/router/core/router_core.py" event "$@"

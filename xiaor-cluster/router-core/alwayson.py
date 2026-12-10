@@ -8,12 +8,14 @@
   4. Deferred Approval：微信/对话一键查看与拍板 ml-train review_gate 分歧卡
   5. Outbox：由 inbox_review 统一出口 + 夜间静默与紧急放行
 """
+import fcntl
 import json
 import os
 import sys
 import re
 import subprocess
 import tempfile
+import threading
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -45,6 +47,14 @@ INBOX_SCHEMA = {
 
 def initialize(c):
     c.executescript("""
+    create table if not exists settings(k text primary key, v text not null);
+    create table if not exists pending_messages(
+        id integer primary key autoincrement,
+        text text not null,
+        created_at text not null,
+        status text not null default 'pending'
+    );
+    create index if not exists pending_messages_status on pending_messages(status,id);
     create table if not exists router_timers(
         id integer primary key,
         due_at integer not null,
@@ -54,6 +64,17 @@ def initialize(c):
         created_at integer not null
     );
     """)
+    if c.execute("select 1 from settings where k='self-pending'").fetchone():
+        with c:
+            c.execute("begin immediate")
+            legacy = c.execute("select v from settings where k='self-pending'").fetchone()
+            if legacy:
+                messages = json.loads(legacy[0])
+                if not isinstance(messages, list) or not all(isinstance(t, str) for t in messages):
+                    raise ValueError("invalid legacy self-pending queue")
+                c.executemany("insert into pending_messages(text,created_at) values(?,CURRENT_TIMESTAMP)",
+                              ((t,) for t in messages))
+                c.execute("delete from settings where k='self-pending'")
 
 
 # ---------------- 原语 2：Timers（自唤醒定时器） ----------------
@@ -150,7 +171,10 @@ def _push_wechat_media(media_url, *, cfg=None, owner=None):
         headers={"Content-Type": "application/json"},
     )
     with urllib.request.urlopen(req, timeout=30) as r:
-        return json.load(r)
+        result = json.load(r)
+    if result.get("status") != "ok":
+        raise RuntimeError("WeChat media delivery was not acknowledged")
+    return result
 
 
 def _push_wechat(text):
@@ -178,7 +202,9 @@ def _push_wechat(text):
             headers={"Content-Type": "application/json"},
         )
         with urllib.request.urlopen(req, timeout=20) as r:
-            json.load(r)
+            result = json.load(r)
+        if result.get("status") != "ok":
+            raise RuntimeError("WeChat text delivery was not acknowledged")
         sent_text = True
     for st in sticker_items:
         try:
@@ -196,65 +222,85 @@ def _quiet_now():
 def queue_or_push(c, text, urgent=False):
     """小r 主动想说的话：深夜不紧急就先攒着，9 点后再发。"""
     if _quiet_now() and not urgent:
-        row = c.execute("select v from settings where k='self-pending'").fetchone()
-        pend = json.loads(row[0]) if row and row[0] else []
-        pend.append(text)
         with c:
-            c.execute("insert or replace into settings(k,v) values('self-pending',?)", (json.dumps(pend, ensure_ascii=False),))
+            c.execute("insert into pending_messages(text,created_at) values(?,CURRENT_TIMESTAMP)", (text,))
         return "queued"
     _push_wechat(text)
     return "sent"
 
 
+_memory_flush_lock = threading.Lock()
+
+
 def flush_pending(c):
     if _quiet_now():
         return
-    row = c.execute("select v from settings where k='self-pending'").fetchone()
-    if not row:
-        return
-    pend = json.loads(row[0] or "[]")
-    while pend:
-        msg = pend[0]
-        _push_wechat(msg)
-        pend.pop(0)
+    # Only consumers serialize. Producers can commit new messages during network I/O.
+    db_path = next(row[2] for row in c.execute("pragma database_list") if row[1] == "main")
+    with (open(db_path + ".pending.flock", "a") if db_path else _memory_flush_lock) as guard:
+        if db_path:
+            fcntl.flock(guard, fcntl.LOCK_EX)
+        # A process that died before acknowledging delivery released its flock.
         with c:
-            if pend:
-                c.execute("insert or replace into settings(k,v) values('self-pending',?)", (json.dumps(pend, ensure_ascii=False),))
-            else:
-                c.execute("delete from settings where k='self-pending'")
+            c.execute("update pending_messages set status='pending' where status='sending'")
+        while not _quiet_now():
+            with c:
+                c.execute("begin immediate")
+                row = c.execute("select id,text from pending_messages where status='pending' order by id limit 1").fetchone()
+                if row is None:
+                    return
+                c.execute("update pending_messages set status='sending' where id=?", (row[0],))
+            try:
+                _push_wechat(row[1])
+            except Exception:
+                with c:
+                    c.execute("update pending_messages set status='pending' where id=?", (row[0],))
+                raise
+            with c:
+                c.execute("update pending_messages set status='sent' where id=?", (row[0],))
 
 
 def fire_due_timers(c, record_event):
     """由 watch.py 每分钟调用。remind → 进收件箱提醒主人；self/selftask → 后台叫醒小r 自己干活。"""
     now = int(time.time())
     with c:
-        c.execute("update router_timers set status='failed' where status='running' and due_at<?", (now - 7200,))
+        c.execute("update router_timers set status='failed' where status in ('running','starting') and due_at<?", (now - 7200,))
     rows = c.execute(
         "select id,note,kind,due_at from router_timers where status='open' and due_at<=? order by due_at",
         (now,),
     ).fetchall()
     for tid, note, kind, due_at in rows:
         if kind in ("self", "selftask"):
-            with c:
-                c.execute("update router_timers set status='running' where id=? and status='open'", (tid,))
             logs_dir = xc.resolve_path(None, "logs_dir", "router/logs")
             logs_dir.mkdir(parents=True, exist_ok=True)
             selfrun_log = str(logs_dir / "selfrun.log")
             core_dir = os.path.dirname(os.path.abspath(__file__))
             # 用独立的临时 systemd 单元跑：watch 是 oneshot 服务，退出时会连带杀掉自己 cgroup 里的子进程
-            subprocess.run(
-                ["systemd-run", "--user", "--collect", "--quiet",
-                 f"--unit=xiaor-selfrun-{tid}-{now}",
-                 f"--working-directory={core_dir}",
-                 f"--property=StandardOutput=append:{selfrun_log}",
-                 f"--property=StandardError=append:{selfrun_log}",
-                 f"--setenv=PATH={os.environ.get('PATH', '/usr/local/bin:/usr/bin:/bin')}",
-                 f"--setenv=HOME={os.path.expanduser('~')}",
-                 f"--setenv=XIAOR_HOME={xc.xiaor_home()}",
-                 f"--setenv=XIAOR_CONFIG={xc.config_path()}",
-                 sys.executable or "/usr/bin/python3", os.path.join(core_dir, "router_core.py"), "selfrun", str(tid)],
-                check=False, timeout=20,
-            )
+            with c:
+                claimed = c.execute("update router_timers set status='starting' where id=? and status='open'", (tid,)).rowcount
+            if not claimed:
+                continue
+            try:
+                subprocess.run(
+                    ["systemd-run", "--user", "--collect", "--quiet",
+                     f"--unit=xiaor-selfrun-{tid}-{now}",
+                     f"--working-directory={core_dir}",
+                     f"--property=StandardOutput=append:{selfrun_log}",
+                     f"--property=StandardError=append:{selfrun_log}",
+                     f"--setenv=PATH={os.environ.get('PATH', '/usr/local/bin:/usr/bin:/bin')}",
+                     f"--setenv=HOME={os.path.expanduser('~')}",
+                     f"--setenv=XIAOR_HOME={xc.xiaor_home()}",
+                     f"--setenv=XIAOR_CONFIG={xc.config_path()}",
+                     sys.executable or "/usr/bin/python3", os.path.join(core_dir, "router_core.py"), "selfrun", str(tid)],
+                    check=True, timeout=20,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                next_state = "failed"
+                print(f"selfrun T{tid} launch failed: {exc}", file=sys.stderr, flush=True)
+            else:
+                next_state = "running"
+            with c:
+                c.execute("update router_timers set status=? where id=? and status='starting'", (next_state, tid))
             continue
         due_s = datetime.fromtimestamp(due_at, TZ).strftime("%m-%d %H:%M")
         body = f"【定时提醒 T{tid} · {due_s}】{note}"
@@ -542,7 +588,7 @@ def agy_status_text():
     except Exception:
         return p.stdout.strip() or "无法读取 agy-task 状态"
     lines = [
-        f"Gemini（agy-task / Ultra）状态：",
+        "Gemini（agy-task / Ultra）状态：",
         f"• 交互道（小r）：5h {d.get('interactive_5h', 0)}/{d.get('interactive_max_5h', 60)}，24h {d.get('interactive_24h', 0)}/{d.get('interactive_max_day', 240)}",
         f"• 后台道（worker/巡查）：5h {d['last_5h']}/{d['max_5h']}，24h {d['last_24h']}/{d['max_day']}",
     ]
@@ -674,7 +720,6 @@ def _format_tools_doc(available_tools):
 
 def _recent_worker_sessions_hint(workers_list):
     """零耗时预取主要活跃 worker 最新 3 个会话标识，省掉一轮 worker_sessions 往返。"""
-    from pathlib import Path
     from worker_history import history as worker_history
 
     out = {}
@@ -684,14 +729,14 @@ def _recent_worker_sessions_hint(workers_list):
         if heavy and w not in heavy:
             continue
         try:
-            h = worker_history(root, w, "", "")
+            h = worker_history(root, w, None, "")
             items = (h.get("sessions") or [])[:3] if isinstance(h, dict) else []
             if items:
                 out[w] = [
                     {
                         "session": it.get("session") or it.get("id"),
                         "updated": it.get("updated") or it.get("mtime"),
-                        "title": str(it.get("title") or it.get("preview") or "")[:60],
+                        "title": str(it.get("opening") or it.get("title") or it.get("preview") or "")[:60],
                     }
                     for it in items
                 ]

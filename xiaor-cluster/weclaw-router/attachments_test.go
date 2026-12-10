@@ -6,6 +6,7 @@ import (
 	"crypto/md5"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,7 +15,17 @@ import (
 	"testing"
 
 	"github.com/shp-ai/weclaw/internal/ilink"
+	"github.com/shp-ai/weclaw/internal/sender"
 )
+
+// Exercise the HTTP client and redirect policy without opening a listener.
+type fixtureTransport http.HandlerFunc
+
+func (handle fixtureTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	recorder := httptest.NewRecorder()
+	handle(recorder, r)
+	return recorder.Result(), nil
+}
 
 func TestDownloadInboundAttachments(t *testing.T) {
 	docxBytes := append([]byte{'P', 'K', 0x03, 0x04}, []byte("mock-docx-content-莫琪茗桥墩爆炸试验")...)
@@ -33,16 +44,15 @@ func TestDownloadInboundAttachments(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GenerateMediaKey img: %v", err)
 	}
-	wrongKey, err := ilink.GenerateMediaKey()
-	if err != nil {
-		t.Fatalf("GenerateMediaKey wrong: %v", err)
-	}
+	// A malformed first candidate guarantees that this test exercises the fallback.
+	const wrongKey = "invalid-key"
 	imgCipher, err := ilink.EncryptForCDN(pngBytes, imgKey.Raw)
 	if err != nil {
 		t.Fatalf("EncryptForCDN img: %v", err)
 	}
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	const fixtureURL = "https://media.test"
+	transport := fixtureTransport(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/docx":
 			_, _ = w.Write(fileCipher)
@@ -54,13 +64,15 @@ func TestDownloadInboundAttachments(t *testing.T) {
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
-	}))
-	defer srv.Close()
+	})
+	oldTransport := http.DefaultTransport
+	http.DefaultTransport = transport
+	t.Cleanup(func() { http.DefaultTransport = oldTransport })
 
 	uploadDir := t.TempDir()
 	t.Setenv("WECLAW_UPLOAD_DIR", uploadDir)
 
-	client := ilink.NewClient(&ilink.Credentials{BaseURL: srv.URL})
+	client := ilink.NewClient(&ilink.Credentials{BaseURL: fixtureURL})
 	msg := &ilink.WeixinMessage{
 		ItemList: []ilink.MessageItem{
 			{
@@ -69,7 +81,7 @@ func TestDownloadInboundAttachments(t *testing.T) {
 					FileName: "莫-RC桥墩爆炸试验与评估方法研究.docx",
 					MD5:      hex.EncodeToString(fileMD5[:]),
 					Media: &ilink.MediaInfo{
-						FullURL:     srv.URL + "/docx",
+						FullURL:     fixtureURL + "/docx",
 						AESKey:      fileKey.Base64,
 						EncryptType: 1,
 					},
@@ -79,9 +91,9 @@ func TestDownloadInboundAttachments(t *testing.T) {
 				Type: ilink.ItemTypeImage,
 				ImageItem: &ilink.ImageItem{
 					// First key is wrong; Media.AESKey (raw 16B base64) should succeed via fallback.
-					AESKey: wrongKey.Hex,
+					AESKey: wrongKey,
 					Media: &ilink.MediaInfo{
-						FullURL:     srv.URL + "/img",
+						FullURL:     fixtureURL + "/img",
 						AESKey:      base64.StdEncoding.EncodeToString(imgKey.Raw),
 						EncryptType: 1,
 					},
@@ -94,7 +106,7 @@ func TestDownloadInboundAttachments(t *testing.T) {
 				},
 			},
 			{
-				Type: ilink.ItemTypeText,
+				Type:     ilink.ItemTypeText,
 				TextItem: &ilink.TextItem{Content: "引用一下"},
 				RefMsg: &ilink.RefMessage{
 					MessageItem: &ilink.MessageItem{
@@ -102,7 +114,7 @@ func TestDownloadInboundAttachments(t *testing.T) {
 						FileItem: &ilink.FileItem{
 							FileName: "过期文件.pdf",
 							Media: &ilink.MediaInfo{
-								FullURL:     srv.URL + "/fail",
+								FullURL:     fixtureURL + "/fail",
 								AESKey:      fileKey.Base64,
 								EncryptType: 1,
 							},
@@ -159,5 +171,49 @@ func TestDownloadInboundAttachments(t *testing.T) {
 	}
 	if !checkedDocx || !checkedPng {
 		t.Fatalf("missing saved files: docx=%v png=%v", checkedDocx, checkedPng)
+	}
+	msg.ItemList = msg.ItemList[:1]
+	msg.ItemList[0].FileItem.MD5 = strings.Repeat("0", 32)
+	msg.ItemList[0].FileItem.FileName = "invalid.bin"
+	lines = downloadInboundAttachments(context.Background(), msg, client, t.TempDir())
+	files, err := filepath.Glob(filepath.Join(uploadDir, "*-invalid.bin"))
+	if err != nil || len(files) != 0 || len(lines) != 1 || !strings.Contains(lines[0], "校验失败") {
+		t.Fatalf("invalid attachment: files=%v lines=%v err=%v", files, lines, err)
+	}
+}
+
+func TestContextTokenSurvivesEmptyMessageAndRestart(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	dir := filepath.Join(home, ".weclaw")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "router-owner.json"), []byte(`{"Account":"paired","User":"owner"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var replies []string
+	oldTransport := http.DefaultTransport
+	http.DefaultTransport = fixtureTransport(func(w http.ResponseWriter, r *http.Request) {
+		var request ilink.SendMessageRequest
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Fatal(err)
+		}
+		replies = append(replies, request.Msg.ContextToken)
+		w.Write([]byte("{}"))
+	})
+	t.Cleanup(func() { http.DefaultTransport = oldTransport })
+	client := ilink.NewClient(&ilink.Credentials{BaseURL: "https://bot.test", ILinkUserID: "paired"})
+	r := New(RouterConfig{})
+	msg := &ilink.WeixinMessage{FromUserID: "owner", ContextToken: "chat-token",
+		ItemList: []ilink.MessageItem{{Type: ilink.ItemTypeText, TextItem: &ilink.TextItem{Content: "/status"}}}}
+	r.HandleMessage(msg, "paired", client, sender.New())
+	msg.ContextToken = ""
+	r.HandleMessage(msg, "paired", client, sender.New())
+	if len(replies) != 2 || replies[0] != "chat-token" || replies[1] != "chat-token" {
+		t.Fatalf("reply tokens %v", replies)
+	}
+	if got := New(RouterConfig{}).ReplyToken("paired", "owner"); got != "chat-token" {
+		t.Fatalf("persisted token = %q", got)
 	}
 }

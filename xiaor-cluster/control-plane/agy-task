@@ -13,6 +13,7 @@ research-audit、audit-gemini、router 502 兜底）统一走本入口调用官�
 """
 import argparse, collections, fcntl, json, os, re, select, signal, subprocess, sys, time
 
+AGENTS = os.path.expanduser(os.environ.get("XIAOR_HOME") or os.environ.get("AGENTS") or "~/.xiaor")
 AGY = os.path.expanduser("~/opt/bin/agy")
 STATE = os.path.expanduser("~/.local/state/agy-task")
 LOCK_FILE = f"{STATE}/.lock"  # 后台道（与 agentctl 共用）
@@ -116,14 +117,33 @@ def append_usage(rec):
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
 
-def get_cooldown():
+def cooldown_record():
     try:
-        d = json.load(open(COOLDOWN_FILE, encoding="utf-8"))
-        if d.get("until", 0) > time.time():
-            return d
+        with open(COOLDOWN_FILE, encoding="utf-8") as f:
+            return json.load(f)
     except (OSError, ValueError):
-        pass
-    return None
+        return {}
+
+
+def get_cooldown():
+    record = cooldown_record()
+    return record if record.get("until", 0) > time.time() else None
+
+
+def recent_batch_errors(since):
+    count = 0
+    for rec in reversed(read_usage_records()):
+        if rec.get("ts", 0) <= since or lane_of(rec) != "batch":
+            continue
+        status = rec.get("status")
+        if status in ("cooldown", "rate_limited", "busy"):
+            continue
+        if status != "error":
+            break
+        count += 1
+        if count == 3:
+            break
+    return count
 
 
 def parse_reset_seconds(err_text):
@@ -140,7 +160,12 @@ def set_cooldown(model, err_text):
     sec = parse_reset_seconds(err_text)
     d = {"until": time.time() + sec, "until_str": time.strftime("%F %T", time.localtime(time.time() + sec)),
          "model": model, "reason": (err_text or "")[:240]}
-    atomic_json(COOLDOWN_FILE, d)
+    with open(COOLDOWN_FILE + ".lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        old = cooldown_record()
+        if old.get("until", 0) >= d["until"]:
+            return old
+        atomic_json(COOLDOWN_FILE, d)
     return d
 
 
@@ -197,10 +222,9 @@ def main():
     a = ap.parse_args()
 
     if a.clear_cooldown:
-        try:
-            os.remove(COOLDOWN_FILE)
-        except OSError:
-            pass
+        with open(COOLDOWN_FILE + ".lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            atomic_json(COOLDOWN_FILE, {"until": time.time()})
         print("cooldown cleared")
         return 0
     if a.status:
@@ -248,6 +272,8 @@ def main():
         fcntl.flock(lk, fcntl.LOCK_EX)
 
     cd = get_cooldown()
+    if not cd and a.lane == "batch" and recent_batch_errors(cooldown_record().get("until", 0)) >= 3:
+        cd = set_cooldown(model, "连续 3 次异常，自动熔断冷却 30 分钟")
     if cd:
         res = {"ok": False, "status": "cooldown", "model": model,
                "error": f"冷却至 {cd['until_str']}：{cd.get('reason','')[:120]}"}
@@ -295,7 +321,7 @@ def main():
                "--output-format", "stream-json", "--print-timeout", "0s"]
     else:
         # 只读模式也显式带会话级设置：固定 useG1Credits=false，不依赖全局 settings.json（agy 自己改写时会丢字段）
-        cmd = [AGY, "--settings", "/data/agents/agy-plan-settings.json", "--mode", "plan", "--sandbox", "--model", model,
+        cmd = [AGY, "--settings", os.path.join(AGENTS, "agy-plan-settings.json"), "--mode", "plan", "--sandbox", "--model", model,
                "--output-format", "stream-json", "--print-timeout", "0s"]
     if a.schema:
         cmd += ["--json-schema", os.path.abspath(a.schema)]

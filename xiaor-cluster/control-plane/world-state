@@ -3,8 +3,8 @@
 
 严格只探测用户自有设备与自有服务（绝不自动连接外部超算集群）：
   1. gpu      : gpu_meter 最新在线采样 + 在线 AutoDL q ls + ClearML 实时队列
-  2. hpc      : fhy-nas 实时磁盘与 pipeline 状态 + 工位 dell-4080 磁盘与 LS-DYNA 进程 + hpc-ops 最新流水
-  3. infra    : Beszel 全主机在线状态 + fhy-center 磁盘/内存 + 核心 systemd 服务存活
+  2. hpc      : NAS 实时磁盘与 pipeline 状态 + 工位 Windows 工作站 磁盘与 LS-DYNA 进程 + hpc-ops 最新流水
+  3. infra    : Beszel 全主机在线状态 + 中枢磁盘/内存 + 核心 systemd 服务存活
   4. workers  : /data/agents/jobs 当前活任务（Claude/Codex）+ 各 worker .next/锁/HOLD_NEW_AUTODL
   5. research : ml-train 最新活跃 Idea + r0_summary 最新 5 条 + review_gate 复核单 + gemini_health 红绿灯
   6. models   : agy-task 5h/24h 与冷却 + 近 6h 三路调用与失败 + 近 2h key_failover 网关告警
@@ -18,23 +18,36 @@
   world-state --show [scope]   # 读取快照（超过 180s 自动刷新）；scope=all|gpu|hpc|infra|workers|research|models
   world-state --fresh [scope]  # 强制立刻刷新并打印指定维度
 """
-import argparse, base64, collections, fcntl, glob, json, os, re, shutil, sqlite3, subprocess, sys, time
+import argparse, base64, fcntl, glob, json, os, re, shlex, shutil, sqlite3, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
 TZ = ZoneInfo("Asia/Shanghai")
-BOARD = "/data/agents/board"
+ROOT = os.path.expanduser(os.environ.get("XIAOR_HOME") or os.environ.get("AGENTS") or "/data/agents")
+BOARD = f"{ROOT}/board"
 JSON_OUT = f"{BOARD}/LIVE-STATE.json"
 MD_OUT = f"{BOARD}/LIVE-STATE.md"
 LOCK_FILE = os.path.expanduser("~/.local/state/world-state.lock")
-WORKERS_DIR = "/data/agents/workers"
-JOBS_DIR = "/data/agents/jobs"
-ROUTER_CORE = "/data/agents/router/core"
+WORKERS_DIR = f"{ROOT}/workers"
+JOBS_DIR = f"{ROOT}/jobs"
+ROUTER_CORE = f"{ROOT}/router/core"
 CLEARML_PY = os.path.expanduser("~/clearml-sdk/bin/python")
 AGY_TASK = os.path.expanduser("~/opt/bin/agy-task")
-FAILOVER_LOG = "/data/agents/secrets/key_failover.log"
+FAILOVER_LOG = f"{ROOT}/secrets/key_failover.log"
 STALE_SEC = 180
+
+
+def world_settings():
+    # Installed layout and source checkout both use the shared YAML loader.
+    checkout = os.path.join(os.path.dirname(os.path.realpath(__file__)), "../router-core")
+    for core in (ROUTER_CORE, checkout):
+        if os.path.isfile(os.path.join(core, "xiaor_config.py")):
+            if core not in sys.path:
+                sys.path.insert(0, core)
+            from xiaor_config import load_config
+            return load_config().get("world_state") or {}
+    return {}
 
 
 def now_str(ts=None):
@@ -88,6 +101,8 @@ def probe_gpu():
                 ["timeout", "8", "ssh", "-o", "ConnectTimeout=5", "-o", "BatchMode=yes", h, 'if command -v q >/dev/null 2>&1; then q ls; elif [ -x /root/r0/autodl/q.sh ]; then /root/r0/autodl/q.sh ls; fi'],
                 capture_output=True, text=True, errors="replace", timeout=10,
             )
+            if r.returncode:
+                return h, {"error": (r.stderr or "ssh failed").strip()[:80]}
             run_l, pend_cnt, hb = [], 0, ""
             sec = ""
             for l in (r.stdout or "").splitlines():
@@ -117,37 +132,64 @@ def probe_gpu():
     # ClearML 实时队列
     clearml_q = {}
     if os.path.exists(CLEARML_PY):
-        code = (
-            "import json; from clearml.backend_api.session.client import APIClient; c=APIClient(); "
-            "qm={q.id:q.name for q in c.queues.get_all()}; "
-            "res={qn:{'running':[],'queued':0} for qn in qm.values() if qn.startswith('gpu-') or qn in ('fhy-desk','fhy-laptop')}; "
-            "ts=c.tasks.get_all(status=['in_progress','queued'], only_fields=['name','status','execution.queue']); "
-            "[res.setdefault(qm.get(getattr(getattr(t,'execution',None),'queue',None),'?'),{'running':[],'queued':0})['running'].append(t.name) "
-            "if str(t.status)=='in_progress' else res.setdefault(qm.get(getattr(getattr(t,'execution',None),'queue',None),'?'),{'running':[],'queued':0}).__setitem__('queued', res[qm.get(getattr(getattr(t,'execution',None),'queue',None),'?')]['queued']+1) for t in ts]; "
-            "print(json.dumps(res, ensure_ascii=False))"
-        )
+        queues = world_settings().get("clearml_queues", ["gpu-*"])
+        code = """from fnmatch import fnmatchcase
+import json, sys
+from clearml.backend_api.session.client import APIClient
+
+client = APIClient()
+patterns = json.loads(sys.argv[1])
+queues = {q.id: q.name for q in client.queues.get_all()
+          if any(fnmatchcase(q.name, pattern) for pattern in patterns)}
+result = {name: {"running": [], "queued": 0} for name in queues.values()}
+for task in client.tasks.get_all(status=["in_progress", "queued"],
+                                 only_fields=["name", "status", "execution.queue"]):
+    name = queues.get(getattr(getattr(task, "execution", None), "queue", None))
+    if name is not None:
+        if str(task.status) == "in_progress":
+            result[name]["running"].append(task.name)
+        else:
+            result[name]["queued"] += 1
+print(json.dumps(result, ensure_ascii=False))
+"""
         try:
-            p = subprocess.run([CLEARML_PY, "-c", code], capture_output=True, text=True, timeout=10)
+            p = subprocess.run([CLEARML_PY, "-c", code, json.dumps(queues)],
+                               capture_output=True, text=True, timeout=10)
             if p.returncode == 0 and p.stdout.strip():
                 clearml_q = json.loads(p.stdout.strip().splitlines()[-1])
+            else:
+                clearml_q = {"error": (p.stderr or "ClearML 无返回").strip()[:80]}
         except Exception as e:
             clearml_q = {"error": str(e)[:80]}
 
     return {"cards": cards, "autodl_queues": autodl_q, "clearml_queues": clearml_q}
 
 
-# ---------------- 维度 2：hpc（自有设备：NAS + 工位 dell-4080，绝不连超算） ----------------
-def probe_hpc():
-    nas = {}
+# ---------------- 维度 2：hpc（自有设备：NAS + 工位 Windows 工作站，绝不连超算） ----------------
+def nas_probe(host, settings):
+    if not host:
+        return {"configured": False}
     try:
-        cmd = (
-            'df -h /vol1 /vol1/1000/1号硬盘 /vol1/1000/2号硬盘 2>/dev/null | tail -n +2 | while read a b c d e f; do echo "DISK=$f=$d($e)"; done; '
-            'echo "ROLE=$(ls /vol1/1000/ssd/pipeline/role 2>/dev/null | tr \"\n\" \",\")"; '
-            'echo "PULL=$(ls -d /vol1/1000/ssd/pipeline/pull/*.lock 2>/dev/null | wc -l)"; '
-            'echo "ARCH=$(ls /vol1/1000/ssd/pipeline/arch/*.done 2>/dev/null | wc -l)"'
-        )
+        volumes = settings.get("nas_volumes", ["/"])
+        pipeline = settings.get("nas_pipeline_dir")
+        commands = []
+        if volumes:
+            commands.append(
+                f'df -Ph -- {shlex.join(volumes)} 2>/dev/null | tail -n +2 | '
+                'while read -r a b c d e f; do echo "DISK=$f=$d($e)"; done'
+            )
+        if pipeline:
+            base = shlex.quote(pipeline)
+            commands.extend([
+                f'echo "ROLE=$(ls {base}/role 2>/dev/null | paste -sd, -)"',
+                f'echo "PULL=$(ls -d {base}/pull/*.lock 2>/dev/null | wc -l)"',
+                f'echo "ARCH=$(ls -d {base}/arch/*.done 2>/dev/null | wc -l)"',
+            ])
+        if not commands:
+            return {"configured": False}
+        cmd = "; ".join(commands)
         r = subprocess.run(
-            ["timeout", "8", "ssh", "-o", "ConnectTimeout=5", "-o", "BatchMode=yes", "fhy-nas", cmd],
+            ["timeout", "8", "ssh", "-o", "ConnectTimeout=5", "-o", "BatchMode=yes", "--", host, cmd],
             capture_output=True, text=True, errors="replace", timeout=10,
         )
         if r.returncode == 0:
@@ -164,6 +206,7 @@ def probe_hpc():
                     arch_n = int(l[5:].strip())
             nas = {
                 "disks": disks,
+                "pipeline_configured": bool(pipeline),
                 "role_locks": [x for x in role_s.split(",") if x],
                 "pull_locks": pull_n,
                 "arch_done_count": arch_n,
@@ -173,8 +216,12 @@ def probe_hpc():
     except Exception as e:
         nas = {"error": str(e)[:80]}
 
-    # 工位 dell-4080（仅查磁盘和 LS-DYNA 进程，纯 ASCII 输出避免 GBK 报错）
-    dell = {}
+    return {"configured": True, **nas}
+
+
+def windows_probe(host):
+    if not host:
+        return {"configured": False}
     try:
         ps = (
             "$d = Get-PSDrive C,E -ErrorAction SilentlyContinue | ForEach-Object { \"$($_.Name):$([int]($_.Free/1GB))GB_free/$([int](($_.Free+$_.Used)/1GB))GB\" }; "
@@ -183,18 +230,23 @@ def probe_hpc():
         )
         enc = base64.b64encode(ps.encode("utf-16le")).decode("ascii")
         r = subprocess.run(
-            ["timeout", "8", "ssh", "-o", "ConnectTimeout=5", "-o", "BatchMode=yes", "dell-4080",
+            ["timeout", "8", "ssh", "-o", "ConnectTimeout=5", "-o", "BatchMode=yes", "--", host,
              "powershell", "-NoProfile", "-EncodedCommand", enc],
             capture_output=True, text=True, errors="replace", timeout=10,
         )
         line = next((l.strip() for l in r.stdout.splitlines() if "DISK=" in l), "")
-        if line:
-            kv = dict(item.split("=", 1) for item in line.split("|") if "=" in item)
-            dell = kv
-        else:
-            dell = {"error": "无返回（可能离线）"}
+        if r.returncode or not line:
+            return {"configured": True, "error": (r.stderr or "无返回（可能离线）").strip()[:80]}
+        metrics = dict(item.split("=", 1) for item in line.split("|") if "=" in item)
+        return {"configured": True, **metrics}
     except Exception as e:
-        dell = {"error": str(e)[:80]}
+        return {"configured": True, "error": str(e)[:80]}
+
+
+def probe_hpc():
+    settings = world_settings()
+    nas = nas_probe(os.environ.get("XIAOR_NAS_HOST") or settings.get("nas_host"), settings)
+    dell = windows_probe(os.environ.get("XIAOR_WIN_HOST") or settings.get("win_host"))
 
     # hpc-ops 看板最近 2 条
     recent = []
@@ -206,14 +258,18 @@ def probe_hpc():
     return {"nas": nas, "dell_4080": dell, "recent_hpc_board": recent}
 
 
-# ---------------- 维度 3：infra（Beszel 主机 + fhy-center 磁盘/内存 + systemd 服务） ----------------
+# ---------------- 维度 3：infra（Beszel 主机 + 中枢磁盘/内存 + systemd 服务） ----------------
 def probe_infra():
+    settings = world_settings()
     hosts = []
     try:
         sys.path.insert(0, ROUTER_CORE)
         import router_core
         for s in router_core.systems():
-            hosts.append({"name": s.get("name"), "status": s.get("status")})
+            if "error" in s:
+                hosts.append({"error": s["error"]})
+            else:
+                hosts.append({"name": s.get("name"), "status": s.get("status")})
     except Exception as e:
         hosts = [{"error": str(e)[:80]}]
 
@@ -233,27 +289,27 @@ def probe_infra():
         pass
 
     svcs = {}
-    want = [
-        "clash-verge-core.service", "gpu-meter.service", "ml-train-events.service",
-        "ml-train-desk-gate.service", "fhy-router-wechat.service",
-        "fhy-router-inbox.timer", "fhy-router-watch.timer", "fhy-world-state.timer",
-    ]
-    try:
-        p = subprocess.run(["systemctl", "--user", "is-active"] + want, capture_output=True, text=True, timeout=5)
-        outs = p.stdout.strip().splitlines()
-        for w, st in zip(want, outs):
-            svcs[w.replace(".service", "")] = st
-    except Exception:
-        pass
-        mem_sync = {}
+    want = settings.get("services", ["xiaor-workbench.service", "xiaor-mem-sync.timer"])
+    if want:
+        try:
+            p = subprocess.run(["systemctl", "--user", "is-active", "--"] + want, capture_output=True, text=True, timeout=5)
+            outs = p.stdout.strip().splitlines()
+            for w, st in zip(want, outs):
+                svcs[w.replace(".service", "")] = st
+            if len(outs) != len(want):
+                svcs["error"] = (p.stderr or "systemctl 返回的状态不完整").strip()[:80]
+        except Exception as e:
+            svcs["error"] = str(e)[:80]
+    mem_sync = {}
     msf = os.path.expanduser("~/.local/state/mem-sync/status.json")
     if os.path.exists(msf):
         try:
             ms = json.load(open(msf, encoding="utf-8"))
             mem_sync = {"state": ms.get("state"), "head": ms.get("head"), "last_sync": (ms.get("last_sync_str") or "")[5:16], "conflicts": len(ms.get("open_conflicts") or [])}
-        except Exception:
-            pass
-    return {"beszel_hosts": hosts, "fhy_center_disks": disks, "fhy_center_mem": mem, "services": svcs, "mem_sync": mem_sync}
+        except Exception as e:
+            mem_sync = {"error": str(e)[:80]}
+    return {"beszel_hosts": hosts, "hub_label": settings.get("hub_label") or "hub",
+            "hub_disks": disks, "hub_mem": mem, "services": svcs, "mem_sync": mem_sync}
 
 
 # ---------------- 维度 4：workers（活任务 + 调度 .next + 锁 + HOLD） ----------------
@@ -370,6 +426,8 @@ def probe_models():
                 "interactive_24h": f"{d.get('interactive_24h', 0)}/{d.get('interactive_max_day', 240)}",
                 "cooldown": d.get("cooldown"),
             }
+        else:
+            agy = {"error": (p.stderr or "agy-task --status failed").strip()[:80]}
     except Exception as e:
         agy = {"error": str(e)[:60]}
 
@@ -423,7 +481,19 @@ def render_md(state, scope="all"):
     age = max(0, int(time.time() - state.get("ts", time.time())))
     out = [f"【全集群实时实况 · {ts}（{age}s前刷新，仅自有设备探针）】"]
 
-    if scope in ("all", "gpu"):
+    def show(section):
+        if scope not in ("all", section):
+            return False
+        if not isinstance(state.get(section), dict):
+            out.append(f"• {section}：无采样")
+            return False
+        data = state[section]
+        if "error" in data:
+            out.append(f"• {section} 探针异常：{data['error']}")
+            return False
+        return True
+
+    if show("gpu"):
         g = state.get("gpu") or {}
         out.append("\n1. 算力与训练队列")
         for c in g.get("cards", []):
@@ -444,36 +514,54 @@ def render_md(state, scope="all"):
             parts = [f"{k}:跑{len(v['running'])}/排{v['queued']}" for k, v in sorted(cq.items()) if v["running"] or v["queued"]]
             out.append(f"• ClearML 小卡队列：{('；'.join(parts)) if parts else '全空'}")
 
-    if scope in ("all", "hpc"):
+    if show("hpc"):
         h = state.get("hpc") or {}
         out.append("\n2. 仿真与存储（自有设备，不连超算）")
         nas = h.get("nas") or {}
-        if "error" in nas:
+        if nas.get("configured") is False:
+            out.append("• NAS：未配置")
+        elif "error" in nas:
             out.append(f"• NAS 异常：{nas['error']}")
         else:
-            out.append(f"• fhy-nas 磁盘：{' | '.join(nas.get('disks', []))}")
-            out.append(f"• NAS 流水线：已归档 {nas.get('arch_done_count',0)}，pull锁 {nas.get('pull_locks',0)}，角色锁 {nas.get('role_locks') or '无'}")
+            out.append(f"• NAS 磁盘：{' | '.join(nas.get('disks', []))}")
+            if nas.get("pipeline_configured", True):
+                out.append(f"• NAS 流水线：已归档 {nas.get('arch_done_count',0)}，pull锁 {nas.get('pull_locks',0)}，角色锁 {nas.get('role_locks') or '无'}")
+            else:
+                out.append("• NAS 流水线：未配置")
         dell = h.get("dell_4080") or {}
-        if "error" in dell:
-            out.append(f"• dell-4080：{dell['error']}")
+        if dell.get("configured") is False:
+            out.append("• Windows 工作站：未配置")
+        elif "error" in dell:
+            out.append(f"• Windows 工作站：{dell['error']}")
         else:
-            out.append(f"• dell-4080：磁盘 {dell.get('DISK','?')} | LS-DYNA 进程 {dell.get('DYNA','none')}({dell.get('DYNA_CNT','0')})")
+            out.append(f"• Windows 工作站：磁盘 {dell.get('DISK','?')} | LS-DYNA 进程 {dell.get('DYNA','none')}({dell.get('DYNA_CNT','0')})")
 
-    if scope in ("all", "infra"):
+    if show("infra"):
         inf = state.get("infra") or {}
         out.append("\n3. 主机与后台服务")
         hs = inf.get("beszel_hosts") or []
-        down = [x["name"] for x in hs if x.get("status") != "up" and "name" in x]
-        up_n = sum(1 for x in hs if x.get("status") == "up")
-        out.append(f"• Beszel 主机：{up_n}/{len(hs)} 在线" + (f"（离线：{', '.join(down)}）" if down else "（全在线）"))
-        out.append(f"• fhy-center：{' '.join(f'{k}:{v}' for k,v in (inf.get('fhy_center_disks') or {}).items())} | 内存 {inf.get('fhy_center_mem','')}")
-        bad_svc = [f"{k}={v}" for k, v in (inf.get("services") or {}).items() if v != "active"]
-        out.append(f"• 后台服务：{'全部正常' if not bad_svc else '异常：' + ', '.join(bad_svc)}")
+        sampled = [x for x in hs if "error" not in x and x.get("name")]
+        if sampled:
+            down = [x["name"] for x in sampled if x.get("status") != "up"]
+            up_n = len(sampled) - len(down)
+            out.append(f"• Beszel 主机：{up_n}/{len(sampled)} 在线" + (f"（离线：{', '.join(down)}）" if down else ""))
+        elif not hs:
+            out.append("• Beszel 主机：无采样")
+        for host in hs:
+            if "error" in host:
+                out.append(f"• Beszel 探针异常：{host['error']}")
+        out.append(f"• {inf.get('hub_label', 'hub')}：{' '.join(f'{k}:{v}' for k,v in (inf.get('hub_disks') or {}).items())} | 内存 {inf.get('hub_mem','')}")
+        services = inf.get("services") or {}
+        bad_svc = [f"{k}={v}" for k, v in services.items() if v != "active"]
+        svc_status = "，".join(bad_svc) if bad_svc else (f"{len(services)} 项 active" if services else "无采样")
+        out.append(f"• 后台服务：{svc_status}")
         ms = inf.get("mem_sync") or {}
-        if ms:
+        if "error" in ms:
+            out.append(f"• 共享记忆同步探针异常：{ms['error']}")
+        elif ms:
             out.append(f"• 共享记忆同步：{ms.get('state','?')} @ {ms.get('head','?')}（{ms.get('last_sync','?')}，待审冲突 {ms.get('conflicts',0)}）")
 
-    if scope in ("all", "workers"):
+    if show("workers"):
         w = state.get("workers") or {}
         out.append("\n4. Worker 与调度实况")
         lj = w.get("live_jobs") or []
@@ -489,7 +577,7 @@ def render_md(state, scope="all"):
         for wn, nxs in (w.get("next_schedule") or {}).items():
             out.append(f"• {wn} 下次唤醒：" + "；".join(f"{r}→{v[:22]}" for r, v in nxs.items()))
 
-    if scope in ("all", "research"):
+    if show("research"):
         r = state.get("research") or {}
         out.append("\n5. 科研进展与监督")
         if r.get("latest_ideas"):
@@ -503,12 +591,15 @@ def render_md(state, scope="all"):
         if r.get("latest_exps"):
             out.append("• 最近出炉：" + "；".join(r["latest_exps"][-3:]))
 
-    if scope in ("all", "models"):
+    if show("models"):
         m = state.get("models") or {}
         out.append("\n6. 三路模型健康")
         ag = m.get("agy_gemini") or {}
         j6 = m.get("jobs_6h") or {}
-        out.append(f"• Gemini(Ultra)：交互 5h {ag.get('interactive_5h','?')}/24h {ag.get('interactive_24h','?')} | 后台 5h {ag.get('last_5h','?')}/24h {ag.get('last_24h','?')}，冷却 {ag.get('cooldown') or '无'}")
+        if "error" in ag:
+            out.append(f"• Gemini 探针异常：{ag['error']}")
+        else:
+            out.append(f"• Gemini(Ultra)：交互 5h {ag.get('interactive_5h','?')}/24h {ag.get('interactive_24h','?')} | 后台 5h {ag.get('last_5h','?')}/24h {ag.get('last_24h','?')}，冷却 {ag.get('cooldown') or '无'}")
         out.append(f"• 近 6h 任务：Codex {j6.get('codex_runs',0)} 次 | Claude {j6.get('claude_runs',0)} 次(${j6.get('claude_cost_usd',0)}) | 报错 {j6.get('claude_errors',0)}")
         ga = m.get("gateway_alerts_2h") or []
         out.append(f"• 近 2h 网关异常：{'无' if not ga else str(len(ga)) + '条（最新：' + ga[-1][:70] + '）'}")

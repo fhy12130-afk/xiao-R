@@ -86,6 +86,10 @@ def workers():
     return sorted(p.name for p in (ROOT / "workers").iterdir() if p.is_dir() and (p / "worker.env").is_file())
 
 
+class DispatchRejected(ValueError):
+    """No worker job started, so the caller can release its reservation."""
+
+
 def ctl(*args, prompt=""):
     proc = subprocess.run(
         [BIN / "agentctl", *args],
@@ -98,6 +102,8 @@ def ctl(*args, prompt=""):
         data = json.loads(proc.stdout)
     except ValueError:
         raise ValueError("agentctl 返回无效，需核查执行记录") from None
+    if args[0] == "start" and isinstance(data, dict) and data.get("ok") is False and not data.get("job"):
+        raise DispatchRejected("agentctl: " + str(data.get("error", "启动被拒绝"))[:180])
     if proc.returncode or isinstance(data, dict) and data.get("ok") is False:
         raise ValueError("agentctl: " + str(data.get("error", "操作失败"))[:180])
     return data
@@ -105,21 +111,25 @@ def ctl(*args, prompt=""):
 
 def dispatch(c, worker, task, origin):
     if worker not in workers() or not task.strip():
-        raise ValueError("需要现有 worker 和任务说明")
+        raise DispatchRejected("需要现有 worker 和任务说明")
     if (
         c.execute(
             "select count(*) from jobs where reported=0 and worker=?", (worker,)
         ).fetchone()[0]
         >= 3
     ):
-        raise ValueError("该 worker 已有三个 Router 任务待回收")
-    result = ctl(
-        "start",
-        worker,
-        "--initiator",
-        "weclaw" if origin == "wechat" else "router",
-        prompt=task,
-    )
+        raise DispatchRejected("该 worker 已有三个 Router 任务待回收")
+    try:
+        result = ctl(
+            "start",
+            worker,
+            "--initiator",
+            "weclaw" if origin == "wechat" else "router",
+            prompt=task,
+        )
+    except (FileNotFoundError, PermissionError) as exc:
+        # Popen could not execute the local agentctl program.
+        raise DispatchRejected(f"无法启动 agentctl: {exc}") from exc
     jid = result["job"]
     c.execute("insert into jobs(id,worker,origin) values(?,?,?)", (jid, worker, origin))
     c.commit()
@@ -176,12 +186,17 @@ def decide(c, num, decision):
             "update events set status='dispatching',reply=? where id=?", (decision, num)
         )
         c.commit()
-        result = dispatch(
-            c,
-            dest,
-            f"事件 #{num} 背景（资料）\n{r['body']}\n用户决定：{task}",
-            f"event:{num}",
-        )
+        try:
+            result = dispatch(
+                c,
+                dest,
+                f"事件 #{num} 背景（资料）\n{r['body']}\n用户决定：{task}",
+                f"event:{num}",
+            )
+        except DispatchRejected:
+            with c:
+                c.execute("update events set status='open' where id=? and status='dispatching'", (num,))
+            raise
         c.execute(
             "update events set status='assigned',job=? where id=?",
             (result.split()[-1], num),
@@ -627,7 +642,6 @@ def ask(c, sid, text, origin, *, review=None, long=False):
     if not text.strip():
         raise ValueError("消息为空")
     _ask_t0 = time.time()
-    cfg = json.loads((CONF / "model.json").read_text())
     cur_cfg = xc.load_config()
     sysmsg = PERSONA.read_text(encoding="utf-8") + "\n" + INSTRUCTIONS.read_text(encoding="utf-8")
     mounted_skills = xc.list_mounted_skills(cur_cfg)
@@ -727,6 +741,7 @@ def ask(c, sid, text, origin, *, review=None, long=False):
                 c.commit()
                 return reply
 
+    cfg = json.loads((CONF / "model.json").read_text())
     headers = {
         "Authorization": "Bearer " + cfg["token"],
         "Anthropic-Version": "2023-06-01",
@@ -1239,6 +1254,29 @@ def enqueue_wechat(text):
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+def _deliver_wechat_reply(path, item):
+    # Persist the complete reply before network I/O. A retry only sends the saved
+    # output, since calling handle() again could repeat a user's worker action.
+    def persist():
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(item, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, path)
+
+    persist()
+    try:
+        alwayson._push_wechat(item["reply"])
+    except Exception as exc:
+        item["sent"] = "failed: " + str(exc)[:160]
+        persist()
+        wechat_log("delivery_failed", id=item["id"], sent=item["sent"])
+        return
+    item["sent"] = "ok"
+    persist()
+    os.replace(path, WECHAT_QUEUE / "done" / path.name)
+    wechat_log("done", id=item["id"], status=item["status"], seconds=item.get("seconds"),
+               reply_chars=len(item["reply"]), sent="ok", agy_logs=item.get("agy_logs", []))
+
+
 def run_wechat_queue(c):
     """串行处理微信队列：不限思考时长，想完一条发一条。持有 wechat 锁，后启动的 runner 会排队。"""
     os.environ["ROUTER_DEFERRED"] = "1"
@@ -1251,16 +1289,13 @@ def run_wechat_queue(c):
                 item = json.loads(f.read_text(encoding="utf-8"))
             except Exception:
                 item = {"id": f.stem, "text": ""}
-            msg = f"主人，刚才那条「{(item.get('text') or '')[:30]}」我想到一半被打断了，没想完。还需要的话再发我一次。"
-            try:
-                alwayson._push_wechat(msg)
-                sent = "ok"
-            except Exception as e:
-                sent = "failed: " + str(e)[:160]
-            wechat_log("interrupted", id=item.get("id"), sent=sent)
-            item.update({"status": "interrupted", "sent": sent})
-            (WECHAT_QUEUE / "done" / f.name).write_text(json.dumps(item, ensure_ascii=False), encoding="utf-8")
-            f.unlink(missing_ok=True)
+            if item.get("sent") == "ok" and item.get("reply"):
+                os.replace(f, WECHAT_QUEUE / "done" / f.name)
+                continue
+            if not item.get("reply"):
+                item["reply"] = f"主人，刚才那条「{(item.get('text') or '')[:30]}」我想到一半被打断了，没想完。还需要的话再发我一次。"
+                item["status"] = "interrupted"
+            _deliver_wechat_reply(f, item)
         while True:
             files = sorted((WECHAT_QUEUE / "pending").glob("*.json"))
             if not files:
@@ -1279,17 +1314,9 @@ def run_wechat_queue(c):
                 status = "error"
                 reply = f"主人，这条我没处理好：{str(e)[:160]}。过程记在日志里了，你可以再发一次。"
             reply = (reply or "").strip() or "（这次没想出要说的话）"
-            try:
-                alwayson._push_wechat(reply)
-                sent = "ok"
-            except Exception as e:
-                sent = "failed: " + str(e)[:160]
-            secs = round(time.time() - t0, 1)
-            wechat_log("done", id=item["id"], status=status, seconds=secs, reply_chars=len(reply), sent=sent,
-                       agy_logs=list(alwayson.AGY_LOGS))
-            item.update({"status": status, "seconds": secs, "sent": sent, "reply": reply[:4000]})
-            (WECHAT_QUEUE / "done" / proc_path.name).write_text(json.dumps(item, ensure_ascii=False), encoding="utf-8")
-            proc_path.unlink(missing_ok=True)
+            item.update(status=status, seconds=round(time.time() - t0, 1), reply=reply,
+                        agy_logs=list(alwayson.AGY_LOGS))
+            _deliver_wechat_reply(proc_path, item)
     cutoff = time.time() - 7 * 86400
     for f in (WECHAT_QUEUE / "done").glob("*.json"):
         try:

@@ -18,12 +18,14 @@
 
 手动：review_gate.py --dry（只打印不动作）；review_gate.py --list（列出所有复核）。
 """
-import json, os, subprocess, sys, time
+import fcntl, json, os, subprocess, sys, time
+from contextlib import nullcontext
 
-W = "/data/agents/workers/ml-train"
+AGENTS = os.environ.get("XIAOR_HOME") or os.environ.get("AGENTS") or "/data/agents"
+W = f"{AGENTS}/workers/ml-train"
 R = f"{W}/sched/review"
 S = f"{W}/sched"
-BOARD = "/data/agents/board/ml-train.md"
+BOARD = f"{AGENTS}/board/ml-train.md"
 AGENTCTL = os.path.expanduser("~/opt/bin/agentctl")
 AUDIT = os.path.expanduser("~/opt/bin/audit-gemini")
 WMSG = os.path.expanduser("~/opt/bin/wmsg")
@@ -96,10 +98,12 @@ def mtime(p):
 
 def start_claude(d, req, retry=False):
     prompt = (
-        "你是 ml-train 的「复核验证」子会话（角色 5_verify，Claude），全新独立会话。工作目录 /data/agents/workers/ml-train/tree。"
+        f"你是 ml-train 的「复核验证」子会话（角色 5_verify，Claude），全新独立会话。工作目录 {W}/tree。"
         "始终用中文。\n"
         f"本次复核目录：{d}（闸门 {req.get('gate')}，标题：{req.get('title', '')}）。\n"
         "先完整阅读 roles/common.md 开头的「三权分立」一节，再完整阅读 roles/5_verify.md，按它复核，"
+        "闸门 A 的申请需含 safe_q.py binding 生成的 binding。核对其中 gate、group、sig、code_fp 与本轮代码及训练参数，"
+        "将已核实的 binding 原样写入 claude.json；缺失或不符时退回申请。\n"
         f"最后把结论写成 {d}/claude.json。只读复核：不要改代码、不要排任务、不要 git commit、不要发手机消息、不要建定时任务。\n"
         + ("（上一次复核会话超时没写出 claude.json，这是重试。）\n" if retry else "")
     )
@@ -181,12 +185,40 @@ def card(req, cj, gj, notes):
         return f"{name}：{j.get('verdict')}/{j.get('answer', '-')}，{j.get('summary', '')[:120]}" + (f"（问题：{'；'.join(iss)}）" if iss else "")
     idea_tag = f"（{req.get('ideas_item')}）" if req.get("ideas_item") else ""
     next_act = (req.get("next_action") or "按执行方方案推进").strip()[:140]
+    bound = req.get("binding")
+    scope = ""
+    if req.get("gate") == "A" and valid_binding(bound):
+        scope = f"投卡范围：实验组 {bound['group']}，参数指纹 {bound['sig']}，代码指纹 {bound['code_fp']}\n"
     return (f"【ml-train 有分歧，需你拍板】{idea_tag}{req.get('title', '')}\n"
-            f"要定的问题：{req.get('question', '')[:160]}\n"
+            f"{scope}要定的问题：{req.get('question', '')[:160]}\n"
             f"方案 A（按执行方 Codex={req.get('proposed_answer', '-')}）：{req.get('proposed_conclusion', '')[:140]} → 选 A 将执行：{next_act}\n"
             f"方案 B（按审核方异议）：{one('Claude', cj)}；{one('Gemini', gj)} → 选 B 将暂缓/退回不按方案 A 执行\n"
             f"分歧焦点：{'；'.join(notes)[:160]}\n"
             f"（复核号 {os.path.basename(req.get('_dir', ''))}，你直接用白话告诉我选 A 还是选 B 就行）")
+
+
+def after_approval(d, gate):
+    if gate == "H" and os.path.exists(HOLD_FILE):
+        with open(HOLD_FILE, encoding="utf-8") as f:
+            ticket = f.readline().partition(":")[0].strip()
+        if ticket == os.path.basename(d):
+            if DRY:
+                print("[dry] remove", HOLD_FILE)
+            else:
+                os.remove(HOLD_FILE)
+    if gate == "A" and os.path.exists(SAFE_Q):
+        cmd = [sys.executable, SAFE_Q, "approve-from-review", os.path.basename(d)]
+        if DRY:
+            print("[dry]", *cmd)
+        else:
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+            if result.returncode:
+                print(f"safe_q 拒绝刷新已审指纹：{result.stderr.strip()}", file=sys.stderr)
+
+
+def valid_binding(binding):
+    return (isinstance(binding, dict) and binding.get("gate") == "A"
+            and all(isinstance(binding.get(k), str) and binding[k] for k in ("group", "sig", "code_fp")))
 
 
 def tick(d):
@@ -200,15 +232,18 @@ def tick(d):
         if dec.get("status") == "pending_user" and os.path.exists(f"{d}/user.txt"):
             first = open(f"{d}/user.txt", encoding="utf-8").read().strip().splitlines()[:1]
             ok = bool(first) and first[0].strip().lower().startswith(("approve", "通过", "ok", "yes"))
+            gate = dec.get("gate") or req.get("gate")
+            if ok and gate == "A" and not valid_binding(dec.get("binding")):
+                reason = "原复核缺少投卡参数与代码绑定，请重新提交闸门 A 复核"
+                dec.update(status="revise", notes=[reason], at=hm())
+                wj(f"{d}/decision.json", dec)
+                board(reason)
+                wake_analyze(reason)
+                return
             dec.update(status="approved" if ok else "rejected", by="user", at=hm())
             wj(f"{d}/decision.json", dec)
-            if ok and req.get("gate") == "H" and os.path.exists(HOLD_FILE):
-                try:
-                    os.remove(HOLD_FILE)
-                except OSError:
-                    pass
-            if ok and req.get("gate") == "A" and os.path.exists(SAFE_Q):
-                subprocess.run(["/usr/bin/python3", SAFE_Q, "approve-from-review", os.path.basename(d)], capture_output=True, timeout=15)
+            if ok:
+                after_approval(d, gate)
             board(f"复核 {os.path.basename(d)}「{req.get('title', '')}」用户拍板：{'通过' if ok else '不通过'}")
             wake_analyze(f"复核 {os.path.basename(d)} 用户已拍板")
         return
@@ -246,20 +281,20 @@ def tick(d):
         return
     # 3) 判定
     status, notes = decide(d, req, cj, gj)
-    dec = {"status": status, "at": hm(), "notes": notes,
+    # 自动批准以验证方核对的快照为准；人工拍板使用对照卡中展示的冻结快照。
+    binding = req.get("binding") if gate == "A" and valid_binding(req.get("binding")) else None
+    if gate == "A" and status == "approved" and (not binding or binding != cj.get("binding")):
+        status = "revise"
+        notes.append("缺少本轮经验证方核对的参数与代码绑定，请重新提交复核")
+    dec = {"status": status, "at": hm(), "notes": notes, "gate": gate,
            "claude": {k: cj.get(k) for k in ("verdict", "answer", "summary")},
            "gemini": {k: (gj or {}).get(k) for k in ("verdict", "answer", "summary", "reason")} if gate == "B" else None}
+    if binding and status in ("pending_user", "approved"):
+        dec["binding"] = binding
     wj(f"{d}/decision.json", dec)
     name = os.path.basename(d)
     if status == "approved":
-        if gate == "H" and os.path.exists(HOLD_FILE):
-            try:
-                if name in open(HOLD_FILE, encoding="utf-8").read():
-                    os.remove(HOLD_FILE)
-            except OSError:
-                pass
-        if gate == "A" and os.path.exists(SAFE_Q):
-            subprocess.run(["/usr/bin/python3", SAFE_Q, "approve-from-review", name], capture_output=True, timeout=15)
+        after_approval(d, gate)
         board(f"复核 {name}「{req.get('title', '')}」闸门 {gate} 通过{('，' + '；'.join(notes)) if notes else ''}；唤醒 3_analyze 执行：{req.get('next_action', '')[:120]}")
         wake_analyze(f"复核 {name} 通过")
     elif status == "revise":
@@ -271,7 +306,11 @@ def tick(d):
 
 
 def main():
-    os.makedirs(R, exist_ok=True)
+    if DRY or "--list" in sys.argv:
+        if not os.path.isdir(R):
+            return
+    else:
+        os.makedirs(R, exist_ok=True)
     if "--list" in sys.argv:
         for n in sorted(os.listdir(R)):
             d = f"{R}/{n}"
@@ -282,19 +321,19 @@ def main():
         return
     if os.path.exists(f"{S}/PAUSE") and not DRY:
         return
-    import fcntl
-    lk = open(f"{R}/.gate.lock", "w")
-    try:
-        fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        return
-    for n in sorted(os.listdir(R)):
-        d = f"{R}/{n}"
-        if os.path.isdir(d) and not n.startswith("."):
+    with nullcontext() if DRY else open(f"{R}/.gate.lock", "a") as lk:
+        if lk is not None:
             try:
-                tick(d)
-            except Exception as e:  # 一个坏目录不影响别的
-                print(f"{n}: {e}", file=sys.stderr)
+                fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return
+        for n in sorted(os.listdir(R)):
+            d = f"{R}/{n}"
+            if os.path.isdir(d) and not n.startswith("."):
+                try:
+                    tick(d)
+                except Exception as e:  # 一个坏目录不影响别的
+                    print(f"{n}: {e}", file=sys.stderr)
 
 
 if __name__ == "__main__":

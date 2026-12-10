@@ -12,7 +12,8 @@
   python3 run_gemini.py patrol [--dry] [--force]
   python3 run_gemini.py summary [--dry] [--force]
 """
-import argparse, datetime, glob, json, os, re, shutil, sqlite3, subprocess, sys, tempfile, time
+import argparse, datetime, glob, json, os, re, shutil, sqlite3, stat, subprocess, sys, tempfile, time
+from pathlib import Path
 
 BOARD = "/data/agents/board"
 WORKERS_DIR = "/data/agents/workers"
@@ -74,6 +75,40 @@ def head(path, n=60, max_chars=6000):
         return "(无)"
 
 
+def ignore_note():
+    default = "已在本地配置中标记为计划离线或停用的设备，以及 overseer.md 最近一轮已报过且情况未变的问题，都不算新异常。"
+    override = os.environ.get("XIAOR_OVERSEER_IGNORE_NOTE", "").strip()
+    if override:
+        return override
+    home = os.environ.get("XIAOR_HOME") or os.environ.get("AGENTS") or "/data/agents"
+    # 与巡检核心共用 YAML 加载器，包括无 PyYAML 部署的 fallback。
+    for core in (Path(__file__).resolve().parents[2] / "router-core", Path(home) / "router/core"):
+        if (core / "xiaor_config.py").is_file():
+            if str(core) not in sys.path:
+                sys.path.insert(0, str(core))
+            from xiaor_config import load_config
+            settings = load_config().get("overseer")
+            note = settings.get("ignore_note") if isinstance(settings, dict) else None
+            return note.strip() if isinstance(note, str) and note.strip() else default
+    return default
+
+
+def lock_generation(path):
+    def identity(p):
+        st = p.lstat()
+        return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_uid)
+
+    lock = Path(path)
+    st = lock.lstat()
+    if stat.S_ISREG(st.st_mode):
+        entries = []
+    elif stat.S_ISDIR(st.st_mode):
+        entries = [(child.name, identity(child)) for child in sorted(lock.iterdir())]
+    else:
+        raise ValueError("unexpected lock type")
+    return identity(lock), entries
+
+
 def active_job_targets():
     """检查 /data/agents/jobs 里当前确实活着的进程及其 target/prompt。"""
     live = []
@@ -100,19 +135,20 @@ def find_deadlocks():
     dead = []
     for p in sorted(glob.glob(f"{WORKERS_DIR}/*/sched/*.lock")):
         try:
-            age_min = (now - os.path.getmtime(p)) / 60
-        except OSError:
+            generation = lock_generation(p)
+            age_min = (now - generation[0][2] / 1e9) / 60
+        except (ValueError, OSError):
             continue
         if age_min < 30:
             continue
-        parts = p.split("/")
-        worker = parts[4]
+        worker = Path(p).relative_to(WORKERS_DIR).parts[0]
         role = os.path.basename(p).replace(".lock", "")
         if role in ("1_patrol", "2_summary") and worker == "overseer":
             continue
         alive = any(t == worker and (role in pr or not pr) for _, _, t, pr in live)
         if not alive:
-            dead.append({"path": p, "worker": worker, "role": role, "age_min": round(age_min)})
+            dead.append({"path": p, "worker": worker, "role": role, "age_min": round(age_min),
+                         "generation": generation})
     return dead
 
 
@@ -295,7 +331,7 @@ def run_patrol(dry=False, force=False):
         "你是全集群巡查员（overseer patrol，Gemini 只读模块）。\n"
         "核实下面的系统采集快照，只关心真正的异常：在线 AutoDL 卡空/runner 挂/队列空、真死锁、一次性任务(.started)断档夭折、跨 worker 信箱积压无人读、小r微信主动推送失败未恢复、会话连续失败≥2、卡住。\n"
         "若小r微信推送失败（多为超 24h 会话窗过期），仅记看板提醒用户发一句微信激活，不要再往 router 发 wmsg。\n"
-        "注意：已停租离线实例、随身 fhy-mac 离线、fhy-desk 18:00-24:00 及夜间关机、fhy-laptop 停用、以及 overseer.md 最近一轮已报过且情况未变的老问题，都不算新异常（has_alert=false）。\n"
+        f"注意：{ignore_note()}\n"
         "deadlocks_to_clean 只能从『疑似死锁』列表里挑确实该删的路径；没有填 []。\n"
         "仅对新出现或恶化的严重异常（AutoDL 挂/卡空/连续失败）才设 wake_summary=true。\n"
         "board_line 只填简短中文正文（不要自带日期、角色前缀或开头短横线）；notify_worker/notify_text 仅当确需发消息给 ml-train/hpc-ops/router 时填，否则留空，未填时禁止在 board_line 声称「已提醒 xxx」。全部中文。\n\n" + snap
@@ -320,15 +356,25 @@ def run_patrol(dry=False, force=False):
             return 0
 
         # 确定性白名单动作
-        allowed_dead = {x["path"] for x in deadlocks}
+        allowed_dead = {x["path"]: x for x in deadlocks}
         cleaned = []
         for lp in d.get("deadlocks_to_clean") or []:
-            if lp in allowed_dead and os.path.exists(lp):
+            item = allowed_dead.get(lp)
+            if not item:
+                continue
+            if any(t == item["worker"] and (item["role"] in pr or not pr)
+                   for _, _, t, pr in active_job_targets()):
+                continue
+            try:
+                if lock_generation(lp) != item["generation"]:
+                    continue
                 if os.path.isdir(lp):
-                    shutil.rmtree(lp, ignore_errors=True)
+                    shutil.rmtree(lp)
                 else:
                     os.remove(lp)
                 cleaned.append(lp)
+            except (ValueError, OSError) as e:
+                print(f"[overseer-patrol] 跳过锁 {lp}: {e}", file=sys.stderr)
 
         if d.get("has_alert") or cleaned:
             line = re.sub(r"^(?:-\s*)?(?:20\d\d-)?\d\d-\d\d\s+\d\d:\d\d[^：:]*[：:]\s*", "", (d.get("board_line") or "").strip()) or f"清理死锁 {cleaned}"

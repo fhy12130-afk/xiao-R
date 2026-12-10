@@ -5,7 +5,7 @@ import casebook
 import router_memory as memory
 import re
 
-from router_core import ROOT, BOARD, CONF, PERSONA, dispatch, lock, read_json, workers, setting
+from router_core import ROOT, BOARD, CONF, PERSONA, DispatchRejected, dispatch, lock, workers, setting
 
 
 def structured(system, payload):
@@ -424,6 +424,10 @@ def apply_choice(c, item, text, fact=False):
             try:
                 dispatch(c, owner, task, "phone:" + str(item["id"]))
                 outcome = f"「{title}」按你说的「{text.strip()}」交给 {owner} 去办，办完我再告诉你结果。"
+            except DispatchRejected as exc:
+                with c:
+                    c.execute("update phone_choices set state='open' where id=? and state='sending'", (item["id"],))
+                return f"这次派工未启动，可以重试。原因：{exc}"
             except Exception:
                 return "派工结果待核查，已保留你的原话；为避免重复执行，暂不重派。"
         with c:

@@ -2,5 +2,7 @@
 import os
 import sys
 from pathlib import Path
-core=Path("/data/agents/router/core/router_core.py")
-os.execv(sys.executable,[sys.executable,str(core),"wechat",*sys.argv[1:]])
+
+root = Path(os.environ.get("XIAOR_HOME") or os.environ.get("AGENTS") or "~/.xiaor").expanduser()
+core = root / "router/core/router_core.py"
+os.execv(sys.executable, [sys.executable, str(core), "wechat", *sys.argv[1:]])

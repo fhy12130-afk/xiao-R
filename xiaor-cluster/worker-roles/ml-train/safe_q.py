@@ -3,6 +3,7 @@
 
 解决「执行方不改 Python 代码、直接换参数或跳步一锅炖绕过闸门 A」和「同组种子参数漂移」问题。
 用法：
+  python3 roles/safe_q.py binding <实验名> -- <train.py 参数...>  # 将输出存入 req.json 的 binding
   python3 roles/safe_q.py status
   python3 roles/safe_q.py approve-from-review <review_id>
   python3 roles/safe_q.py add <机器> <实验名> <卡数> [--review <review_id>] -- <train.py 参数...>
@@ -17,9 +18,11 @@
   4. 新实验组 / 代码改动闸门 A 硬拦截：全新参数指纹或 r0_peng/ 存在未审改动时，
      必须带有已 approved 的 --review <id> 才放行；同组同参数补种子直接秒放行。
 """
-import argparse, hashlib, json, os, re, subprocess, sys, time
+import argparse, fcntl, hashlib, json, os, re, shlex, subprocess, sys, tempfile, time
+from contextlib import contextmanager
+from pathlib import Path
 
-W = "/data/agents/workers/ml-train"
+W = os.path.join(os.environ.get("XIAOR_HOME") or os.environ.get("AGENTS") or "/data/agents", "workers/ml-train")
 T = f"{W}/tree"
 S = f"{W}/sched"
 REV = f"{S}/review"
@@ -36,11 +39,21 @@ def load_json(p, default):
         return default
 
 
-def save_json(p, obj):
-    tmp = p + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(obj, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, p)
+@contextmanager
+def update_registry():
+    # 并发复核及补种只更新自己的记录，锁住同一次读取和原子写回。
+    with open(str(SIG_FILE) + ".lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        db = load_json(SIG_FILE, {"groups": {}, "sigs": {}, "code_fp": ""})
+        yield db
+        with tempfile.NamedTemporaryFile(mode="w", dir=os.path.dirname(SIG_FILE), encoding="utf-8", delete=False) as f:
+            try:
+                json.dump(db, f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.replace(f.name, SIG_FILE)
+            finally:
+                if os.path.exists(f.name):
+                    os.unlink(f.name)
 
 
 def group_of(exp_name):
@@ -48,53 +61,69 @@ def group_of(exp_name):
 
 
 def normalize_args(args):
-    """去掉 --seed <v> 与 --out <v>，按 flag 分组排序形成规范参数串与 sha256 指纹。"""
+    """忽略 seed/out 的值，保留 argv 边界和重复选项的先后次序。"""
     tokens = []
     i = 0
     while i < len(args):
-        a = args[i]
-        if a in ("--seed", "--out"):
-            i += 2
-            continue
-        if a.startswith("--seed=") or a.startswith("--out="):
+        flag = args[i]
+        if flag.startswith("--") and "=" not in flag and i + 1 < len(args) and not args[i + 1].startswith("--"):
+            flag += "=" + args[i + 1]
             i += 1
-            continue
-        if a.startswith("--") and i + 1 < len(args) and not args[i + 1].startswith("--"):
-            tokens.append(f"{a}={args[i+1]}")
-            i += 2
-        else:
-            tokens.append(a)
-            i += 1
-    canon = " ".join(sorted(tokens))
-    sig = hashlib.sha256(canon.encode("utf-8")).hexdigest()[:16]
+        if not flag.startswith(("--seed=", "--out=")):
+            tokens.append(flag)
+        i += 1
+    if all(t.startswith("--") for t in tokens):
+        tokens.sort(key=lambda t: t.partition("=")[0])
+    canon = shlex.join(tokens)
+    sig = hashlib.sha256(json.dumps(tokens, ensure_ascii=False).encode("utf-8")).hexdigest()
     return canon, sig
 
 
 def code_fingerprint():
-    """计算 r0_peng/ 下关键 .py 文件的内容哈希，用于判断是否改动了核心代码。"""
+    """绑定整个 r0_peng Python 源码快照；缺失代码时不能批准。"""
+    base = Path(T) / "r0_peng"
     h = hashlib.sha256()
-    base = f"{T}/r0_peng"
-    if not os.path.isdir(base):
+    files = sorted(base.rglob("*.py"))
+    if not files:
         return ""
-    for fn in sorted(os.listdir(base)):
-        if fn.endswith(".py"):
-            try:
-                h.update(fn.encode())
-                h.update(open(f"{base}/{fn}", "rb").read())
-            except OSError:
-                pass
-    return h.hexdigest()[:16]
+    for path in files:
+        h.update(os.fsencode(path.relative_to(base)) + b"\0")
+        h.update(hashlib.sha256(path.read_bytes()).digest())
+    return h.hexdigest()
 
 
-def check_review_approved(rid):
-    if not rid:
-        return False, "未提供 --review"
-    p = f"{REV}/{rid}/decision.json"
-    if not os.path.exists(p):
-        return False, f"找不到复核 {rid}/decision.json"
-    dec = load_json(p, {})
-    if dec.get("status") != "approved":
-        return False, f"复核 {rid} 状态是 {dec.get('status')}（需 approved）"
+def current_binding(name, args):
+    return {"gate": "A", "group": group_of(name), "sig": normalize_args(args)[1],
+            "code_fp": code_fingerprint()}
+
+
+def review_binding(rid):
+    if not rid or rid.startswith(".") or any(c in rid for c in ("/", "\\", "\x00")):
+        return None, "复核目录名无效"
+    directory = Path(REV) / rid
+    path = directory / "decision.json"
+    if directory.is_symlink() or path.is_symlink():
+        return None, "复核目录或决定不能是符号链接"
+    dec = load_json(path, {})
+    if not isinstance(dec, dict) or dec.get("status") != "approved":
+        return None, f"找不到已 approved 的复核 {rid}"
+    if dec.get("gate", "A") != "A":
+        return None, "投卡审批要求闸门 A"
+    binding = dec.get("binding")
+    fields = ("group", "sig", "code_fp")
+    if not isinstance(binding, dict) or binding.get("gate") != "A" or not all(
+        isinstance(binding.get(k), str) and binding[k] for k in fields
+    ):
+        return None, "复核缺少闸门 A、实验组、参数或代码绑定，请重新提交绑定后的复核"
+    return binding, "ok"
+
+
+def check_review_approved(rid, expected):
+    binding, msg = review_binding(rid)
+    if binding is None:
+        return False, msg
+    if binding != expected:
+        return False, "复核绑定与本次闸门 A 实验组、参数或代码指纹不符"
     return True, "ok"
 
 
@@ -114,15 +143,14 @@ def cmd_status():
 
 
 def cmd_approve_from_review(rid):
-    ok, msg = check_review_approved(rid)
-    if not ok:
-        print("拒绝：", msg, file=sys.stderr)
+    binding, msg = review_binding(rid)
+    if binding is None or binding["code_fp"] != code_fingerprint():
+        print("拒绝：", msg if binding is None else "代码与复核时不符", file=sys.stderr)
         return 1
-    db = load_json(SIG_FILE, {"groups": {}, "sigs": {}, "code_fp": ""})
-    db["code_fp"] = code_fingerprint()
-    db["last_review"] = rid
-    db["updated"] = time.strftime("%F %T")
-    save_json(SIG_FILE, db)
+    with update_registry() as db:
+        db["code_fp"] = binding["code_fp"]
+        db["last_review"] = rid
+        db["updated"] = time.strftime("%F %T")
     print(f"已刷新已审代码指纹 code_fp={db['code_fp']}（依据 {rid}）")
     return 0
 
@@ -140,9 +168,10 @@ def cmd_add(a):
     canon, sig = normalize_args(raw_args)
     cur_fp = code_fingerprint()
 
+    expected = {"gate": "A", "group": grp, "sig": sig, "code_fp": cur_fp}
     rev_ok, rev_msg = (False, "")
     if a.review:
-        rev_ok, rev_msg = check_review_approved(a.review)
+        rev_ok, rev_msg = check_review_approved(a.review, expected)
         if not rev_ok:
             print(f"【硬门禁拦截】--review 无效：{rev_msg}", file=sys.stderr)
             return 3
@@ -174,8 +203,14 @@ def cmd_add(a):
         )
         return 3
 
-    is_known_sig = sig in db.get("sigs", {})
-    code_dirty = bool(db.get("code_fp") and db.get("code_fp") != cur_fp)
+    is_known_sig = bool(prev and prev.get("sig") == sig and prev.get("code_fp") and prev.get("review"))
+    code_dirty = bool(prev and prev.get("code_fp") != cur_fp)
+
+    if is_known_sig and not code_dirty and not a.review:
+        approved, msg = check_review_approved(prev["review"], expected)
+        if not approved:
+            print(f"【硬门禁拦截】该组原复核已失效：{msg}，请重新提交复核", file=sys.stderr)
+            return 3
 
     # 3) 体检红灯软冻结（只放行已批准签名的补种子）
     if os.path.exists(HOLD_FILE) and not is_known_sig and not rev_ok:
@@ -197,18 +232,20 @@ def cmd_add(a):
         )
         return 3
 
-    # 放行并登记批准指纹
-    if rev_ok or not db.get("code_fp"):
-        db["code_fp"] = cur_fp
-    db.setdefault("groups", {})[grp] = {"sig": sig, "canon": canon, "review": a.review or (prev or {}).get("review", ""), "at": time.strftime("%F %T")}
-    db.setdefault("sigs", {})[sig] = {"group": grp, "canon": canon, "review": a.review or "", "at": time.strftime("%F %T")}
     if a.dry:
         print(f"[dry] PASS safe_q: ssh {a.host} q add {a.name} {a.cards} {' '.join(raw_args)}")
         return 0
-    save_json(SIG_FILE, db)
+    # 无显式审批的补种复用已核实记录，不覆盖其他进程刚登记的组审批。
+    if rev_ok:
+        with update_registry() as db:
+            at = time.strftime("%F %T")
+            db["code_fp"] = cur_fp
+            db.setdefault("groups", {})[grp] = {
+                "sig": sig, "canon": canon, "code_fp": cur_fp, "review": a.review, "at": at,
+            }
+            db.setdefault("sigs", {})[sig] = {"group": grp, "canon": canon, "review": a.review, "at": at}
 
     # 实际执行远端 q add
-    import shlex
     qcmd = "/root/r0/autodl/q.sh add " + " ".join(shlex.quote(x) for x in [a.name, str(a.cards)] + raw_args)
     p = subprocess.run(["timeout", "40", "ssh", "-o", "ConnectTimeout=8", a.host, qcmd],
                        capture_output=True, text=True)
@@ -223,6 +260,8 @@ def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("status")
+    p_bind = sub.add_parser("binding")
+    p_bind.add_argument("name")
     p_ap = sub.add_parser("approve-from-review")
     p_ap.add_argument("review_id")
     p_ad = sub.add_parser("add")
@@ -232,6 +271,13 @@ def main():
     p_ad.add_argument("--review", default="")
     p_ad.add_argument("--dry", action="store_true")
     a, train_args = ap.parse_known_args()
+    if a.cmd == "binding":
+        args = train_args[1:] if train_args[:1] == ["--"] else train_args
+        binding = current_binding(a.name, args)
+        if not args or not binding["code_fp"]:
+            ap.error("需要训练参数及可读取的 r0_peng Python 源文件")
+        print(json.dumps(binding, ensure_ascii=False))
+        return 0
     if a.cmd == "add":
         a.train_args = train_args
     elif train_args:
