@@ -51,3 +51,88 @@ def test_builtin_demo_requires_plan_approval_then_writes_outbox(tmp_path):
     assert result.status == "done"
     assert all(subtask.status == "done" for subtask in result.plan.subtasks)
     assert list((core.settings.vault_dir / "abs-outbox").glob("*.md"))
+
+
+def test_tool_reservation_visible_to_concurrent_executor_and_after_restart(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    path = tmp_path / "tasks.db"
+    first_store, second_store = TaskStore(path), TaskStore(path)
+    task = make_task("检查预留状态")
+    subtask = SubTask(id="read", goal="read", tools=["info.read"], model_role="worker",
+                      success_check="非空", max_steps=1, status="waiting")
+    started, release = Event(), Event()
+    calls = []
+
+    def read():
+        calls.append("read")
+        started.set()
+        assert release.wait(timeout=5)
+        return "read complete"
+
+    first = TaskExecutor({"info.read": read}, store=first_store)
+    second = TaskExecutor({"info.read": read}, store=second_store)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        running = pool.submit(first.execute, task, subtask)
+        try:
+            assert started.wait(timeout=5)
+            pending = second.execute(task, subtask)
+            assert pending.status == "in_progress"
+        finally:
+            release.set()
+        completed = running.result(timeout=5)
+    assert completed.status == "ok" and completed.tool_call.id == pending.tool_call.id
+    first_store.close()
+    second_store.close()
+    restarted = TaskStore(path)
+    try:
+        replay = TaskExecutor({"info.read": read}, store=restarted).execute(task, subtask)
+        assert replay.status == "ok" and calls == ["read"]
+    finally:
+        restarted.close()
+
+
+def test_unfinished_reservation_prevents_replay_after_interruption(tmp_path):
+    import pytest
+
+    task = make_task("测试中断")
+    subtask = SubTask(id="write", goal="write", tools=["note.append"], model_role="worker",
+                      success_check="非空", max_steps=1, status="waiting")
+    path = tmp_path / "tasks.db"
+    store = TaskStore(path)
+
+    def interrupted():
+        raise KeyboardInterrupt()
+
+    with pytest.raises(KeyboardInterrupt):
+        TaskExecutor({"note.append": interrupted}, store=store).execute(task, subtask)
+    store.close()
+    reopened = TaskStore(path)
+    try:
+        worker = TaskExecutor({"note.append": lambda: pytest.fail("replayed")}, store=reopened)
+        assert worker.execute(task, subtask).status == "in_progress"
+    finally:
+        reopened.close()
+
+
+def test_retry_api_checks_interrupted_or_completed_writes(core):
+    from fastapi.testclient import TestClient
+    from abs_lab.api import create_app
+    from core.contracts.models import ToolCall
+
+    with TestClient(create_app(core, background=False)) as client:
+        headers = {"X-ABS-Client": "test"}
+        for outcome in ("in_progress", "ok", "failed"):
+            task = core.create_task("创建日历")
+            step = task.plan.subtasks[0]
+            core.task_store.record_tool_call(
+                ToolCall(id=f"call-{outcome}", subtask_id=step.id, tool="calendar.create",
+                         args_digest="hash", risk="medium", idempotency_key=f"key-{outcome}",
+                         outcome=outcome, ms=1), task_id=task.id)
+            core.task_store.transition(task.id, "running")
+            core.task_store.recover_interrupted()
+            before = len(core.task_store.list())
+            retry = client.post(f"/api/v1/tasks/{task.id}/retry", headers=headers)
+            assert retry.status_code == 409 and retry.json()["error"]["code"] == "TASK_RETRY_CONFLICT"
+            assert len(core.task_store.list()) == before

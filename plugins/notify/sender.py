@@ -23,7 +23,7 @@ class NotificationSender:
     """
     def __init__(self, deliver: Callable[[Notification], None] | None = None,
                  *, quiet_start: time = time(22, 0), quiet_end: time = time(8, 0)):
-        self.deliver = deliver or (lambda _item: None)
+        self.deliver = deliver
         self.quiet_start, self.quiet_end = quiet_start, quiet_end
         self._pending: list[Notification] = []
 
@@ -34,22 +34,24 @@ class NotificationSender:
         return current >= self.quiet_start or current < self.quiet_end
 
     def send(self, body: str, *, sensitive: bool = False, now: datetime | None = None) -> Notification | None:
+        if self.deliver is None:
+            return None
         item = Notification("AI 后台秘书", GENERIC if sensitive else str(body or "有一条提醒"), sensitive=sensitive)
-        if now is not None and self.in_quiet_hours(now):
+        if self.in_quiet_hours(now or datetime.now().astimezone()):
             self._pending.append(item)
             return None
         self.deliver(item)
         return item
 
     def flush(self, *, now: datetime) -> Notification | None:
-        if not self._pending or self.in_quiet_hours(now):
+        if self.deliver is None or not self._pending or self.in_quiet_hours(now):
             return None
         sensitive = any(item.sensitive for item in self._pending)
         count = len(self._pending)
         body = GENERIC if sensitive else f"你有 {count} 条待处理提醒"
         item = Notification("AI 后台秘书", body, sensitive=sensitive, count=count)
-        self._pending.clear()
         self.deliver(item)
+        self._pending.clear()
         return item
 
     @property

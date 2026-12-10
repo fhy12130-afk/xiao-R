@@ -1,7 +1,6 @@
 """用一个假的 OpenAI 兼容服务器测试模型接入：协议、回退，以及隐私——敏感内容根本不发出去。"""
 import json
-import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 
 import pytest
 
@@ -35,15 +34,13 @@ class FakeLLM(BaseHTTPRequestHandler):
 
 
 @pytest.fixture
-def llm_core(tmp_path, clock):
-    server = ThreadingHTTPServer(("127.0.0.1", 0), FakeLLM)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+def llm_core(tmp_path, clock, http_relay):
+    url = http_relay(FakeLLM)
     FakeLLM.seen = []
     MODE.update(extract="ok", answer="ok")
-    s = Settings(data_dir=tmp_path, llm_base_url=f"http://127.0.0.1:{server.server_port}",
+    s = Settings(data_dir=tmp_path, llm_base_url=url,
                  llm_api_key="test-key", llm_model="fake")
-    yield Core(s, clock)
-    server.shutdown()
+    return Core(s, clock)
 
 
 def sent_text():

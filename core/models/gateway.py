@@ -19,7 +19,6 @@ from typing import Any, Callable, Iterable, Iterator
 from ..secrets import SecretStore
 from .config import ModelConfig, RoleConfig
 
-SECRET_RE = re.compile(r"身份证|银行卡|卡号|密码|验证码|护照号|社保号|\d{11,}")
 HEALTH_RE = re.compile(r"过敏|医院|医生|复查|复诊|体检|看病|就诊|挂号|吃药|服药|手术|住院|怀孕|月经|抑郁|焦虑|血压|血糖")
 
 
@@ -156,10 +155,11 @@ class ModelGateway:
         # endpoint can receive health and secret content.
         host = (urlparse(role.base_url).hostname or "").lower()
         local_endpoint = host in {"localhost", "127.0.0.1", "::1"} or host.startswith("192.168.") or host.startswith("10.")
+        from abs_lab.privacy import contains_secret
+        if contains_secret(text):
+            return False
         if role.allow_sensitive and (role.role != "local" or local_endpoint):
             return True
-        if SECRET_RE.search(text):
-            return False
         return not HEALTH_RE.search(text)
 
     def _api_key(self, cfg: RoleConfig) -> str:
@@ -170,18 +170,7 @@ class ModelGateway:
     def _http_transport(self, cfg: RoleConfig, body: dict[str, Any]) -> tuple[int | str, dict[str, Any] | None, str]:
         if not cfg.base_url:
             return "disabled", None, "base_url not configured"
-        key = self._api_key(cfg)
-        req = urllib.request.Request(cfg.base_url.rstrip("/") + "/chat/completions", method="POST",
-                                     data=json.dumps(body).encode(), headers={"Content-Type": "application/json",
-                                     **({"Authorization": f"Bearer {key}"} if key else {})})
-        try:
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({})) if "127.0.0.1" in cfg.base_url or "localhost" in cfg.base_url else urllib.request
-            with opener.open(req, timeout=cfg.timeout_seconds) as resp:
-                return resp.status, json.loads(resp.read().decode("utf-8", "replace")), ""
-        except urllib.error.HTTPError as exc:
-            return exc.code, None, exc.read().decode("utf-8", "replace")[:500]
-        except (urllib.error.URLError, OSError, ValueError) as exc:
-            return "network", None, str(exc)[:200]
+        return make_http_transport(cfg.base_url, self._api_key(cfg))(cfg, body)
 
     @staticmethod
     def _content(data: dict[str, Any] | None) -> str | None:
@@ -291,7 +280,10 @@ def make_http_transport(base_url: str, api_key: str = ""):
                                      headers={"Content-Type": "application/json",
                                               **({"Authorization": f"Bearer {api_key}"} if api_key else {})})
         try:
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({})) if "127.0.0.1" in url or "localhost" in url else urllib.request
+            if urlparse(url).hostname in {"127.0.0.1", "localhost", "::1"}:
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            else:
+                opener = urllib.request.build_opener()
             with opener.open(req, timeout=cfg.timeout_seconds) as resp:
                 raw = resp.read().decode("utf-8", "replace")
                 return resp.status, json.loads(raw), ""

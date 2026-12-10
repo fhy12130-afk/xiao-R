@@ -13,6 +13,7 @@ secrets = []
 [[tools]]
 name = "source.poll"
 category = "info.read"
+permissions = { data_read = ["context.read"] }
 
 [config_schema]
 interval_seconds = { type = "integer", minimum = 30 }

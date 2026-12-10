@@ -34,7 +34,7 @@ def run(core, text: str) -> str | None:
             return f"没有找到 #{m.group(1)}。"
         mem = apply_text(core, mem, m.group(2).strip())
         tail = render.card_hint(1) if mem["status"] == "pending_confirm" else "已保存修改。"
-        return "已修改：\n" + render.card(mem, core.clock) + "\n" + tail
+        return "已修改：\n" + render.card(mem, core.clock, core.private) + "\n" + tail
     if not (m := EDIT_CMD.match(t)):
         return None
     verb, mem, rest = m.group(1), core.memory.get(m.group(2)), m.group(3).strip()
@@ -51,8 +51,9 @@ def run(core, text: str) -> str | None:
         if not rest:
             return f"请在后面写上新内容，例如「改内容 #{mem['handle']} 周六前把报告发给小王」。"
         mem = apply_text(core, mem, rest)
-        return f"#{mem['handle']} 已改成「{mem['title']}」。"
+        return f"#{mem['handle']} 已改成「{render.title(mem, core.private)}」。"
     sensitive = "敏感" in verb
     mem = core.memory.update(mem, sensitivity="sensitive" if sensitive else "normal")
+    sensitive = mem["sensitivity"] == "sensitive"
     note = "不再写入 Markdown 文件，默认不发给云端模型，也不会导出到日历。" if sensitive else "会写入 Markdown 镜像。"
     return f"#{mem['handle']} 已标为{'敏感' if sensitive else '一般'}：{note}"

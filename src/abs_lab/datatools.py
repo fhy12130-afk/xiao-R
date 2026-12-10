@@ -7,13 +7,18 @@ from __future__ import annotations
 
 import base64
 import json
+import re
+from itertools import count
 import sqlite3
+import zipfile
 from collections import OrderedDict
+from contextlib import closing
 from pathlib import Path
 
 from .clock import to_iso
 from .retrieval import search as rank
 from .textutil import normalize
+from .vault import OUTBOX_MARKER, UnmanagedFileError, file_in_folder, regular_open, remove_file
 
 _ORDER = {"active": 0, "pending_confirm": 1, "paused": 2, "done": 3, "dismissed": 4}
 
@@ -53,12 +58,21 @@ def export_all(core, params: dict | None = None) -> dict:
             "warning": "这个文件包含你的全部记忆，包括敏感内容，请妥善保管。",
             "tables": table_data}
     data.update(table_data)
-    data["vault"] = _export_vault(core.settings.vault_dir)
+    data["vault"] = _export_vault(core)
     # 明确列出镜像文件，便于导入器和端到端测试无需理解 vault 对象。
     data["vault_files"] = data["vault"]["files"]
     core.settings.export_dir.mkdir(parents=True, exist_ok=True)
-    path = core.settings.export_dir / f"abs-export-{core.clock.now():%Y%m%d-%H%M%S}.json"
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    stem = f"abs-export-{core.clock.now():%Y%m%d-%H%M%S}"
+    for sequence in count():
+        suffix = f"-{sequence}" if sequence else ""
+        path = core.settings.export_dir / f"{stem}{suffix}.json"
+        try:
+            with file_in_folder(core.settings.data_dir, path) as (name, location):
+                with regular_open(name, "x", location) as stream:
+                    json.dump(data, stream, ensure_ascii=False, indent=2)
+            break
+        except FileExistsError:
+            continue
     return {"path": str(path), "memories": len(data.get("memories", [])),
             "tables": {name: len(rows) for name, rows in table_data.items()},
             "vault_files": len(data["vault_files"])}
@@ -73,9 +87,7 @@ def delete_all(core, params: dict | None = None) -> dict:
     计数记录。最后截断 WAL 并清理镜像/导出目录，防止已删正文从文件或 WAL
     残留中重新出现。
     """
-    mems = core.store.all("SELECT * FROM memories") if "memories" in _user_tables(core) else []
-    for mem in mems:
-        core.memory.vault.remove(mem)
+    _purge_tree(core)
 
     tables = _user_tables(core)
     preserved = {"audit_log", "schema_migrations"}
@@ -110,9 +122,8 @@ def delete_all(core, params: dict | None = None) -> dict:
         core.store.conn.execute("PRAGMA foreign_keys=ON")
 
     core.store.audit(to_iso(core.clock.now()), "data.deleted_all", None, **counts)
-    _purge_tree(core.settings.vault_dir)
     _checkpoint_and_vacuum(core.store.conn)
-    _purge_data_files(core.settings.data_dir, core.settings.db_path)
+    _purge_data_files(core.settings)
     return counts
 
 
@@ -131,15 +142,52 @@ def _user_tables(core) -> list[str]:
     return [str(row[0]) for row in rows if str(row[0]) not in _INTERNAL_TABLES]
 
 
-def _export_vault(root: Path) -> dict:
-    files: list[dict] = []
-    if root.exists():
-        for path in sorted(p for p in root.rglob("*") if p.is_file()):
-            rel = str(path.relative_to(root))
+_OUTBOX_NAME = re.compile(r"\d{8}-\d{6}-\d{6}\.md")
+
+
+def _managed_vault_files(core):
+    root = core.settings.vault_dir
+    for mem in core.store.all("SELECT * FROM memories WHERE vault_hash IS NOT NULL"):
+        yield core.memory.vault.path_for(mem)
+
+    outbox = root / "abs-outbox"
+    if root.is_symlink() or outbox.is_symlink() or not outbox.is_dir():
+        return
+    # Older outbox notes have no marker. Only claim ones recorded as task outputs.
+    recorded = set()
+    if "tasks" in _user_tables(core):
+        for task in core.store.all("SELECT report FROM tasks WHERE report IS NOT NULL"):
             try:
-                files.append({"path": rel, "content": path.read_text(encoding="utf-8")})
-            except UnicodeDecodeError:
-                files.append({"path": rel, "encoding": "base64", "content": base64.b64encode(path.read_bytes()).decode("ascii")})
+                report = json.loads(task["report"])
+            except (ValueError, TypeError):
+                continue
+            if isinstance(report, dict):
+                recorded.update(report.get("sources", []))
+    for path in sorted(outbox.iterdir()):
+        if not _OUTBOX_NAME.fullmatch(path.name) or path.is_symlink() or not path.is_file():
+            continue
+        if str(path) not in recorded:
+            try:
+                with file_in_folder(root, path) as (name, location):
+                    with regular_open(name, "r", location) as stream:
+                        if stream.readline(len(OUTBOX_MARKER) + 2).rstrip() != OUTBOX_MARKER:
+                            continue
+            except (OSError, UnicodeError):
+                continue
+        yield path
+
+
+def _export_vault(core) -> dict:
+    root = core.settings.vault_dir
+    files = []
+    for path in sorted(_managed_vault_files(core)):
+        try:
+            with file_in_folder(root, path) as (name, location):
+                with regular_open(name, "r", location) as stream:
+                    content = stream.read()
+        except (OSError, UnicodeError):
+            continue
+        files.append({"path": str(path.relative_to(root)), "content": content})
     return {"root": str(root), "files": files}
 
 
@@ -154,47 +202,67 @@ def _json_safe(value):
     return value
 
 
-def _purge_tree(root: Path) -> None:
-    if not root.exists():
+def _purge_tree(core) -> None:
+    # Resolve ownership while the database still has its memory and task records.
+    for path in _managed_vault_files(core):
+        remove_file(core.settings.vault_dir, path)
+
+
+def _purge_data_files(settings) -> None:
+    """Clean application exports and pre-restore snapshots in a shared data dir."""
+    data_dir, export_dir = settings.data_dir, settings.export_dir
+    if data_dir.is_symlink():
         return
-    for path in sorted(root.rglob("*"), reverse=True):
-        try:
-            if path.is_symlink() or path.is_file():
-                path.unlink(missing_ok=True)
-            elif path.is_dir():
-                path.rmdir()
-        except OSError:
-            continue
-    root.mkdir(parents=True, exist_ok=True)
-
-
-def _purge_data_files(data_dir: Path, db_path: Path) -> None:
-    """Remove leftover files in the data dir (exports, mirrors, stray dumps).
-
-    Kept on purpose:
-    - the database and its live ``-wal`` / ``-shm`` / ``-journal`` files.  They
-      belong to the open connection; unlinking them made every write after a
-      clear vanish on the next restart.
-    - ``config.env`` and its secret-name index: configuration, not personal
-      data, and the confirmation dialog never says it will be deleted.
-    """
-    if not data_dir.exists():
-        return
-    from .config import config_file
-    db_resolved = db_path.resolve()
-    keep = {db_resolved} | {db_resolved.with_name(db_resolved.name + suffix)
-                            for suffix in ("-wal", "-shm", "-journal")}
-    cfg = config_file().resolve()
-    keep |= {cfg, cfg.with_suffix(cfg.suffix + ".names")}
-    for path in sorted(data_dir.rglob("*"), reverse=True):
-        if path == data_dir or path.resolve() in keep:
+    snapshot_name = re.compile(re.escape(settings.db_path.name) + r"\.pre-restore-[0-9a-f]{32}\.sqlite3")
+    for path in data_dir.glob(f"{settings.db_path.name}.pre-restore-*.sqlite3"):
+        if not snapshot_name.fullmatch(path.name) or path.is_symlink() or not path.is_file():
             continue
         try:
-            if path.is_symlink() or path.is_file():
+            uri = path.absolute().as_uri() + "?mode=ro&immutable=1"
+            with closing(sqlite3.connect(uri, uri=True)) as db:
+                tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if {"memories", "context_items", "settings", "audit_log"} <= tables and path.stat().st_nlink == 1:
                 path.unlink(missing_ok=True)
-            elif path.is_dir():
-                path.rmdir()
-        except OSError:
+        except sqlite3.DatabaseError:
+            continue
+    for path in data_dir.glob(f"{settings.db_path.name}.pre-restore-*.zip"):
+        if (not snapshot_name.fullmatch(path.with_suffix(".sqlite3").name) or path.is_symlink()
+                or not path.is_file() or path.stat().st_nlink != 1):
+            continue
+        from core.migrations import RAW_SNAPSHOT_COMMENT
+        try:
+            with zipfile.ZipFile(path) as raw:
+                owned = raw.comment == RAW_SNAPSHOT_COMMENT and settings.db_path.name in raw.namelist()
+            if owned:
+                path.unlink()
+        except zipfile.BadZipFile:
+            continue
+    if export_dir.is_symlink() or not export_dir.is_dir():
+        return
+    for path in export_dir.iterdir():
+        if re.fullmatch(r"abs-export-\d{8}-\d{6}(?:-\d+)?\.json", path.name):
+            signature = None
+        elif re.fullmatch(r"abs-\d{8}-\d{6}\.ics", path.name):
+            signature = "BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:-//abs-lab//"
+        else:
+            continue
+        if path.is_symlink() or not path.is_file():
+            continue
+        try:
+            with file_in_folder(data_dir, path) as (name, location):
+                with regular_open(name, "r", location) as stream:
+                    if signature:
+                        owned = stream.read(len(signature)) == signature
+                    else:
+                        # Older JSON exports carry this same ordered header.
+                        head = stream.read(512)
+                        owned = (head.startswith('{\n  "exported_at":')
+                                 and '"schema_version":' in head
+                                 and '"warning": "这个文件包含你的全部记忆' in head
+                                 and '"tables": {' in head)
+            if owned:
+                remove_file(data_dir, path)
+        except (FileNotFoundError, UnmanagedFileError, UnicodeError):
             continue
 
 

@@ -7,6 +7,7 @@ from fastapi import FastAPI
 from pydantic import BaseModel
 
 from . import commands, datatools, edits
+from .privacy import HIDDEN_TEXT as _REDACTED_TEXT, channel_memory
 
 
 class MessageIn(BaseModel):
@@ -26,31 +27,8 @@ class FeedbackIn(BaseModel):
     minutes: int = 60
 
 
-_REDACTED_TITLE = "敏感内容，已隐藏"
-_REDACTED_TEXT = "有一条敏感内容，请到私密通道查看"
-
-
 def public_memory(core, memory: dict | None) -> dict | None:
-    """Return the memory fields safe for the current channel.
-
-    The browser used to hide these values after receiving them, which still
-    exposed sensitive title/content/source text to any script or proxy that
-    could read the API response.  Redaction belongs at this boundary.  Keep
-    identifiers and non-content metadata so the user can still act on the
-    memory (for example, confirm or delete it) without revealing its body.
-    """
-    if memory is None:
-        return None
-    row = dict(memory)
-    if row.get("sensitivity") == "sensitive" and not core.private:
-        row["title"] = _REDACTED_TITLE
-        row["content"] = None
-        row["obj"] = None
-        row["counterpart"] = None
-        row["source_text"] = None
-        row["reason"] = None
-        row["redacted"] = True
-    return row
+    return channel_memory(memory, core.private) if memory is not None else None
 
 
 def public_memories(core, memories: list[dict]) -> list[dict]:
@@ -62,7 +40,7 @@ def redact_text(core, text: str, memories: list[dict] | None = None) -> str:
     if core.private or not text:
         return text
     for memory in memories or []:
-        if memory.get("sensitivity") != "sensitive":
+        if not memory or memory.get("sensitivity") != "sensitive":
             continue
         for key in ("title", "content", "obj", "counterpart"):
             value = memory.get(key)
@@ -106,7 +84,13 @@ def register(app: FastAPI, core, ok, err, locked) -> None:
         for row in rows:
             row = dict(row)
             ctx = core.store.one("SELECT content FROM context_items WHERE id = ?", (row["source_context_id"],))
-            row["source_text"] = ctx["content"] if ctx else None
+            source = ctx["content"] if ctx else None
+            if not core.private:
+                # A context can span several candidates, even after a sensitive
+                # sibling is rejected. Quote only this memory's verified span.
+                span = row["content"]
+                source = span if source and span in source else None
+            row["source_text"] = source
             out.append(public_memory(core, row))
         return out
 

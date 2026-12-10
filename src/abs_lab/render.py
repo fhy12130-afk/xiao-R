@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from .clock import Clock, fmt_local, from_iso
+from .privacy import HIDDEN_TITLE
 from .patterns import CATEGORY_LABEL, RECURRENCE_LABEL
 
 
@@ -14,7 +15,13 @@ def due_text(mem: dict, clock: Clock) -> str:
     return when
 
 
-def card(mem: dict, clock: Clock) -> str:
+def title(mem: dict, private: bool) -> str:
+    return mem["title"] if private or mem["sensitivity"] == "normal" else HIDDEN_TITLE
+
+
+def card(mem: dict, clock: Clock, private: bool = True) -> str:
+    if not private and mem["sensitivity"] == "sensitive":
+        return f"  #{mem['handle']} {HIDDEN_TITLE}"
     lines = [f"  #{mem['handle']} {mem['title']}",
              f"    类型：{CATEGORY_LABEL.get(mem['category'], mem['category'])}"]
     if mem.get("counterpart"):
@@ -35,8 +42,7 @@ def card_hint(count: int) -> str:
 
 
 def line(mem: dict, clock: Clock, private: bool = True) -> str:
-    title = mem["title"] if private or mem["sensitivity"] == "normal" else "（敏感，内容已隐藏）"
-    parts = [f"#{mem['handle']}", f"[{CATEGORY_LABEL.get(mem['category'], mem['category'])}]", title]
+    parts = [f"#{mem['handle']}", f"[{CATEGORY_LABEL.get(mem['category'], mem['category'])}]", title(mem, private)]
     if mem.get("due_at"):
         parts.append(f"· {due_text(mem, clock)}")
         due = from_iso(mem["due_at"])

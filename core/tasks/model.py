@@ -92,7 +92,7 @@ class ToolSpec:
 
 @dataclass(frozen=True)
 class ExecutionResult:
-    status: Literal["ok", "denied", "failed"]
+    status: Literal["ok", "denied", "failed", "in_progress"]
     summary: str
     sources: tuple[str, ...] = ()
     approval_id: str | None = None

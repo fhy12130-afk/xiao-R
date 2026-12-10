@@ -111,7 +111,17 @@ async function poll() {
 async function waitForCore() {
   const text = document.getElementById("boot-text");
   for (let i = 0; i < 60; i++) {
-    try { await loadSettings(); return true; } catch { /* Core 还在启动 */ }
+    try {
+      if (globalThis.__ABS_DESKTOP__) {
+        const res = await fetch(globalThis.__ABS_API_ORIGIN__ + "/api/health", {
+          credentials: "omit", redirect: "error", cache: "no-store", signal: AbortSignal.timeout(1500),
+        });
+        const health = res.ok && await res.json();
+        if (health.service !== "abs-lab-core" || health.status !== "ok") return false;
+      }
+      await loadSettings();
+      return true;
+    } catch { /* Core 还在启动 */ }
     if (i === 6) text.textContent = "第一次启动会慢一些，正在准备本机数据……";
     await new Promise((r) => setTimeout(r, 500));
   }

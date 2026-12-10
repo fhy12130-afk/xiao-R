@@ -12,6 +12,7 @@ from typing import Any
 
 from .clock import Clock, to_iso
 from .extractor import Candidate
+from .privacy import ambiguous_source, is_sensitive_item, memory_has_secret
 from .storage import Store, new_id
 from .vault import Vault
 
@@ -22,6 +23,34 @@ REDACTED = "[已删除]"
 class MemoryService:
     def __init__(self, store: Store, vault: Vault, clock: Clock, events=None):
         self.store, self.vault, self.clock, self.events = store, vault, clock, events
+        self.store.execute("CREATE INDEX IF NOT EXISTS idx_mem_source ON memories(source_context_id)")
+        # Remove mirrors written by releases that classified secrets as normal.
+        if self.store.get_setting("secret_memory_upgrade_v1") != "done":
+            for mem in self.store.all("SELECT * FROM memories WHERE sensitivity='normal'"):
+                if memory_has_secret(mem):
+                    self.vault.remove(mem)
+                    self.store.execute("UPDATE memories SET sensitivity='sensitive', vault_hash=NULL WHERE id=?",
+                                       (mem["id"],))
+            mixed = self.store.all("SELECT source_context_id FROM memories GROUP BY source_context_id "
+                                   "HAVING COUNT(DISTINCT sensitivity) > 1")
+            for row in mixed:
+                self.protect_mixed_source(row["source_context_id"])
+            self.store.set_setting("secret_memory_upgrade_v1", "done")
+
+    def protect_mixed_source(self, context_id: str, *, archived_span: str | None = None) -> None:
+        rows = self.store.all("SELECT id,content,sensitivity FROM memories WHERE source_context_id=?", (context_id,))
+        normal = [r for r in rows if r["sensitivity"] == "normal"]
+        protected = [r["content"] for r in rows if r["sensitivity"] == "sensitive"]
+        if archived_span:
+            protected.append(archived_span)
+        if not normal or not protected:
+            return
+        source = self.store.one("SELECT content FROM context_items WHERE id=?", (context_id,))
+        if ambiguous_source(source["content"] if source else "", [r["content"] for r in normal], protected):
+            for row in normal:
+                self.vault.remove(self.get(row["id"]))
+                self.store.execute("UPDATE memories SET sensitivity='sensitive', vault_hash=NULL WHERE id=?",
+                                   (row["id"],))
 
     def _changed(self, mem_id: str, action: str, *, sensitive: bool = False, status: str | None = None) -> None:
         if not self.events:
@@ -59,9 +88,11 @@ class MemoryService:
             "INSERT INTO memories(id, kind, category, title, content, obj, domains, sensitivity, status, "
             "counterpart, direction, due_at, due_has_time, recurrence, source_context_id, confidence, "
             "created_at, updated_at, confirmed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (mid, c.kind, c.category, c.title, c.content, c.obj, json.dumps(c.domains), c.sensitivity,
+            (mid, c.kind, c.category, c.title, c.content, c.obj, json.dumps(c.domains),
+             "sensitive" if memory_has_secret(vars(c)) else c.sensitivity,
              status, c.counterpart, c.direction, to_iso(c.due), int(c.due_has_time), c.recurrence,
              context_id, c.confidence, now, now, now if active else None))
+        self.protect_mixed_source(context_id)
         mem = self.mirror(self.get(mid))
         self.store.audit(now, "memory.created", mid, status=status, kind=c.kind,
                          category=c.category, explicit=c.explicit)
@@ -123,10 +154,23 @@ class MemoryService:
         fields = {k: v for k, v in fields.items() if k in _EDITABLE}
         if not fields:
             return self.get(mem["id"])
-        sets = ", ".join(f"{k} = ?" for k in fields)  # 列名来自上面的白名单，不是用户输入
-        self.store.execute(f"UPDATE memories SET {sets}, updated_at = ? WHERE id = ?",
-                           (*fields.values(), self._now(), mem["id"]))
-        mem = self.mirror(self.get(mem["id"]))
+        with self.store.lock:
+            current = self.get(mem["id"])
+            if current is None:
+                raise ValueError("记忆不存在")
+            updated = {**current, **fields}
+            reclassify = "content" in fields or "title" in fields
+            if memory_has_secret(updated) or (reclassify and any(
+                is_sensitive_item(updated["category"], str(updated[key])) for key in ("content", "title")
+            )):
+                fields["sensitivity"] = "sensitive"
+            elif fields.get("sensitivity", "normal") not in ("normal", "sensitive"):
+                raise ValueError("sensitivity 只能是 normal 或 sensitive")
+            sets = ", ".join(f"{k} = ?" for k in fields)  # 列名来自上面的白名单
+            self.store.execute(f"UPDATE memories SET {sets}, updated_at = ? WHERE id = ?",
+                               (*fields.values(), self._now(), mem["id"]))
+            self.protect_mixed_source(current["source_context_id"])
+            mem = self.mirror(self.get(mem["id"]))
         self.store.audit(self._now(), "memory.updated", mem["id"], fields=sorted(fields))
         self._changed(mem["id"], "updated", sensitive=mem.get("sensitivity") == "sensitive", status=mem.get("status"))
         return mem

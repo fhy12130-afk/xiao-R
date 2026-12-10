@@ -38,7 +38,7 @@ def resolve(core, text: str) -> str | None:
         for mem in batch:
             mem = core.memory.confirm(mem)
             reminder = core.scheduler.plan(mem)
-            notes.append(core.say("confirmed", title=mem["title"], handle=str(mem["handle"]),
+            notes.append(core.say("confirmed", title=render.title(mem, core.private), handle=str(mem["handle"]),
                                   extra=render.reminder_note(reminder, core.clock)))
         return "\n".join(notes)
     if NO.match(t):
@@ -56,4 +56,4 @@ def resolve(core, text: str) -> str | None:
         mem = core.memory.update(mem, **fields)
     else:
         mem = core.memory.update(mem, sensitivity="sensitive" if SENS.match(t).group(1) == "敏感" else "normal")
-    return "已修改，请再确认一次：\n" + render.card(mem, core.clock) + "\n" + render.card_hint(1)
+    return "已修改，请再确认一次：\n" + render.card(mem, core.clock, core.private) + "\n" + render.card_hint(1)

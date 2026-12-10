@@ -8,7 +8,12 @@ const desktop = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const source = resolve(desktop, "../src/abs_lab/web");
 const output = resolve(desktop, "dist");
 const staticOutput = join(output, "static");
-const apiOrigin = process.env.ABS_DESKTOP_API_ORIGIN || "http://127.0.0.1:8765";
+const endpoint = new URL(process.env.ABS_DESKTOP_API_ORIGIN || `http://127.0.0.1:${process.env.ABS_CORE_PORT || "8765"}`);
+if (!["http:", "https:"].includes(endpoint.protocol) || !["127.0.0.1", "localhost", "[::1]"].includes(endpoint.hostname) ||
+    endpoint.username || endpoint.password || endpoint.pathname !== "/" || endpoint.search || endpoint.hash) {
+  throw new Error("桌面 Core 地址必须是无凭据的本机 HTTP(S) origin");
+}
+const apiOrigin = endpoint.origin;
 const MARKER = "<!-- desktop-runtime -->";
 
 await rm(output, { recursive: true, force: true });

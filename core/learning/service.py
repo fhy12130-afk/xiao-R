@@ -262,6 +262,7 @@ class LearningService:
                                     last_seen=proposal["last_seen"])
             approval = approvals.create(
                 kind="profile", title="新的画像建议", detail=proposal["statement"], risk="low",
+                sensitivity="sensitive" if proposal.get("sensitive") else "normal",
                 reason="根据最近行为的结构化统计提出，确认后才会影响秘书行为。",
                 evidence_ids=proposal["evidence_ids"], reversible=True, payload_ref=proposal["id"],
                 presentation="inbox", idempotency_key=f"profile:{proposal['id']}:{len(rejections)}"

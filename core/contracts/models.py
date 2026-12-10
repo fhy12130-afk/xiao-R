@@ -298,7 +298,7 @@ class ToolCall(ContractModel):
     risk: str
     approval_id: Optional[str] = None
     idempotency_key: str
-    outcome: Literal["ok", "denied", "failed"]
+    outcome: Literal["ok", "denied", "failed", "in_progress"]
     ms: float = Field(ge=0.0)
 
 
@@ -364,6 +364,7 @@ class PluginPermissions(ContractModel):
 class PluginTool(ContractModel):
     name: str
     category: str
+    permissions: Optional[PluginPermissions] = None
 
 
 class PluginManifest(ContractModel):

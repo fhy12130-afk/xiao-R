@@ -36,7 +36,7 @@ def run_slash(core, t: str) -> str:
         return lines(core.memory.list(("active", "paused"))) or "还没有记忆。"
     if cmd in ("待确认", "pending"):
         mems = core.memory.pending()
-        return ("\n".join(render.card(m, core.clock) for m in mems) + "\n" + render.card_hint(len(mems))
+        return ("\n".join(render.card(m, core.clock, core.private) for m in mems) + "\n" + render.card_hint(len(mems))
                 if mems else "没有等待确认的内容。")
     if cmd in ("提醒", "reminders"):
         out = []
@@ -51,8 +51,11 @@ def run_slash(core, t: str) -> str:
         return lines(datatools.search(core, arg)) or f"没有找到和「{arg}」有关的记忆。"
     if cmd in ("人物", "people"):
         groups = datatools.people(core)
+        if not core.private:
+            groups = [{**g, "memories": [m for m in g["memories"] if m["sensitivity"] == "normal"]}
+                      for g in groups]
         return "\n".join(f"{g['name']}：" + "；".join(f"#{m['handle']} {m['title']}" for m in g["memories"])
-                         for g in groups) or "还没有记下和别人有关的事。"
+                         for g in groups if g["memories"]) or "还没有记下和别人有关的事。"
     if cmd in ("简报", "brief"):
         return insights.brief_text(core)
     if cmd in ("统计", "stats"):

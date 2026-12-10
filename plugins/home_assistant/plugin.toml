@@ -13,6 +13,7 @@ secrets = ["home_assistant.long_lived_token"]
 [[tools]]
 name = "entity.list"
 category = "info.read"
+permissions = { data_read = ["devices.read"], network = ["homeassistant.local"], secrets = ["home_assistant.long_lived_token"] }
 
 [[tools]]
 name = "entity.action"

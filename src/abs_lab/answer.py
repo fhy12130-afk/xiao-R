@@ -6,7 +6,7 @@ import re
 from . import render
 from .clock import to_iso
 from .patterns import find_counterpart
-from .privacy import cloud_ok
+from .privacy import cloud_ok, shareable_memory
 from .retrieval import asked_object, search
 
 # 问的是用户自己的事（答应、约定、过敏、生日……）却没找到记忆时，不交给模型泛泛回答：
@@ -33,9 +33,12 @@ def answer(core, question: str):
             if reply:
                 return Turn("（这个问题和你的记录无关，以下是一般性的回答）" + reply.strip())
         return Turn(core.say("no_answer"))
+    if not core.private:
+        hits = [(m, score, why if m["sensitivity"] == "normal" else []) for m, score, why in hits]
     sources = [{"memory_id": m["id"], "handle": m["handle"], "score": s, "why": w,
                 "source_context_id": m["source_context_id"]} for m, s, w in hits]
-    shareable = [m for m, _, _ in hits if m["sensitivity"] == "normal" or core.share_sensitive]
+    allow_sensitive = core.share_sensitive_memories
+    shareable = [m for m, _, _ in hits if shareable_memory(m, allow_sensitive)]
     text = None
     if core.llm and shareable and cloud_ok(question, core.share_sensitive):
         text = core.llm.answer(question, shareable)

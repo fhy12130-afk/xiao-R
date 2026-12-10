@@ -1,8 +1,7 @@
 """模型接入的健壮性。假服务器按脚本返回，模拟真实中转上遇到过的情况：
 Claude 把 JSON 包在 ```json 里、模型自造类别、429 限流、不接受 temperature 参数。"""
 import json
-import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 
 import pytest
 
@@ -36,14 +35,12 @@ class Relay(BaseHTTPRequestHandler):
 
 
 @pytest.fixture
-def relay_core(tmp_path, clock):
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Relay)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+def relay_core(tmp_path, clock, http_relay):
+    url = http_relay(Relay)
     Relay.seen = []
-    s = Settings(data_dir=tmp_path, llm_base_url=f"http://127.0.0.1:{server.server_port}",
+    s = Settings(data_dir=tmp_path, llm_base_url=url,
                  llm_api_key="test-token", llm_model="fake")
-    yield Core(s, clock)
-    server.shutdown()
+    return Core(s, clock)
 
 
 def calls(core):

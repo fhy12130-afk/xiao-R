@@ -205,7 +205,7 @@ def create_app(core: Core | None = None, background: bool = True) -> FastAPI:
                                "sources": [], "reminders": [], "task": task_data}
                     approvals = getattr(core, "approvals", None)
                     if approvals and isinstance(task_data, dict):
-                        payload["approval"] = next((item for item in approvals.list("pending")
+                        payload["approval"] = next((routes_system._public_approval(core, item) for item in approvals.list("pending")
                                                     if item.get("payload_ref") == task_data.get("id")), None)
                 else:
                     turn = core.handle_message(text)
@@ -220,12 +220,18 @@ def create_app(core: Core | None = None, background: bool = True) -> FastAPI:
 
     @app.middleware("http")
     async def guard(request: Request, call_next):
+        if request.url.path == "/api/health" and request.method == "GET":
+            return await call_next(request)
         if request.url.path.startswith("/api/"):
             if token and request.headers.get("authorization") != f"Bearer {token}":
                 return err("UNAUTHORIZED", "缺少或错误的令牌。", 401)
             if request.method not in ("GET", "OPTIONS") and not request.headers.get("x-abs-client"):
                 return err("MISSING_CLIENT_HEADER", "写操作需要请求头 X-ABS-Client。", 403)
         return await call_next(request)
+
+    @app.get("/api/health")
+    def desktop_probe():
+        return {"service": "abs-lab-core", "status": "ok"}
 
     routes_memory.register(app, core, ok, err, locked)
     routes_system.register(app, core, ok, err, locked, outbox)

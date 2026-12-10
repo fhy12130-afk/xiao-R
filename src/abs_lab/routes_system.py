@@ -5,12 +5,13 @@ from typing import Literal, Optional
 import os
 
 from fastapi import FastAPI, Request
-from pydantic import BaseModel, ConfigDict, Field, StrictBool
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
 
 from . import __version__, commands, insights, persona, render
 from .config import config_file
+from .privacy import HIDDEN_TEXT, HIDDEN_TITLE, contains_secret
 from .policy import RISK
-from .routes_memory import _REDACTED_TEXT, redact_text
+from .routes_memory import redact_text
 from .schema import ActionRequest, ContextItem
 
 
@@ -55,7 +56,12 @@ class PluginInstall(BaseModel):
 
 
 class PluginGrant(BaseModel):
-    granted: dict = Field(default_factory=dict)
+    granted: dict[str, list[str]] | None = None
+
+    @field_validator("granted", mode="before")
+    @classmethod
+    def normalize_empty_list(cls, value):
+        return {} if value == [] else value
 
 
 class ProfileCreate(BaseModel):
@@ -185,16 +191,27 @@ def _approval_message(core, row: dict, decision: str) -> str:
 
 
 def _public_approval(core, row: dict) -> dict:
-    """Redact save cards whose memory body is sensitive on this channel."""
     result = dict(row)
-    if result.get("kind") == "save":
-        mem = core.memory.get(result.get("payload_ref"))
-        if mem and mem.get("sensitivity") == "sensitive" and not core.private:
-            result["title"] = "敏感内容，已隐藏"
-            result["detail"] = _REDACTED_TEXT
-            result["reason"] = _REDACTED_TEXT
-            result["redacted"] = True
+    sensitive = result.pop("sensitivity", None) == "sensitive"
+    if not core.private and sensitive:
+        result.update(title=HIDDEN_TITLE, detail=HIDDEN_TEXT, reason=HIDDEN_TEXT, redacted=True)
     return result
+
+
+def _public_trait(core, trait):
+    row = _public(trait)
+    if not isinstance(row, dict) or core.private:
+        return row
+    sensitive = row.get("sensitive") or contains_secret(row.get("key"), row.get("value"), row.get("statement"))
+    if str(row.get("id", "")).startswith("profile_memory_"):
+        # The legacy preference migration copied the memory's body and label
+        # once. Respect a later reclassification or deletion of that source.
+        mem = core.memory.get(row["id"].removeprefix("profile_memory_"))
+        sensitive = sensitive or mem is None or mem["sensitivity"] == "sensitive"
+    if sensitive:
+        row.update(domain="other", key="", value=None, statement=HIDDEN_TEXT, evidence_ids=[], applies_to=[],
+                   origin=None, redacted=True)
+    return row
 
 
 def register(app: FastAPI, core, ok, err, locked, outbox) -> None:
@@ -296,24 +313,18 @@ def register(app: FastAPI, core, ok, err, locked, outbox) -> None:
         engine = _task_engine(core)
         if not engine:
             return err("TASKS_UNAVAILABLE", "任务执行引擎不可用。", 503)
+        from core.tasks.engine import TaskRetryConflict
         try:
-            old = _engine_call(engine, ("get", "get_task"), task_id)
-            creator = getattr(core, "create_task", None)
-            status = old.get("status") if isinstance(old, dict) else getattr(old, "status", None)
-            if old is not None and status == "failed" and callable(creator):
-                # Retry through Core so the new attempt gets its plan card;
-                # engine.retry alone created a task nobody could approve.
-                request = old.get("request") if isinstance(old, dict) else old.request
-                context = (old.get("context_id") if isinstance(old, dict) else old.context_id) or "ctx_unknown"
-                row = creator(request, context_id=context)
-            else:
-                row = _engine_call(engine, ("retry", "retry_task"), task_id)
+            retry = getattr(core, "retry_task", None)
+            row = retry(task_id) if retry else _engine_call(engine, ("retry", "retry_task"), task_id)
             payload = {"task": _public(row)}
             approvals = getattr(core, "approvals", None)
             if approvals and isinstance(payload["task"], dict):
                 payload["approval"] = next((_public_approval(core, a) for a in approvals.list("pending")
                                              if a.get("payload_ref") == payload["task"].get("id")), None)
             return ok(payload)
+        except TaskRetryConflict as exc:
+            return err("TASK_RETRY_CONFLICT", str(exc), 409)
         except KeyError as exc:
             return err("TASK_NOT_FOUND", str(exc), 404)
         except (AttributeError, ValueError) as exc:
@@ -336,7 +347,8 @@ def register(app: FastAPI, core, ok, err, locked, outbox) -> None:
                 rows = [row for row in rows
                         if (not status or row.get("status") == status)
                         and (not domain or row.get("domain") == domain)]
-            return ok({"items": rows, "learning_paused": bool(_learning_paused(service, core))})
+            return ok({"items": [_public_trait(core, row) for row in rows],
+                       "learning_paused": bool(_learning_paused(service, core))})
         except (AttributeError, TypeError, ValueError) as exc:
             return err("PROFILE_LIST_FAILED", str(exc), 422)
 
@@ -350,7 +362,7 @@ def register(app: FastAPI, core, ok, err, locked, outbox) -> None:
         try:
             payload = body.model_dump(exclude_none=True)
             trait = _learning_call(service, ("create", "create_trait"), **payload)
-            return ok({"trait": _public(trait)})
+            return ok({"trait": _public_trait(core, trait)})
         except (AttributeError, TypeError, ValueError) as exc:
             return err("PROFILE_CREATE_FAILED", str(exc), 422)
 
@@ -368,7 +380,7 @@ def register(app: FastAPI, core, ok, err, locked, outbox) -> None:
             trait = _learning_call(service, ("update", "update_trait"), trait_id, **fields)
             if trait is None:
                 return err("PROFILE_NOT_FOUND", "画像不存在。", 404)
-            return ok({"trait": _public(trait)})
+            return ok({"trait": _public_trait(core, trait)})
         except KeyError as exc:
             return err("PROFILE_NOT_FOUND", str(exc), 404)
         except (AttributeError, TypeError, ValueError) as exc:
@@ -385,7 +397,7 @@ def register(app: FastAPI, core, ok, err, locked, outbox) -> None:
             trait = _learning_call(service, ("pause", "pause_trait"), trait_id)
             if trait is None:
                 return err("PROFILE_NOT_FOUND", "画像不存在。", 404)
-            return ok({"trait": _public(trait)})
+            return ok({"trait": _public_trait(core, trait)})
         except KeyError as exc:
             return err("PROFILE_NOT_FOUND", str(exc), 404)
         except (AttributeError, TypeError, ValueError) as exc:
@@ -402,7 +414,7 @@ def register(app: FastAPI, core, ok, err, locked, outbox) -> None:
             result = _learning_call(service, ("delete", "delete_trait", "remove"), trait_id)
             if result is None or result is False:
                 return err("PROFILE_NOT_FOUND", "画像不存在。", 404)
-            return ok({"deleted": True, "trait": _public(result)})
+            return ok({"deleted": True, "trait": _public_trait(core, result)})
         except KeyError as exc:
             return err("PROFILE_NOT_FOUND", str(exc), 404)
         except (AttributeError, TypeError, ValueError) as exc:
@@ -416,7 +428,11 @@ def register(app: FastAPI, core, ok, err, locked, outbox) -> None:
             return err("LEARNING_UNAVAILABLE", "学习与用户画像服务不可用。", 503)
         try:
             exported = _learning_call(service, ("export", "export_traits", "export_profile"))
-            return ok(_public(exported))
+            data = _public(exported)
+            if isinstance(data, list):
+                return ok([_public_trait(core, trait) for trait in data])
+            data["traits"] = [_public_trait(core, trait) for trait in data["traits"]]
+            return ok(data)
         except (AttributeError, TypeError, ValueError) as exc:
             return err("PROFILE_EXPORT_FAILED", str(exc), 422)
 
@@ -502,7 +518,7 @@ def register(app: FastAPI, core, ok, err, locked, outbox) -> None:
             return err("PLUGIN_NOT_FOUND", "插件不存在。", 404)
         manifest = host._plugins[plugin_id].manifest
         try:
-            grant = core.grants.grant(manifest, body.granted or None)
+            grant = core.grants.grant(manifest, body.granted)
             return ok({"grant": grant})
         except Exception as exc:
             return err("PLUGIN_GRANT_FAILED", str(exc), 422)
@@ -558,6 +574,10 @@ def register(app: FastAPI, core, ok, err, locked, outbox) -> None:
     @locked
     def surface():
         items = outbox.drain() + core.tick()
+        if not core.private:
+            for item in items:
+                if item.get("sensitive"):
+                    item.update(body=HIDDEN_TEXT, text=HIDDEN_TEXT)
         return ok({"items": items})
 
     @app.get("/api/v1/brief")
@@ -634,6 +654,10 @@ def register(app: FastAPI, core, ok, err, locked, outbox) -> None:
             loaded = host._plugins.get(plugin_id) if host else None
             if not loaded or not core.grants or not core.grants.valid(loaded.manifest):
                 return err("PLUGIN_UNAUTHORIZED", "插件未安装或尚未授权当前清单。", 401)
+            try:
+                core.grants.require(loaded.manifest, "data_write", "context.create")
+            except PermissionError:
+                return err("PLUGIN_FORBIDDEN", "插件没有写入上下文的权限。", 403)
             token = request.headers.get("x-abs-plugin-token")
             auth = request.headers.get("authorization", "")
             if not token and auth.lower().startswith("bearer "):

@@ -34,33 +34,46 @@ fn core_is_healthy(port: u16) -> bool {
     };
     let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
-    let token = std::env::var("ABS_API_TOKEN").ok();
-    let request = match token.as_deref() {
-        Some(token) if !token.contains('\r') && !token.contains('\n') => format!(
-            "GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
-        ),
-        Some(_) => return false,
-        None => "GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".to_string(),
-    };
-    if stream.write_all(request.as_bytes()).is_err() {
+    let request = b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    if stream.write_all(request).is_err() {
         return false;
     }
     let mut response = Vec::with_capacity(1024);
     let mut chunk = [0_u8; 1024];
-    while response.len() < 16 * 1024 {
+    let deadline = std::time::Instant::now() + Duration::from_millis(400);
+    while response.len() < 4096 && std::time::Instant::now() < deadline {
         match stream.read(&mut chunk) {
-            Ok(0) => break,
+            Ok(0) => return matches_core_health(&response),
             Ok(read) => response.extend_from_slice(&chunk[..read]),
-            Err(_) => break,
+            Err(_) => return false,
         }
     }
-    let response = String::from_utf8_lossy(&response);
+    false
+}
+
+fn matches_core_health(response: &[u8]) -> bool {
+    let Ok(response) = std::str::from_utf8(response) else {
+        return false;
+    };
     let Some((status, body)) = response.split_once("\r\n\r\n") else {
         return false;
     };
     status.starts_with("HTTP/1.1 200 ")
-        && body.contains("\"ok\":true")
-        && body.contains("\"status\":\"ok\"")
+        && body == r#"{"service":"abs-lab-core","status":"ok"}"#
+}
+
+#[cfg(test)]
+mod health_tests {
+    use super::matches_core_health;
+
+    #[test]
+    fn only_accepts_the_public_core_probe() {
+        assert!(matches_core_health(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"service\":\"abs-lab-core\",\"status\":\"ok\"}"
+        ));
+        assert!(!matches_core_health(b"HTTP/1.1 200 OK\r\n\r\n{\"ok\":true,\"status\":\"ok\"}"));
+        assert!(!matches_core_health(b"HTTP/1.1 401 Unauthorized\r\n\r\n{\"service\":\"abs-lab-core\",\"status\":\"ok\"}"));
+    }
 }
 
 fn configured_port() -> u16 {

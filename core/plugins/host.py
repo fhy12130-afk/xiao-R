@@ -8,17 +8,17 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import threading
-from concurrent.futures import ThreadPoolExecutor, TimeoutError
+from concurrent.futures import Future
 from dataclasses import dataclass, field
 from pathlib import Path
-from time import monotonic
 from typing import Any, Callable
 
 from .grants import GrantError, GrantStore
-from .manifest import PluginManifest, load_manifest
+from .manifest import PluginManifest, PluginTool, load_manifest
 
 
 class PluginHostError(RuntimeError):
@@ -46,12 +46,15 @@ class _Loaded:
     health: PluginHealth
     runner: Any = None
     process: subprocess.Popen | None = None
+    call_lock: threading.RLock = field(default_factory=threading.RLock)
 
 
 class PluginHost:
     def __init__(self, grants: GrantStore | None = None, *, max_output_bytes: int = 256_000,
                  call_timeout: float = 30.0):
         self.grants = grants
+        if max_output_bytes <= 0:
+            raise ValueError("max_output_bytes must be positive")
         self.max_output_bytes = max_output_bytes
         self.call_timeout = call_timeout
         self._plugins: dict[str, _Loaded] = {}
@@ -83,6 +86,8 @@ class PluginHost:
             if loaded is None:
                 loaded = _Loaded(manifest, PluginHealth(manifest.id))
                 self._plugins[manifest.id] = loaded
+            if manifest.digest != loaded.manifest.digest:
+                raise PluginHostError("runner 清单与已安装插件不符")
             loaded.runner = runner
             loaded.health.tools = [{"name": t.name, "category": t.category} for t in manifest.tools]
 
@@ -104,9 +109,26 @@ class PluginHost:
             item = self._plugins.get(plugin_id)
             if not item:
                 raise PluginHostError(f"未安装插件：{plugin_id}")
-            if self.grants and not self.grants.valid(item.manifest):
+        with item.call_lock:
+            # Starting stdio already runs plugin code. At least one tool must
+            # be authorized even when the caller starts the process directly.
+            if self.grants is None:
+                raise GrantError(f"插件 {plugin_id} 未获授权")
+            scopes = [t.permissions if t.permissions is not None else item.manifest.permissions
+                      for t in item.manifest.tools] or [item.manifest.permissions]
+            for required in scopes:
+                try:
+                    self.grants.require_permissions(item.manifest, required)
+                    break
+                except GrantError:
+                    continue
+            else:
                 item.health.status = "unauthorized"
                 raise GrantError(f"插件 {plugin_id} 尚未授权或清单已变化")
+            if item.health.status == "running" and (item.process is None or item.process.poll() is None):
+                return item.health.as_dict()
+            if item.process is not None:
+                self._stop_process(item)
             if item.runner is not None:
                 if hasattr(item.runner, "start"):
                     item.runner.start()
@@ -123,9 +145,11 @@ class PluginHost:
                 # use the current interpreter rather than failing startup.
                 if command and command[0] in {"python", "python3"} and shutil.which(command[0]) is None:
                     command[0] = sys.executable
-                item.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                                stderr=subprocess.PIPE, text=True, env=self.safe_environment(plugin_id),
-                                                cwd=str(Path(command[0]).parent) if "/" in command[0] else None)
+                item.process = subprocess.Popen(
+                    command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    env=self.safe_environment(plugin_id), start_new_session=os.name == "posix",
+                    cwd=str(Path(command[0]).parent) if "/" in runtime["command"][0] else None,
+                )
                 item.health.status = "running"
             except OSError as exc:
                 item.health.status, item.health.last_error = "error", str(exc)
@@ -137,18 +161,71 @@ class PluginHost:
             item = self._plugins.get(plugin_id)
             if not item:
                 return
+        with item.call_lock:
             if item.runner is not None and hasattr(item.runner, "stop"):
                 item.runner.stop()
-            if item.process and item.process.poll() is None:
-                item.process.terminate()
-            item.process = None
+            self._stop_process(item)
             item.health.status = "stopped"
 
-    def _tool(self, item: _Loaded, name: str) -> dict[str, str]:
+    @staticmethod
+    def _stop_process(item: _Loaded) -> None:
+        process, item.process = item.process, None
+        if process is None:
+            return
+        if os.name == "posix":
+            # Descendants can inherit the pipe ends. Stop the entire session's
+            # process group before closing streams used by the I/O thread.
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+                try:
+                    process.wait(timeout=0.3)
+                except subprocess.TimeoutExpired:
+                    pass
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        elif process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=0.3)
+            except subprocess.TimeoutExpired:
+                process.kill()
+        process.wait()
+        for stream in (process.stdin, process.stdout):
+            if stream is not None:
+                stream.close()
+
+    def _tool(self, item: _Loaded, name: str) -> PluginTool:
         for tool in item.manifest.tools:
             if tool.name == name:
-                return {"name": tool.name, "category": tool.category}
+                return tool
         raise PluginHostError(f"插件 {item.manifest.id} 未声明工具：{name}")
+
+    @staticmethod
+    def _timed_call(fn: Callable, timeout: float, *args) -> Any:
+        # No executor context manager here: its __exit__ waits for a blocked read.
+        result = Future()
+
+        def run():
+            try:
+                result.set_result(fn(*args))
+            except BaseException as exc:
+                result.set_exception(exc)
+
+        threading.Thread(target=run, daemon=True).start()
+        return result.result(timeout=timeout)
+
+    def _exchange(self, process: subprocess.Popen, tool: str, args: dict) -> bytes:
+        request = json.dumps({"tool": tool, "arguments": args}).encode() + b"\n"
+        process.stdin.write(request)
+        process.stdin.flush()
+        # Allow the framing newline in addition to the JSON payload.
+        return process.stdout.readline(self.max_output_bytes + 1)
+
+    def _truncated(self, item: _Loaded, raw: bytes) -> dict:
+        item.health.truncated += 1
+        item.health.last_error = "插件输出超过大小上限，已截断"
+        return {"truncated": True, "text": raw[:self.max_output_bytes].decode("utf-8", "replace")}
 
     def call(self, plugin_id: str, tool: str, args: dict[str, Any] | None = None,
              *, timeout: float | None = None, permission: tuple[str, str] | None = None) -> Any:
@@ -156,48 +233,52 @@ class PluginHost:
             item = self._plugins.get(plugin_id)
             if not item:
                 raise PluginHostError(f"未安装插件：{plugin_id}")
-            self._tool(item, tool)
-            if self.grants:
-                if not self.grants.valid(item.manifest):
-                    item.health.rejected += 1
+        # One request/response pair at a time on a persistent stdio stream.
+        with item.call_lock:
+            declared = self._tool(item, tool)
+            try:
+                if self.grants is None:
                     raise GrantError(f"插件 {plugin_id} 未获授权")
+                # A v1 manifest without per-tool scopes declares all plugin
+                # permissions as requirements for each tool.
+                required = declared.permissions if declared.permissions is not None else item.manifest.permissions
+                self.grants.require_permissions(item.manifest, required)
                 if permission:
-                    self.grants.require(item.manifest, permission[0], permission[1])
-            if item.health.status != "running":
-                self.start(plugin_id)
+                    self.grants.require(item.manifest, *permission)
+            except GrantError:
+                item.health.rejected += 1
+                raise
+            self.start(plugin_id)
             item.health.calls += 1
             timeout = self.call_timeout if timeout is None else timeout
-            payload = args or {}
-            runner = item.runner
-        try:
-            if runner is not None:
-                fn = runner.call_tool if hasattr(runner, "call_tool") else runner
-                with ThreadPoolExecutor(max_workers=1) as pool:
-                    result = pool.submit(fn, tool, payload).result(timeout=timeout)
-            elif item.process and item.process.stdin and item.process.stdout:
-                item.process.stdin.write(json.dumps({"tool": tool, "arguments": payload}) + "\n")
-                item.process.stdin.flush()
-                with ThreadPoolExecutor(max_workers=1) as pool:
-                    line = pool.submit(item.process.stdout.readline).result(timeout=timeout)
-                result = json.loads(line)
-            else:
-                raise PluginHostError("插件没有可用的 runner")
-            raw = json.dumps(result, ensure_ascii=False).encode()
-            if len(raw) > self.max_output_bytes:
-                with self._lock:
-                    item.health.truncated += 1
-                    item.health.last_error = "插件输出超过大小上限，已截断"
-                return {"truncated": True, "text": raw[:self.max_output_bytes].decode("utf-8", "replace")}
-            return result
-        except TimeoutError as exc:
-            with self._lock:
+            try:
+                if item.runner is not None:
+                    fn = getattr(item.runner, "call_tool", item.runner)
+                    value = self._timed_call(fn, timeout, tool, args or {})
+                    raw = json.dumps(value, ensure_ascii=False).encode()
+                    if len(raw) > self.max_output_bytes:
+                        return self._truncated(item, raw)
+                    return value
+                if item.process is None:
+                    raise PluginHostError("插件没有可用的 runner")
+                line = self._timed_call(self._exchange, timeout, item.process, tool, args or {})
+                raw = line.removesuffix(b"\n")
+                if len(raw) > self.max_output_bytes:
+                    # The rest of this frame cannot be reused for the next call.
+                    self._stop_process(item)
+                    item.health.status = "stopped"
+                    return self._truncated(item, raw)
+                return json.loads(raw)
+            except TimeoutError as exc:
+                self._stop_process(item)
+                item.health.status = "degraded"
                 item.health.last_error = f"调用超时（{timeout:g}s）"
-            raise TimeoutError(item.health.last_error) from exc
-        except Exception as exc:
-            with self._lock:
+                raise TimeoutError(item.health.last_error) from exc
+            except Exception as exc:
+                self._stop_process(item)
                 item.health.last_error = str(exc)
                 item.health.status = "degraded"
-            raise
+                raise
 
 
 __all__ = ["PluginHealth", "PluginHost", "PluginHostError"]

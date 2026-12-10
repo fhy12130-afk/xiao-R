@@ -81,10 +81,10 @@ def complete(core, mem: dict) -> str:
             nxt = next_occurrence(core.clock.local(from_iso(mem["due_at"])), mem["recurrence"])
             mem = core.memory.update(mem, due_at=to_iso(nxt))
         core.scheduler.plan(core.memory.get(mem["id"]))
-        return core.say("done", title=mem["title"]) + f"下一次：{render.due_text(core.memory.get(mem['id']), core.clock)}。"
+        return core.say("done", title=render.title(mem, core.private)) + f"下一次：{render.due_text(core.memory.get(mem['id']), core.clock)}。"
     core.scheduler.cancel(mem["id"])
     core.memory.set_status(mem, "done", "memory.done")
-    return core.say("done", title=mem["title"])
+    return core.say("done", title=render.title(mem, core.private))
 
 
 def snooze(core, mem: dict, rest: str) -> str:
@@ -95,7 +95,7 @@ def snooze(core, mem: dict, rest: str) -> str:
     record_reaction(core.store, mem["id"], "snoozed")
     _learn(core, "reminder_reaction", {"reaction": "snooze", "minutes": minutes, "category": mem.get("category", "")}, subject_id=mem["id"])
     reminder = core.scheduler.snooze(mem, minutes)
-    return core.say("snoozed", title=mem["title"], when=fmt_local(reminder["fire_at"], core.clock))
+    return core.say("snoozed", title=render.title(mem, core.private), when=fmt_local(reminder["fire_at"], core.clock))
 
 
 def dismiss(core, mem: dict) -> str:
@@ -106,13 +106,13 @@ def dismiss(core, mem: dict) -> str:
     core.scheduler.cancel(mem["id"])
     if mem["kind"] == "commitment" or mem.get("recurrence"):
         core.memory.set_status(mem, "dismissed" if mem["kind"] == "commitment" else "paused", "memory.dismissed")
-    return core.say("dismissed", title=mem["title"]) + (f"说「恢复 #{mem['handle']}」可以恢复。" if mem.get("recurrence") else "")
+    return core.say("dismissed", title=render.title(mem, core.private)) + (f"说「恢复 #{mem['handle']}」可以恢复。" if mem.get("recurrence") else "")
 
 
 def request_delete(core, mem: dict) -> str:
     # 动作描述里只写编号，不写正文，删除后不会在动作记录里留下内容
     res = core.policy.request("memory.delete", f"删除记忆 #{mem['handle']}", {"memory_id": mem["id"]})
-    return (f"删除是高风险操作，需要确认：会删掉 #{mem['handle']}「{mem['title']}」、它的提醒和 Markdown 文件，"
+    return (f"删除是高风险操作，需要确认：会删掉 #{mem['handle']}「{render.title(mem, core.private)}」、它的提醒和 Markdown 文件，"
             f"原话会改成「[已删除]」。确认请回复「确认删除 #{mem['handle']}」，"
             f"不删请回复「取消删除 #{mem['handle']}」。") if res["status"] == "requires_confirmation" else str(res)
 
@@ -169,7 +169,7 @@ def undo(core) -> str:
         return "没有可以撤销的内容（只能撤销 10 分钟内刚记下的）。更早的记忆请用「删除 #编号」。"
     core.memory.delete(row)
     core.store.audit(to_iso(core.clock.now()), "memory.undone", row["id"])
-    return f"已撤销：#{row['handle']}「{row['title']}」已删除，原话已改成「[已删除]」。"
+    return f"已撤销：#{row['handle']}「{render.title(row, core.private)}」已删除，原话已改成「[已删除]」。"
 
 
 def reply_to(core, handle: int, yes: bool) -> str:
@@ -181,5 +181,5 @@ def reply_to(core, handle: int, yes: bool) -> str:
         return core.say("rejected")
     mem = core.memory.confirm(mem)
     reminder = core.scheduler.plan(mem)
-    return core.say("confirmed", title=mem["title"], handle=str(mem["handle"]),
+    return core.say("confirmed", title=render.title(mem, core.private), handle=str(mem["handle"]),
                     extra=render.reminder_note(reminder, core.clock))

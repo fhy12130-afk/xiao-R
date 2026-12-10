@@ -2085,7 +2085,8 @@
             "enum": [
               "ok",
               "denied",
-              "failed"
+              "failed",
+              "in_progress"
             ],
             "title": "Outcome",
             "type": "string"
@@ -2369,6 +2370,43 @@
         "type": "object"
       },
       "PluginTool": {
+        "$defs": {
+          "PluginPermissions": {
+            "additionalProperties": false,
+            "properties": {
+              "data_read": {
+                "items": {
+                  "type": "string"
+                },
+                "title": "Data Read",
+                "type": "array"
+              },
+              "data_write": {
+                "items": {
+                  "type": "string"
+                },
+                "title": "Data Write",
+                "type": "array"
+              },
+              "network": {
+                "items": {
+                  "type": "string"
+                },
+                "title": "Network",
+                "type": "array"
+              },
+              "secrets": {
+                "items": {
+                  "type": "string"
+                },
+                "title": "Secrets",
+                "type": "array"
+              }
+            },
+            "title": "PluginPermissions",
+            "type": "object"
+          }
+        },
         "additionalProperties": false,
         "properties": {
           "name": {
@@ -2378,6 +2416,17 @@
           "category": {
             "title": "Category",
             "type": "string"
+          },
+          "permissions": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PluginPermissions"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           }
         },
         "required": [
@@ -2479,6 +2528,17 @@
               "category": {
                 "title": "Category",
                 "type": "string"
+              },
+              "permissions": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/PluginPermissions"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
               }
             },
             "required": [

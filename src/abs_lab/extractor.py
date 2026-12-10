@@ -139,12 +139,20 @@ def extract(text: str, now: datetime) -> list[Candidate]:
     return out
 
 
-def merge(model: list[Candidate], rule: list[Candidate]) -> list[Candidate]:
+def merge(model: list[Candidate], rule: list[Candidate], *, sensitive_source: bool = False) -> list[Candidate]:
     """以模型的结果为主；规则抽到、但模型没覆盖到的那句话，补上。
     这样模型漏掉「提醒我…」这类明确要求时，不会把用户的话丢掉。"""
     overlap = lambda a, b: a.content in b.content or b.content in a.content  # noqa: E731
     for m in model:  # 模型给的片段可能比整句短（「把数据发给她」丢了「导师让我」），人物、时间从规则那条补上
         r = next((r for r in rule if overlap(m, r)), None)
+        if sensitive_source and m.sensitivity == "normal":
+            # Model-produced titles and names may come from a sibling clause.
+            # Only the local classifier's matching normal span is safe to reuse.
+            if (r is None or m.content not in r.content
+                    or any(c.sensitivity == "sensitive" and overlap(m, c) for c in rule)):
+                m.sensitivity = "sensitive"
+            else:
+                m.title, m.counterpart, m.obj = r.title, r.counterpart, r.obj
         if r is None:
             continue
         if m.counterpart is None and m.kind != "preference":

@@ -21,7 +21,7 @@ from .approvals import ApprovalService
 from core.router import route
 from .memory import MemoryService
 from .policy import Policy
-from .privacy import cloud_ok
+from .privacy import ambiguous_source, channel_memory, cloud_ok, shareable_memory
 from .scheduler import Scheduler
 from .storage import Store
 from .vault import Vault
@@ -101,12 +101,14 @@ class Core:
             "data.delete_all": lambda p: datatools.delete_all(self),
         })
         s = self.settings
+        self._legacy_fast_role = None
         if self.gateway and s.llm_enabled:
             # Keep the legacy ABS_LLM_* settings working while routing the
             # call through the M1 gateway. New role-based settings continue
             # to use the gateway's normal SecretStore transport.
             fast = self.model_config.role("fast")
             if not fast.base_url:
+                self._legacy_fast_role = fast
                 fast.base_url, fast.model = s.llm_base_url, s.llm_model
                 legacy_transport = make_http_transport(s.llm_base_url, s.llm_api_key)
                 gateway_transport = self.gateway._http_transport
@@ -155,6 +157,12 @@ class Core:
         if not self.tasks:
             raise RuntimeError("任务执行引擎不可用")
         task = self.tasks.create(request, context_id=context_id, require_approval=True)
+        return self._with_plan_approval(task)
+
+    def retry_task(self, task_id: str):
+        return self._with_plan_approval(self.tasks.retry(task_id))
+
+    def _with_plan_approval(self, task):
         if task.status == "awaiting_approval" and task.plan:
             # Keep the plan approval idempotent across retries.  The task
             # remains awaiting_approval until the user resolves this card.
@@ -186,21 +194,33 @@ class Core:
             self.metrics.observe("model.call_ms", float(row.get("ms", 0)) / 1000)
 
     def _sync_gateway_privacy(self) -> None:
-        """Mirror the user's local sensitive-sharing switch into the fast role."""
-        if self.gateway and self.model_config and self.settings.llm_enabled:
-            cfg = self.model_config.role("fast")
-            if cfg.base_url == self.settings.llm_base_url:
-                cfg.allow_sensitive = self.share_sensitive
+        """Only the role synthesized from ABS_LLM_* inherits the chat switch."""
+        if self._legacy_fast_role is not None and self.model_config.role("fast") is self._legacy_fast_role:
+            self._legacy_fast_role.allow_sensitive = self.share_sensitive
+
+    @property
+    def share_sensitive_memories(self) -> bool:
+        if not self.private or not self.share_sensitive:
+            return False
+        if self.gateway and self.settings.llm_enabled:
+            return self.model_config.role("fast").allow_sensitive
+        return True
 
     def candidates(self, text: str) -> list:
         """抽取候选：允许发给云端时先用模型，再用规则补上模型漏掉的；模型失败就只用规则。"""
         now = self.clock.now()
-        rule = extract(text, now)
+        candidates = extract(text, now)
         self._sync_gateway_privacy()
-        if not self.llm or is_question(text) or not cloud_ok(text, self.share_sensitive):
-            return rule
-        got = self.llm.extract(text, now)
-        return rule if got is None else merge(got, rule)
+        if self.llm and not is_question(text) and cloud_ok(text, self.share_sensitive):
+            got = self.llm.extract(text, now)
+            if got is not None:
+                sensitive = not cloud_ok(text, False) or any(c.sensitivity == "sensitive" for c in got + candidates)
+                candidates = merge(got, candidates, sensitive_source=sensitive)
+        if ambiguous_source(text, [c.content for c in candidates if c.sensitivity == "normal"],
+                            [c.content for c in candidates if c.sensitivity == "sensitive"]):
+            for c in candidates:
+                c.sensitivity = "sensitive"
+        return candidates
 
     proactivity = property(lambda self: self.store.get_setting("proactivity"))
     private = property(lambda self: self.store.get_setting("channel_private") == "true")
@@ -242,7 +262,7 @@ class Core:
     def _candidate_approval(self, mem: dict, candidate, context_id: str, *,
                             origin: str = "chat", plugin_id: str | None = None) -> dict:
         """统一为主动和被动候选生成 Approval，并附上来源依据。"""
-        risk = "high" if candidate.sensitivity == "sensitive" or candidate.category in {"allergy", "diet"} else "medium"
+        risk = "high" if mem["sensitivity"] == "sensitive" or candidate.category in {"allergy", "diet"} else "medium"
         source = "passive" if origin == "passive" else "chat"
         effective = self.learning.effective_proactivity(self.proactivity) if self.learning else self.proactivity
         presentation = choose_presentation(proactivity=effective, risk=risk, category=candidate.category,
@@ -250,7 +270,7 @@ class Core:
         reason = f"来自{'被动来源' if origin == 'passive' else '主动消息'}：{candidate.content[:120]}"
         approval = self.approvals.create(
             kind="save", title=mem["title"], detail=mem["content"], risk=risk, reason=reason,
-            evidence_ids=[context_id], reversible=True, payload_ref=mem["id"],
+            evidence_ids=[context_id], reversible=True, payload_ref=mem["id"], sensitivity=mem["sensitivity"],
             presentation=presentation.surface, idempotency_key=f"memory:{mem['id']}")
         out = dict(mem)
         out.update({"approval_id": approval["id"], "presentation": presentation.surface,
@@ -278,15 +298,15 @@ class Core:
                                     sensitive=mem.get("sensitivity") == "sensitive", source_id=cid)
             if c.explicit:
                 note = render.reminder_note(self.scheduler.plan(mem), self.clock)
-                lines.append(self.say("saved", title=mem["title"], handle=str(mem["handle"]), extra=note))
-                turn.saved.append(self.memory.get(mem["id"]))
+                lines.append(self.say("saved", title=render.title(mem, self.private), handle=str(mem["handle"]), extra=note))
+                turn.saved.append(channel_memory(self.memory.get(mem["id"]), self.private))
             else:
                 mem = self._candidate_approval(mem, c, cid)
                 intent = next((item for item in intents if item.text in c.content or c.content in item.text), None)
                 if intent is not None:
                     mem["reason"] = intent.reason
-                cards.append(render.card(mem, self.clock))
-                turn.proposed.append(mem)
+                cards.append(render.card(mem, self.clock, self.private))
+                turn.proposed.append(channel_memory(mem, self.private))
         if cards:
             # Text clients (CLI, future WeChat) need the cards as text; the app
             # draws them as interactive slips, so remember the block to strip.
@@ -318,8 +338,9 @@ class Core:
     def _task_reply(self, text: str, care_lines: list[str]) -> str:
         if not self.llm or not cloud_ok(text, self.share_sensitive):
             return (self.say("task_offline") + " ".join(care_lines)) if care_lines else self.say("fallback")
+        allow_sensitive = self.share_sensitive_memories
         prefs = [m["content"] for m in self.memory.list() if m["kind"] in ("preference", "fact")
-                 and m["category"] != "note" and (m["sensitivity"] == "normal" or self.share_sensitive)]
+                 and m["category"] != "note" and shareable_memory(m, allow_sensitive)]
         learned_style = self.learning.style_prompt() if self.learning else ""
         reply = self.llm.chat(self.persona["style_prompt"] + learned_style + "简短回答，不编造事实。已知偏好：" + "；".join(prefs), text)
         tail = [self.say("suggest_prefix") + line for line in care_lines]  # 敏感约束在本地补上，不经过模型

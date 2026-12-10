@@ -38,7 +38,7 @@ if (!delivery.includes("globalThis.__TAURI__") || !delivery.includes("sendNotifi
 
 const main = await readFile(join(root, "src-tauri/src/main.rs"), "utf8");
 for (const marker of [
-  "GET /api/v1/health",   // reuse only a Core that speaks the health contract
+  "GET /api/health",   // reuse only a Core that speaks the health contract
   "127.0.0.1",
   "current_exe()",        // externalBin lives next to the executable in a bundle
   "ABS_PARENT_PID",       // Core stops itself if the shell dies
@@ -48,6 +48,7 @@ for (const marker of [
 ]) {
   if (!main.includes(marker)) throw new Error(`desktop lifecycle guard missing: ${marker}`);
 }
+if (main.includes("ABS_API_TOKEN")) throw new Error("the desktop probe must never access the API token");
 if (main.includes("core_is_running")) throw new Error("desktop must verify the Core health contract, not only TCP reachability");
 if (main.includes("tauri_plugin_shell")) throw new Error("the shell plugin is not used; keep it out of the bundle");
 

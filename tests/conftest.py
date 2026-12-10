@@ -1,3 +1,6 @@
+import socket
+from http.client import HTTPConnection
+from threading import Thread
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -35,3 +38,33 @@ def confirm(core, text):
     core.handle_message(text)
     core.handle_message("好")
     return core.memory.list()[-1]
+
+
+@pytest.fixture
+def http_relay(monkeypatch):
+    """Run real HTTP client/handler I/O locally, without binding a TCP port."""
+    workers = []
+    address = ("127.0.0.1", 8765)
+
+    def serve(handler):
+        def connect(connection):
+            assert (connection.host, connection.port) == address
+            client, server = socket.socketpair()
+            client.settimeout(connection.timeout)
+            connection.sock = client
+
+            def handle_request():
+                with server:
+                    handler(server, address, None)
+
+            worker = Thread(target=handle_request, daemon=True)
+            workers.append(worker)
+            worker.start()
+
+        monkeypatch.setattr(HTTPConnection, "connect", connect)
+        return f"http://{address[0]}:{address[1]}"
+
+    yield serve
+    for worker in workers:
+        worker.join(timeout=2)
+        assert not worker.is_alive()

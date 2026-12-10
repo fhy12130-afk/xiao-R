@@ -26,12 +26,20 @@ class GrantStore:
     def _now() -> str:
         return datetime.now(timezone.utc).isoformat()
 
-    def grant(self, manifest: PluginManifest, granted: dict[str, Any] | None = None) -> dict:
-        granted = granted or {key: list(values) for key, values in manifest.permissions.items()}
+    def grant(self, manifest: PluginManifest, granted: dict[str, Any] | list | set | None = None) -> dict:
+        if granted is None:
+            granted = {key: list(values) for key, values in manifest.permissions.items()}
+        elif not isinstance(granted, dict):
+            if not isinstance(granted, (list, set)) or granted:
+                raise GrantError("授权必须是按权限类型分组的对象")
+            granted = {}
         allowed = {key: set(values) for key, values in manifest.permissions.items()}
         for key, values in granted.items():
-            if key not in allowed or any(value not in allowed[key] for value in values):
+            if key not in allowed or not isinstance(values, (set, tuple, list)) or any(
+                not isinstance(value, str) or value not in allowed[key] for value in values
+            ):
                 raise GrantError(f"授权超出清单声明的权限：{key}")
+        granted = {key: list(values) for key, values in granted.items()}
         now = self._now()
         self.conn.execute("INSERT INTO plugin_grants(plugin_id,manifest_sha256,granted,granted_at,revoked_at) "
                           "VALUES(?,?,?,?,NULL) ON CONFLICT(plugin_id) DO UPDATE SET manifest_sha256=excluded.manifest_sha256, "
@@ -67,13 +75,16 @@ class GrantStore:
         return bool(row and row["manifest_sha256"] == manifest.digest and not row["revoked_at"])
 
     def require(self, manifest: PluginManifest, area: str, value: str | None = None) -> None:
-        if not self.valid(manifest):
+        self.require_permissions(manifest, {area: [value] if value is not None else None})
+
+    def require_permissions(self, manifest: PluginManifest, required: dict) -> None:
+        row = self.get(manifest.id)
+        if not row or row["manifest_sha256"] != manifest.digest or row["revoked_at"]:
             raise GrantError(f"插件 {manifest.id} 尚未获得当前清单的有效授权")
-        row = self.get(manifest.id) or {}
-        granted = row.get("granted", {})
-        values = granted.get(area, [])
-        if value is not None and value not in values:
-            raise GrantError(f"插件 {manifest.id} 没有权限：{area}.{value}")
+        for area, values in required.items():
+            granted = row["granted"].get(area, [])
+            if (values is None and not granted) or (values is not None and not set(values).issubset(granted)):
+                raise GrantError(f"插件 {manifest.id} 没有权限：{area}.{values}")
 
 
 __all__ = ["GrantError", "GrantStore"]

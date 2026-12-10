@@ -14,6 +14,10 @@ from .scheduler import Scheduler
 from .verify import Verifier
 from .report import build_report
 
+class TaskRetryConflict(ValueError):
+    """A fresh attempt could repeat an action from the previous run."""
+
+
 class TaskEngine:
     def __init__(self, store: TaskStore, *, tools: Mapping[str, ToolSpec | Callable[..., Any]] | None = None,
                  event_bus: EventBus | None = None, planner: Planner | None = None) -> None:
@@ -63,6 +67,17 @@ class TaskEngine:
         task = self.get(task_id)
         if task.status != "failed":
             return task
+        by_subtask = {st.id: st.tools for st in task.plan.subtasks} if task.plan else {}
+        read_only = {"memory.search", "info.read", "profile.read", "calendar.read"}
+        for call in self.store.calls(task.id):
+            if call.outcome == "in_progress":
+                raise TaskRetryConflict("上次工具调用的结果尚未确认，请先核实执行记录。")
+            tools = by_subtask.get(call.subtask_id) or [call.tool]
+            if call.outcome == "denied" and (call.approval_id or len(tools) == 1):
+                continue
+            if any(name not in self.executor.tools or self.executor.tools[name].category not in read_only
+                   for name in tools):
+                raise TaskRetryConflict("上次执行已调用可能产生副作用的工具，请先核实结果。")
         return self.create(task.request, context_id=task.context_id, require_approval=True)
 
     def approve(self, task_id: str) -> Task:

@@ -64,13 +64,18 @@ def build_builtin_tools(core) -> dict[str, ToolSpec]:
         return {"summary": f"已创建日历事项：{title}。", "sources": [action_id]}
 
     def note_append(**kwargs):
+        from abs_lab.privacy import contains_secret
+        from abs_lab.vault import OUTBOX_MARKER, file_in_folder, regular_open
         title = _text(kwargs.get("title") or "任务结果")[:100]
         body = _text(kwargs.get("content") or kwargs.get("request") or kwargs.get("goal") or "")
-        root = Path(core.settings.vault_dir) / "abs-outbox"
-        root.mkdir(parents=True, exist_ok=True)
+        if contains_secret(title, body):
+            raise ValueError("高敏秘密禁止写入普通笔记")
+        root = core.settings.vault_dir
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-        path = root / f"{stamp}.md"
-        path.write_text(f"# {title}\n\n{body}\n", encoding="utf-8")
+        path = root / "abs-outbox" / f"{stamp}.md"
+        with file_in_folder(root, path, mkdir=True) as (name, location):
+            with regular_open(name, "x", location) as stream:
+                stream.write(f"{OUTBOX_MARKER}\n# {title}\n\n{body}\n")
         return {"summary": f"已追加笔记：{title}。", "sources": [str(path)]}
 
     def message_draft(**kwargs):

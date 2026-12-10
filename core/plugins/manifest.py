@@ -26,6 +26,7 @@ class ManifestError(ValueError):
 class PluginTool:
     name: str
     category: str
+    permissions: dict[str, tuple[str, ...]] | None = None
 
 
 @dataclass(frozen=True)
@@ -47,7 +48,12 @@ class PluginManifest:
             "id": self.id, "name": self.name, "version": self.version,
             "kind": list(self.kind), "runtime": dict(self.runtime),
             "permissions": {k: list(v) for k, v in self.permissions.items()},
-            "tools": [{"name": t.name, "category": t.category} for t in self.tools],
+            "tools": [
+                {"name": t.name, "category": t.category, **(
+                    {"permissions": {k: list(v) for k, v in t.permissions.items()}}
+                    if t.permissions is not None else {}
+                )} for t in self.tools
+            ],
             "config_schema": self.config_schema, "retention_days": self.retention_days,
             "homepage": self.homepage, "sha256": self.sha256,
         }
@@ -101,7 +107,19 @@ def validate_manifest(data: dict[str, Any]) -> PluginManifest:
         category = str(tool["category"])
         if category not in RISK_CATEGORIES:
             raise ManifestError(f"未知风险类别：{category}；插件不能自定义风险")
-        tools.append(PluginTool(str(tool["name"]), category))
+        required = tool.get("permissions")
+        if required is not None:
+            if not isinstance(required, dict):
+                raise ManifestError("工具 permissions 必须是权限对象")
+            for area, values in required.items():
+                if area not in permissions or not isinstance(values, list) or any(
+                    value not in permissions[area] for value in values
+                ):
+                    raise ManifestError(f"工具所需权限超出清单声明：{area}")
+            if any(permissions.values()) and not any(required.values()):
+                raise ManifestError("工具必须声明所需权限")
+            required = {area: tuple(values) for area, values in required.items()}
+        tools.append(PluginTool(str(tool["name"]), category, required))
     retention = data.get("retention_days")
     if retention is not None and (not isinstance(retention, int) or retention < 1):
         raise ManifestError("retention_days 必须是正整数")

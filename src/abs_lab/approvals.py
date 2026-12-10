@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 from typing import Any, Callable
 
 from .clock import Clock, to_iso
+from .privacy import is_sensitive_item
 from .storage import Store, new_id
 
 _STATUSES = {"pending", "approved", "rejected", "edited", "expired"}
@@ -28,12 +29,38 @@ class ApprovalService:
           id TEXT PRIMARY KEY, idempotency_key TEXT UNIQUE, kind TEXT NOT NULL,
           title TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', risk TEXT NOT NULL,
           reason TEXT NOT NULL, evidence_ids TEXT NOT NULL DEFAULT '[]',
-          reversible INTEGER NOT NULL DEFAULT 1, payload_ref TEXT,
+          reversible INTEGER NOT NULL DEFAULT 1, payload_ref TEXT, sensitivity TEXT,
           presentation TEXT NOT NULL DEFAULT 'inline', status TEXT NOT NULL DEFAULT 'pending',
           requested_by TEXT NOT NULL DEFAULT 'user', requested_at TEXT NOT NULL,
           expires_at TEXT, resolved_at TEXT, resolution TEXT, resolution_fields TEXT NOT NULL DEFAULT '{}'
         )""")
+        if "sensitivity" not in {r["name"] for r in self.store.all("PRAGMA table_info(approvals)")}:
+            self.store.execute("ALTER TABLE approvals ADD COLUMN sensitivity TEXT")
+        self.store.execute("""CREATE TRIGGER IF NOT EXISTS protect_memory_approval
+            AFTER UPDATE OF sensitivity ON memories WHEN NEW.sensitivity='sensitive'
+            BEGIN UPDATE approvals SET sensitivity='sensitive'
+                  WHERE kind='save' AND payload_ref=NEW.id; END""")
+        self._classify_legacy_cards()
         self.store.execute("CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals(status, requested_at)")
+
+    def _classify_legacy_cards(self) -> None:
+        # A legacy save card can outlive its subject or refer to a previous
+        # revision. Only an unchanged, classified subject vouches for its text.
+        for row in self.store.all("SELECT * FROM approvals WHERE sensitivity IS NULL"):
+            sensitive = is_sensitive_item("", " ".join((row["title"], row["detail"], row["reason"])))
+            if row["kind"] == "save":
+                mem = self.store.one("SELECT sensitivity,title,content FROM memories WHERE id=?", (row["payload_ref"],))
+                sensitive = (sensitive or not mem or mem["sensitivity"] != "normal" or row["risk"] == "high"
+                             or mem["title"] != row["title"] or mem["content"] != row["detail"])
+                if sensitive and self.memory:
+                    # Older rejections could leave the whole source text on
+                    # a surviving sibling after removing the sensitive row.
+                    for cid in json.loads(row["evidence_ids"] or "[]"):
+                        self.memory.protect_mixed_source(cid, archived_span=row["detail"])
+            elif row["kind"] == "profile":
+                sensitive = True  # Legacy profile cards carry no independent privacy decision.
+            self.store.execute("UPDATE approvals SET sensitivity=? WHERE id=?",
+                               ("sensitive" if sensitive else "normal", row["id"]))
 
     @staticmethod
     def _row(row: dict | None) -> dict | None:
@@ -89,7 +116,7 @@ class ApprovalService:
                reason: str, evidence_ids: list[str] | None = None, reversible: bool = True,
                payload_ref: str | None = None, presentation: str = "inline",
                requested_by: str | dict = "user", idempotency_key: str | None = None,
-               expires_in: timedelta | None = None) -> dict:
+               expires_in: timedelta | None = None, sensitivity: str = "normal") -> dict:
         # Cards no longer expire on a timer by default: a save card lives as
         # long as its candidate (72 h, or the passive expires_at) and is
         # closed by _sync_payloads.  The old 10-minute TTL left candidates
@@ -104,13 +131,20 @@ class ApprovalService:
         aid = new_id("approval")
         requested = requested_by if isinstance(requested_by, dict) else {"type": "user", "id": requested_by}
         expires = to_iso(self.clock.now() + expires_in) if expires_in else None
+        if kind == "save" and self.memory and payload_ref:
+            mem = self.memory.get(payload_ref)
+            if mem is None or mem["sensitivity"] == "sensitive":
+                sensitivity = "sensitive"
+        if is_sensitive_item("", " ".join((title, detail, reason))):
+            sensitivity = "sensitive"
         try:
             self.store.execute(
                 "INSERT INTO approvals(id,idempotency_key,kind,title,detail,risk,reason,evidence_ids,reversible,"
-                "payload_ref,presentation,status,requested_by,requested_at,expires_at,resolution_fields) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "payload_ref,presentation,status,requested_by,requested_at,expires_at,resolution_fields,sensitivity) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (aid, key, kind, title, detail, risk, reason, json.dumps(evidence_ids or [], ensure_ascii=False),
-                 int(reversible), payload_ref or "", presentation, "pending", json.dumps(requested, ensure_ascii=False), now, expires, "{}"))
+                 int(reversible), payload_ref or "", presentation, "pending", json.dumps(requested, ensure_ascii=False),
+                 now, expires, "{}", sensitivity))
         except sqlite3.IntegrityError:
             existing = self.store.one("SELECT * FROM approvals WHERE idempotency_key = ?", (key,)) if key else None
             if existing:
@@ -151,9 +185,10 @@ class ApprovalService:
         fields = fields or {}
         if decision == "edit" and not fields:
             raise ValueError("edit 需要 fields")
+        if row["kind"] == "save" and fields.get("sensitivity", "normal") not in ("normal", "sensitive"):
+            raise ValueError("sensitivity 只能是 normal 或 sensitive")
         self.store.execute("UPDATE approvals SET status=?, resolution=?, resolution_fields=?, resolved_at=? WHERE id=?",
                            (status, decision, json.dumps(fields, ensure_ascii=False), now, approval_id))
-        row = self.get(approval_id)
         if self.memory and row.get("payload_ref"):
             mem = self.memory.get(row["payload_ref"])
             confirmed = None
@@ -176,11 +211,13 @@ class ApprovalService:
             # plan; callback errors must not turn an already resolved click
             # into a 500 response.
             try:
-                self.on_resolved(row, decision, fields)
+                self.on_resolved(self.get(approval_id), decision, fields)
             except Exception as exc:  # pragma: no cover - defensive boundary
                 self.store.audit(now, "approval.callback_failed", approval_id,
                                  error=type(exc).__name__)
-        return row
+        # Editing the subject can promote this card's sensitivity via the DB trigger.
+        # Channel serialization needs the state after all resolution side effects.
+        return self.get(approval_id)
 
 
 __all__ = ["ApprovalService"]

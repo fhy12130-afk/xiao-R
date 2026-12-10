@@ -18,8 +18,12 @@ from __future__ import annotations
 import os
 import shutil
 import sqlite3
+import stat
+import subprocess
 import tempfile
+import zipfile
 import uuid
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -56,32 +60,17 @@ def connect(path: str | Path, *, readonly: bool = False) -> sqlite3.Connection:
     if readonly:
         if not db_path.exists():
             raise FileNotFoundError(db_path)
-        # Keep the literal POSIX path here: resolving /var through macOS's
-        # /private symlink can make SQLite look for WAL sidecars at a second
-        # path.  Windows needs a proper file URI because drive-letter paths
-        # contain backslashes and a colon.
-        uri_path = db_path.resolve().as_uri() if os.name == "nt" else f"file:{db_path}"
-        uri = f"{uri_path}?mode=ro"
+        uri = db_path.absolute().as_uri()
+        conn = sqlite3.connect(uri + "?mode=ro", uri=True, timeout=5.0)
         try:
-            conn = sqlite3.connect(uri, uri=True, timeout=5.0)
-            # Opening a WAL file can succeed, but the first schema read may
-            # fail when the copied database has no ``-shm`` sidecar.  Probe it
-            # now so callers never receive a half-open read-only connection.
             conn.execute("PRAGMA schema_version").fetchone()
-        except sqlite3.OperationalError as exc:
-            # A WAL database copied by sqlite3.Connection.backup may not have
-            # a sibling ``-shm`` file yet.  SQLite cannot open that file in
-            # URI read-only mode because it would need to create the shared
-            # memory index.  Fall back to a normal connection with
-            # ``query_only``: no writes are permitted, while the check remains
-            # usable for backups and restores.
+        except sqlite3.Error as exc:
+            conn.close()
+            # A read-only WAL database without an shm index may need to
+            # create that index. mode=rw still forbids creating a missing DB.
             if "unable to open database file" not in str(exc).lower():
                 raise
-            try:
-                conn.close()
-            except UnboundLocalError:
-                pass
-            conn = sqlite3.connect(db_path, timeout=5.0)
+            conn = sqlite3.connect(uri + "?mode=rw", uri=True, timeout=5.0)
             conn.execute("PRAGMA query_only = ON")
     else:
         db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -384,44 +373,214 @@ def _checkpoint(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
 
 
+class _CorruptSource(MigrationError):
+    """The source is damaged, as opposed to busy, inaccessible or full."""
+
+
+def _private_temp(destination: Path) -> Path:
+    fd, name = tempfile.mkstemp(prefix=f".{destination.name}.", dir=destination.parent)
+    os.close(fd)
+    return Path(name)
+
+
+def _check_backup_source(source_path: Path) -> None:
+    try:
+        source_report = integrity_check(source_path)
+    except sqlite3.DatabaseError as exc:
+        code = getattr(exc, "sqlite_errorcode", 0) & 0xff
+        # sqlite_errorcode was added in 3.11. These are SQLite's canonical
+        # CORRUPT/NOTADB messages on older supported Python versions.
+        if code in (11, 26) or (not code and str(exc) in
+                               ("database disk image is malformed", "file is not a database")):
+            raise _CorruptSource(f"source database is damaged: {source_path}") from exc
+        raise MigrationError(f"source database could not be checked: {source_path}") from exc
+    if not source_report["ok"]:
+        raise _CorruptSource(f"source database failed integrity check: {source_report}")
+
+
+def _copy_verified(src: sqlite3.Connection, temp: Path) -> None:
+    with closing(sqlite3.connect(temp)) as dst:
+        src.backup(dst)
+    try:
+        report = integrity_check(temp)
+    except sqlite3.DatabaseError as exc:
+        raise MigrationError(f"backup could not be checked: {temp}") from exc
+    if not report["ok"]:
+        raise MigrationError(f"backup failed integrity check: {report}")
+
+
 def backup_database(source: str | Path, destination: str | Path) -> Path:
     """Create an atomic SQLite backup and verify both source and result."""
 
     source_path = Path(source).expanduser()
     destination_path = Path(destination).expanduser()
-    try:
-        source_report = integrity_check(source_path)
-    except sqlite3.DatabaseError as exc:
-        raise MigrationError(f"source database could not be checked: {source_path}") from exc
-    if not source_report["ok"]:
-        raise MigrationError(f"source database failed integrity check: {source_report}")
+    _check_backup_source(source_path)
     destination_path.parent.mkdir(parents=True, exist_ok=True)
-    temp = destination_path.with_name(
-        f".{destination_path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
-    )
+    temp = _private_temp(destination_path)
     try:
-        src = connect(source_path)
-        try:
+        with closing(connect(source_path)) as src:
             _checkpoint(src)
-            dst = sqlite3.connect(temp)
-            try:
-                src.backup(dst)
-                dst.commit()
-            finally:
-                dst.close()
-        finally:
-            src.close()
-        try:
-            report = integrity_check(temp)
-        except sqlite3.DatabaseError as exc:
-            raise MigrationError(f"backup could not be checked: {temp}") from exc
-        if not report["ok"]:
-            raise MigrationError(f"backup failed integrity check: {report}")
+            _copy_verified(src, temp)
         os.replace(temp, destination_path)
         return destination_path
     finally:
         if temp.exists():
             temp.unlink()
+
+
+def _check_abs_schema(path: Path) -> None:
+    # Derive the required columns from the oldest supported ABS schema.
+    # Pre-migration backups need not have a schema_migrations table.
+    with closing(connect(path, readonly=True)) as actual, closing(sqlite3.connect(":memory:")) as base:
+        _migration_1_base_schema(base)
+        tables = "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+        actual_tables = {row[0] for row in actual.execute(tables)}
+        for (table,) in base.execute(tables):
+            if table not in actual_tables:
+                raise MigrationError(f"backup is missing ABS table {table}")
+            columns = f'PRAGMA table_info("{table}")'
+            required = {row[1] for row in base.execute(columns)}
+            missing = required - {row[1] for row in actual.execute(columns)}
+            if missing:
+                raise MigrationError(f"backup is missing ABS columns in {table}: {sorted(missing)}")
+
+
+_SIDECARS = ("-wal", "-shm", "-journal")
+RAW_SNAPSHOT_COMMENT = b"abs-lab pre-restore raw snapshot v1"
+
+
+def _restore_files(path: Path) -> dict[Path, os.stat_result]:
+    """Inspect the directory entries themselves, including dangling symlinks."""
+    files = {}
+    for suffix in ("", *_SIDECARS):
+        candidate = Path(f"{path}{suffix}")
+        try:
+            entry = candidate.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1:
+            raise MigrationError(f"restore requires a single-link regular file: {candidate}")
+        files[candidate] = entry
+    return files
+
+
+def _verify_restore_target(
+    path: Path, original: dict[Path, os.stat_result],
+) -> dict[Path, os.stat_result]:
+    files = _restore_files(path)
+    if path not in files and files:
+        raise MigrationError("orphaned SQLite sidecars at restore destination")
+    if (path in files) != (path in original):
+        raise MigrationError(f"restore destination changed: {path}")
+    # SQLite can create/remove sidecars on open/close. Any entry present
+    # at both checks must still name the same file.
+    for candidate in files.keys() & original.keys():
+        if not os.path.samestat(files[candidate], original[candidate]):
+            raise MigrationError(f"restore destination changed: {candidate}")
+    return files
+
+
+def _publish_snapshot(staged: Path, snapshot: Path) -> None:
+    if _restore_files(snapshot):
+        raise MigrationError(f"pre-restore snapshot path already exists: {snapshot}")
+    # Never replace an entry created after the check.
+    os.link(staged, snapshot)
+
+
+@contextmanager
+def _offline_target(path: Path, files: list[Path]):
+    """Coordinate with SQLite byte-range locks during physical recovery."""
+    if os.name == "nt":
+        # Windows SQLite opens files without FILE_SHARE_DELETE. Replacing
+        # the target below therefore also tests for open DB handles.
+        yield None
+        return
+
+    import fcntl
+    # Idle rollback-journal connections need not hold a byte-range lock.
+    # Check for these as well, including handles from this process.
+    lsof = shutil.which("lsof")
+    if lsof:
+        result = subprocess.run([lsof, "-nP", "-Fp", "--", *(str(p) for p in files)],
+                                capture_output=True, timeout=10)
+        if result.returncode != 1 or result.stdout or result.stderr:
+            raise MigrationError("cannot confirm the damaged destination is offline")
+    elif Path("/proc/self/fd").is_dir():
+        targets = {(st.st_dev, st.st_ino) for st in (p.stat() for p in files)}
+        for process in Path("/proc").iterdir():
+            if not process.name.isdigit():
+                continue
+            try:
+                if process.stat().st_uid != os.getuid():
+                    continue
+                for entry in (process / "fd").iterdir():
+                    try:
+                        info = entry.stat()
+                    except FileNotFoundError:
+                        continue
+                    if (info.st_dev, info.st_ino) in targets:
+                        raise MigrationError("damaged destination is open")
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+    else:
+        raise MigrationError("cannot check for open database handles")
+    with path.open("r+b") as stream:
+        fcntl.lockf(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield stream
+
+
+def _restore_damaged(
+    temp: Path, destination: Path, snapshot: Path, original: dict[Path, os.stat_result],
+) -> None:
+    def state():
+        files = _verify_restore_target(destination, original)
+        return {p: (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns) for p, st in files.items()}
+
+    before = state()
+    originals = list(before)
+    with _offline_target(destination, originals) as main_file:
+        if before != state():
+            raise MigrationError("damaged database changed before snapshot")
+        # A corrupt DB cannot be backed up through SQLite. Preserve its
+        # bytes and journal together, including a potentially hot WAL.
+        archive = _private_temp(temp)
+        try:
+            with zipfile.ZipFile(archive, "w") as raw:
+                raw.comment = RAW_SNAPSHOT_COMMENT
+                for path in originals:
+                    if path == destination and main_file is not None:
+                        # Closing any other fd for this inode would drop the
+                        # process's POSIX record lock.
+                        with raw.open(path.name, "w", force_zip64=True) as entry:
+                            shutil.copyfileobj(main_file, entry)
+                    else:
+                        raw.write(path, path.name)
+            with zipfile.ZipFile(archive) as raw:
+                if raw.testzip() is not None:
+                    raise MigrationError("raw pre-restore snapshot failed CRC verification")
+            if before != state():
+                raise MigrationError("damaged database changed during snapshot")
+            _publish_snapshot(archive, snapshot.with_suffix(".zip"))
+        finally:
+            archive.unlink(missing_ok=True)
+
+        if before != state():
+            raise MigrationError("damaged database changed before replacement")
+        moved = []
+        try:
+            # Keep the old files available for rollback until the replacement
+            # is installed. No installed database ever sees stale WAL pages.
+            for path in originals[1:]:
+                saved = temp.parent / path.name
+                os.replace(path, saved)
+                moved.append((saved, path))
+            os.replace(temp, destination)
+        except BaseException:
+            for saved, original_path in reversed(moved):
+                os.replace(saved, original_path)
+            raise
+        for saved, _ in moved:
+            saved.unlink()
 
 
 def restore_database(backup: str | Path, destination: str | Path) -> Path:
@@ -429,6 +588,9 @@ def restore_database(backup: str | Path, destination: str | Path) -> Path:
 
     backup_path = Path(backup).expanduser()
     destination_path = Path(destination).expanduser()
+    original = _restore_files(destination_path)
+    if original and destination_path not in original:
+        raise MigrationError("orphaned SQLite sidecars at restore destination")
     try:
         report = integrity_check(backup_path)
     except sqlite3.DatabaseError as exc:
@@ -436,34 +598,48 @@ def restore_database(backup: str | Path, destination: str | Path) -> Path:
     if not report["ok"]:
         raise MigrationError(f"backup failed integrity check: {report}")
     destination_path.parent.mkdir(parents=True, exist_ok=True)
-    temp = destination_path.with_name(
-        f".{destination_path.name}.{os.getpid()}.{uuid.uuid4().hex}.restore"
-    )
-    try:
-        src = connect(backup_path, readonly=True)
+    # SQLite opens journals by name. Keep all staging databases and their
+    # sidecars in a private directory on the destination filesystem.
+    with tempfile.TemporaryDirectory(dir=destination_path.parent) as staging:
+        temp = _private_temp(Path(staging) / "restore")
+        with closing(connect(backup_path, readonly=True)) as src:
+            _copy_verified(src, temp)
+        _check_abs_schema(temp)
+        _verify_restore_target(destination_path, original)
+        if not original:
+            # Atomically install only if the target is still absent.
+            os.link(temp, destination_path)
+            return destination_path
+
+        snapshot = destination_path.with_name(
+            f"{destination_path.name}.pre-restore-{uuid.uuid4().hex}.sqlite3"
+        )
+        if _restore_files(snapshot):
+            raise MigrationError(f"pre-restore snapshot path already exists: {snapshot}")
         try:
-            dst = sqlite3.connect(temp)
-            try:
+            _check_backup_source(destination_path)
+        except _CorruptSource:
+            _restore_damaged(temp, destination_path, snapshot, original)
+            return destination_path
+
+        # Take the snapshot and restore through the same live handle. mode=rw
+        # cannot create a replacement DB, and opening it runs no write PRAGMAs.
+        with closing(connect(temp, readonly=True)) as src:
+            _verify_restore_target(destination_path, original)
+            uri = destination_path.absolute().as_uri() + "?mode=rw"
+            with closing(sqlite3.connect(uri, uri=True)) as dst:
+                _verify_restore_target(destination_path, original)
+                staged_snapshot = _private_temp(Path(staging) / "snapshot")
+                _copy_verified(dst, staged_snapshot)
+                pinned = _verify_restore_target(destination_path, original)
+                snapshot_entry = staged_snapshot.lstat()
+                _publish_snapshot(staged_snapshot, snapshot)
+                staged_snapshot.unlink()
+                _verify_restore_target(snapshot, {snapshot: snapshot_entry})
+                if _verify_restore_target(destination_path, pinned).keys() != pinned.keys():
+                    raise MigrationError("SQLite sidecars changed before restore")
                 src.backup(dst)
-                dst.commit()
-            finally:
-                dst.close()
-        finally:
-            src.close()
-        try:
-            restored = integrity_check(temp)
-        except sqlite3.DatabaseError as exc:
-            raise MigrationError(f"restored database could not be checked: {temp}") from exc
-        if not restored["ok"]:
-            raise MigrationError(f"restored database failed integrity check: {restored}")
-        os.replace(temp, destination_path)
-        for suffix in ("-wal", "-shm"):
-            sidecar = Path(f"{destination_path}{suffix}")
-            sidecar.unlink(missing_ok=True)
         return destination_path
-    finally:
-        if temp.exists():
-            temp.unlink()
 
 
 __all__ = [

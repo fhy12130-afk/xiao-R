@@ -142,18 +142,29 @@ class TaskStore:
         return recovered
 
     def record_tool_call(self, call: ToolCall, *, task_id: str) -> ToolCall:
-        # Idempotency is the action boundary: an existing key is returned and
-        # never invokes a handler again.
-        with self.lock:
-            existing = self.conn.execute("SELECT * FROM task_tool_calls WHERE idempotency_key=?", (call.idempotency_key,)).fetchone()
-            if existing:
-                return _tool(existing)
+        """Insert the first attempt (or reservation) and return its owner."""
+        with self.lock, self.conn:
             self.conn.execute(
-                "INSERT INTO task_tool_calls(id,task_id,subtask_id,tool,args_digest,risk,approval_id,idempotency_key,outcome,ms,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                """INSERT INTO task_tool_calls
+                   (id,task_id,subtask_id,tool,args_digest,risk,approval_id,idempotency_key,outcome,ms,created_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(idempotency_key) DO NOTHING""",
                 (call.id, task_id, call.subtask_id, call.tool, call.args_digest, call.risk,
                  call.approval_id, call.idempotency_key, call.outcome, call.ms, now_iso()),
             )
-            self.conn.commit()
+            row = self.conn.execute("SELECT * FROM task_tool_calls WHERE idempotency_key=?",
+                                    (call.idempotency_key,)).fetchone()
+            return _tool(row)
+
+    def finish_tool_call(self, call: ToolCall) -> ToolCall:
+        with self.lock, self.conn:
+            updated = self.conn.execute(
+                """UPDATE task_tool_calls SET tool=?,risk=?,approval_id=?,outcome=?,ms=?
+                   WHERE id=? AND idempotency_key=? AND outcome='in_progress'""",
+                (call.tool, call.risk, call.approval_id, call.outcome, call.ms,
+                 call.id, call.idempotency_key),
+            )
+            if not updated.rowcount:
+                raise RuntimeError("工具调用预留记录已变化")
         return call
 
     def tool_call(self, idempotency_key: str) -> ToolCall | None:
