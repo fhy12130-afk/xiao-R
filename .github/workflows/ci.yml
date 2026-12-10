@@ -1,22 +1,18 @@
-name: abs-lab CI
+name: CI
 
 on:
   pull_request:
   push:
     branches: [main]
 
-# gitleaks lists the PR's commits through the API on pull_request events.
 permissions:
   contents: read
-  pull-requests: read
 
 jobs:
   quality:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -25,7 +21,7 @@ jobs:
       # judges our environment, not the image's preinstalled tooling.
       - run: python -m pip install -U pip-audit "setuptools>=83"
       - run: pip-audit --skip-editable
-      - run: python -m pytest -q
+      - run: python -m pytest -q --ignore=tests/test_xiaor_cluster_core.py --ignore=tests/test_xiaor_workbench_sync.py --ignore=tests/test_repo_tooling.py
       - run: python -m ruff check core --select F --ignore F401,F403
       - run: python eval/run_all.py
       - uses: actions/setup-node@v4
@@ -41,6 +37,54 @@ jobs:
           python run.py serve --port 8799 &
           for i in $(seq 1 40); do curl -sf http://127.0.0.1:8799/api/v1/health && break; sleep 0.25; done
           python scripts/ui-smoke.py --base http://127.0.0.1:8799
+
+  xiaor-cluster-ci:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python scripts/scan_secrets.py
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - id: dependencies
+        run: python -m pip install -r xiaor-cluster/workbench/requirements.txt pytest ruff pip-audit
+      - name: Lint cluster Python sources
+        run: |
+          ruff check --select F \
+            xiaor-cluster/control-plane/{agentctl,agy-task,audit-gemini,dream-nightly,world-state} \
+            xiaor-cluster/{router-core,workbench/backend,worker-roles,mem-sync/mem-sync,skills-sync/skills-sync}
+      - run: pytest -q tests/test_xiaor_cluster_core.py tests/test_xiaor_workbench_sync.py tests/test_repo_tooling.py
+      - name: Check Bash scripts
+        run: |
+          for script in xiaor-cluster/install/install-wsl.sh xiaor-cluster/control-plane/{wrun,wnew,router,router-event} \
+              xiaor-cluster/router-ui/build.sh xiaor-cluster/desktop-app/macos/build.sh; do
+            bash -n "$script"
+          done
+      - name: Check JavaScript syntax
+        run: |
+          shopt -s globstar
+          for script in xiaor-cluster/workbench/static/js/**/*.js xiaor-cluster/workbench/static/sw.js \
+              xiaor-cluster/desktop-app/tauri/frontend/app.js; do
+            node --check "$script"
+          done
+      - name: Audit workbench dependencies
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        run: pip-audit -r xiaor-cluster/workbench/requirements.txt
+
+  gitleaks:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read  # gitleaks lists the PR's commits through the API.
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: gitleaks/gitleaks-action@v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

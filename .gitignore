@@ -23,7 +23,11 @@ Thumbs.db
 # Environment and local data
 .env
 .env.local
+.env.production
 config.env
+# Match the deployed filename at every depth, keeping *.example.* and *.tmpl.
+xiaor.yaml
+**/xiaor.yaml
 *.sqlite3
 *.sqlite3-*
 
@@ -35,6 +39,13 @@ htmlcov/
 .build/
 desktop/src-tauri/binaries/*
 !desktop/src-tauri/binaries/.gitkeep
+
+# Desktop dependencies and build output
+node_modules/
+/xiaor-cluster/desktop-app/tauri/src-tauri/target/
+/desktop/src-tauri/target/
+dist-win/
+*.icns.tmp
 
 # Diagnostics and generated evaluation reports
 abs-diagnose*.zip

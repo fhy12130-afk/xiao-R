@@ -1,5 +1,19 @@
 # 更新记录
 
+## 未发布
+
+- **小r 集群**位于 `xiaor-cluster/`，包括工作台 `workbench/` 和桌面壳 `desktop-app/`。PR 与主分支推送增加集群测试、静态检查和工作台依赖审计。Windows 打包校验默认工作台 URL，找不到安装包时构建失败。
+- **仓库工具**修复本地密钥扫描对中文路径的处理，收紧示例凭证豁免。CI 独立运行密钥检测。
+
+从 `git clone https://github.com/fhy12130-afk/xiao-R.git` 得到的 `xiao-R/` 根目录运行测试，依赖安装见[贡献指南](CONTRIBUTING.md)。
+
+| 系统 | 测试命令 |
+|---|---|
+| 小r 集群与仓库工具 | `python -m pytest -q tests/test_xiaor_cluster_core.py tests/test_xiaor_workbench_sync.py tests/test_repo_tooling.py` |
+| 早期单机原型（`core/`、`src/abs_lab/`、`desktop/`） | `python -m pytest -q --ignore=tests/test_xiaor_cluster_core.py --ignore=tests/test_xiaor_workbench_sync.py --ignore=tests/test_repo_tooling.py` |
+
+以下版本和里程碑属于早期单机原型 abs-lab。
+
 ## v0.3.0（2026-10-11）应用界面与清理
 
 - **新界面**

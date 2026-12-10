@@ -1,5 +1,16 @@
 # 文档索引
 
+当前主力系统位于 [`xiaor-cluster/`](../xiaor-cluster/README.md)。部署小r 集群请看 [WSL2 / Ubuntu 安装指南](../xiaor-cluster/install/WSL-GUIDE.md)，使用 Web 工作台请看[工作台说明](../xiaor-cluster/workbench/README.md)，构建 macOS 或 Windows 桌面壳请看[桌面端打包说明](../xiaor-cluster/desktop-app/README.md)。
+
+使用 `git clone https://github.com/fhy12130-afk/xiao-R.git` 克隆，进入 `xiao-R/`，按[贡献指南](../CONTRIBUTING.md)安装所需依赖。以下命令从仓库根目录运行。
+
+| 系统 | 测试命令 |
+|---|---|
+| 小r 集群、工作台与仓库工具 | `python -m pytest -q tests/test_xiaor_cluster_core.py tests/test_xiaor_workbench_sync.py tests/test_repo_tooling.py` |
+| 早期单机原型（`core/`、`src/abs_lab/`、`desktop/`） | `python -m pytest -q --ignore=tests/test_xiaor_cluster_core.py --ignore=tests/test_xiaor_workbench_sync.py --ignore=tests/test_repo_tooling.py` |
+
+以下文档记录早期单机原型 abs-lab 的使用、设计和发布过程。
+
 部分文档里的 `[[双向链接]]` 是 Obsidian 语法，在 GitHub 上点不开，按下面的目录找就行。完整开发计划（任务卡、里程碑、分工）在负责人的 Obsidian 知识库里，不在仓库中。
 
 ## 使用
