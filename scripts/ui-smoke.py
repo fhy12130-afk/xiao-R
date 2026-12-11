@@ -142,7 +142,7 @@ def main() -> int:
 
         # 9. the 1-minute reminder fires through the real scheduler: toast off the chat page
         page.get_by_role("link", name="提醒").click()
-        toast = page.locator(".toast").filter(has_text="到时间了")
+        toast = page.locator(".toast").filter(has_text="到时间了").filter(has_text="喝水")
         expect(toast).to_be_visible(timeout=95000)
         snap(page, "30-reminder-toast")
         toast.get_by_role("button", name="完成").click()
