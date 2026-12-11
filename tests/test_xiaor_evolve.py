@@ -1405,6 +1405,36 @@ class EvolveClientTests(IsolatedHome):
         self.assertFalse(list((self.evolve / "inbox").glob("*.md")))
         self.assertTrue(self.proposal("仅巡检")["ok"])
 
+    def test_module_path_normalization_allows_home_and_current_leaf_but_blocks_protected(self):
+        home_str = str(self.home.resolve())
+        ok_res = self.proposal(
+            "规范化模块路径",
+            [
+                f"{home_str}/workbench/backend/main.py",
+                f"{home_str}/router/current/person_store.py",
+                "router/core/router_core.py",
+            ],
+        )
+        self.assertTrue(ok_res["ok"], ok_res)
+        doc = (self.evolve / "inbox" / (ok_res["id"] + ".md")).read_text()
+        self.assertIn("- workbench/backend/main.py", doc)
+        self.assertIn("- person_store.py", doc)
+        self.assertIn("- router_core.py", doc)
+        self.assertNotIn("router/current/", doc)
+
+        for bad in (
+            f"{home_str}/router/protected/policy.json",
+            f"{home_str}/router/releases/v1/router_core.py",
+            "router/current",
+            "router/current/.release_meta.json",
+            "router/current/agy-router-settings.json",
+            "/etc/passwd",
+            "../escape.py",
+        ):
+            with self.subTest(bad=bad):
+                res = self.proposal("拒绝受保护路径", [bad])
+                self.assertFalse(res["ok"], f"should reject {bad}")
+
     def test_nightly_limit_survives_inbox_consumption_and_resets_next_day(self):
         night = datetime.datetime(2026, 12, 11, 20, tzinfo=datetime.timezone.utc)
         with mock.patch.object(self.client, "_now", return_value=night):

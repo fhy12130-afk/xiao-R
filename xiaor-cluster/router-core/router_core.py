@@ -371,13 +371,14 @@ TOOLS = [
               optional=("category", "subject_key", "confidence")),
     tool_spec("propose_evolve", "提交能力或代码改动提案",
               {"title": "提案标题", "source": "需求来源", "expected": "期望行为",
-               "modules": {"type": "array", "items": {"type": "string"}, "description": "涉及的模块路径列表"},
+               "modules": {"type": "array", "items": {"type": "string"},
+                           "description": "相对模块路径列表：router 核心文件直接写文件名（如 router_core.py、person_store.py），其余写相对路径（如 workbench/backend/main.py）；不要写绝对路径或 router/current/、protected/"},
                "acceptance": "验收标准", "risk": {"type": "string", "enum": ["low", "medium", "high"],
                                                   "description": "风险等级 low、medium 或 high"}}, optional=("risk",)),
     tool_spec("draft_skill", "保存待审技能草稿",
               {"name": "小写英文技能名", "content": "完整 SKILL.md", "trigger": "触发原因"}, optional=("trigger",)),
     tool_spec("save_goal_plan", "保存六段目标调研报告，等主人拍板",
-              {"goal": "目标", "candidates": "候选项目与调研对比", "recommended_arch": "推荐架构，列明已确认涉及的模块路径",
+              {"goal": "目标", "candidates": "候选项目与调研对比", "recommended_arch": "推荐架构，列明涉及的相对模块路径（如 router_core.py、workbench/backend/main.py，不要写绝对路径或 router/current/）",
                "owner_actions": "需要主人做的事", "risks": "风险", "effort_and_quota": "工作量与额度"}),
     history_spec("worker_sessions", "按更新时间列出某个 worker 的会话。next 可取更早的一页。",
                  {"worker": "worker 名"}),
@@ -781,8 +782,18 @@ def ask(c, sid, text, origin, *, review=None, long=False):
             )
         except Exception as _gem_exc:
             print(f"[router] gemini primary fallback->claude: {type(_gem_exc).__name__}: {str(_gem_exc)[:160]}", file=sys.stderr, flush=True)
+            # 后台自运行任务（selftask/self）需要完整终端与写文件能力，绝不能静默切去无 Bash 的只读 Claude 兜底假装完成
+            if long:
+                with contextlib.suppress(Exception):
+                    evolve_client.record_failure(
+                        ROOT,
+                        "selfrun",
+                        f"后台任务 {sid} 主模型异常未回退",
+                        f"{type(_gem_exc).__name__}: {str(_gem_exc)[:240]}",
+                    )
+                raise
             # 若 Gemini 已执行超过 120s 才报错（可能已产生工具副作用或长时间卡住），不再静默回退给无 Bash 的 Claude 兜底
-            if not long and time.time() - _ask_t0 > 120:
+            if time.time() - _ask_t0 > 120:
                 reply = "主人，我这边刚才卡住了没想完，稍等一会儿再发我一次，或者让我先查一下现状。\n[STICKER:baoqian]"
                 c.executemany("insert into turns(sid,role,text) values(?,?,?)", [(sid, "user", text), (sid, "assistant", reply)])
                 c.commit()
@@ -856,6 +867,12 @@ def ask(c, sid, text, origin, *, review=None, long=False):
             # 拦截兜底模型把假 Bash 工具调用块吐进正文的幻觉
             if reply and re.search(r"(?m)^\s*cat\s*>\s*/tmp/\S+\s*<<\s*['\"]?EOF", reply):
                 reply = "主人，我刚才走到了只读兜底通道没法直接跑命令，差点把草稿脚本吐出来了，请再发我一次我用正常通道帮你查。\n[STICKER:baoqian]"
+            # 拦截兜底模型因 thinking 吃光 max_tokens 仅吐出残句的情况（如只吐 20 字开场白就被截断）
+            if result.get("stop_reason") == "max_tokens" and len(reply) < 80:
+                if not final_only:
+                    final_only = True
+                    continue
+                reply = "主人，刚才备用通道思考超限被截断，没能写完答复。请再发我一次，或者稍后我用主通道补齐。\n[STICKER:baoqian]"
             if not reply:
                 if not final_only and result.get("stop_reason") not in {"refusal", "safety"}:
                     final_only = True

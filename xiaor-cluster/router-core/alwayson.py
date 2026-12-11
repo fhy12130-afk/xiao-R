@@ -905,6 +905,7 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
     assigned_workers = set()
     created_worker = False
     reply = ""
+    prior_draft_reply = ""
     last_model = primary_model
     last_usage = None
     t_start = time.time()
@@ -921,8 +922,16 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
         )
         prior_block = ""
         if all_results:
+            draft_section = ""
+            if prior_draft_reply:
+                draft_section = (
+                    "\n=== 上一跳已查明的情况与拟稿（保留其中已查证的事实，不要丢弃或臆造其他借口；涉及工具结果以本段下方真实返回为准） ===\n"
+                    + prior_draft_reply[:1600]
+                    + "\n"
+                )
             prior_block = (
-                "\n=== 前一轮工具真实返回结果（请基于这些结果决定是否还需补充工具，或直接 mode=reply 答复用户） ===\n"
+                draft_section
+                + "\n=== 前一轮工具真实返回结果（请基于这些结果决定是否还需补充工具，或直接 mode=reply 答复用户；工具失败时必须诚实说明失败项与原因） ===\n"
                 + json.dumps(all_results, ensure_ascii=False, indent=2)[:18000]
                 + "\n"
             )
@@ -1069,18 +1078,25 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
                 reply = (reply + "\n\n" + "；".join(extras)).strip()
             break
 
-        # Clear stale reply so if loop ends after read tools we run final synthesis
+        # Preserve hop draft context before clearing so hop2 doesn't lose facts hop1 discovered via tools
+        if reply:
+            prior_draft_reply = reply
         reply = ""
 
     # Final fast plain-text synthesis if we gathered tool results and still need a reply
     if all_results and not reply:
+        fin_draft = (
+            f"\n=== 上一跳已查明的事实/拟稿（仅供参考，工具成败以真实返回为准） ===\n{prior_draft_reply[:1600]}\n"
+            if prior_draft_reply else ""
+        )
         prompt_fin = (
             f"{sysmsg.strip()}\n\n"
             f"当前北京时间：{datetime.now(TZ).strftime('%Y-%m-%d %H:%M:%S CST')}\n"
             "以下是你刚才调用 Router 工具得到的**真实返回结果**。请严格基于这些真实结果直接回复用户：\n"
             "- 派工成功的必须写出真实任务号；失败的必须如实说明原因，不得编造成功；\n"
             "- 口语自然、简短利落，纯中文分段，不要使用 Markdown 符号（不要 **、#、代码块）；气氛合适时可在结尾另起一行附最多 1 个 `[STICKER:编号]`（严肃故障或长技术报告不发）。\n\n"
-            f"=== 用户本次消息 ===\n{user_turn}\n\n"
+            f"=== 用户本次消息 ===\n{user_turn}\n"
+            f"{fin_draft}\n"
             f"=== 全部工具真实返回结果 ===\n{json.dumps(all_results, ensure_ascii=False, indent=2)[:20000]}\n"
         )
         if long:

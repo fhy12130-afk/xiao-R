@@ -900,3 +900,183 @@ def test_agentctl_managed_skill_is_read_only(tmp_path, worker):
     original = md.rename(library / "other")
     md.symlink_to(original)
     assert agentctl("config", "skill-get", worker.name, "managed")[0]
+
+
+def test_patrol_detects_stalled_live_jobs_and_failed_selftasks(router_db, tmp_path, monkeypatch):
+    import patrol
+
+    core, c = router_db
+    jobs_dir = tmp_path / "jobs"
+    stalled = jobs_dir / "20261211-213001-aabbcc"
+    stalled.mkdir(parents=True)
+    (stalled / "pid").write_text(str(os.getpid()))
+    old_ts = time.time() - 3600
+    (stalled / "meta.json").write_text(json.dumps({"target": "ml-train", "started": old_ts, "initiator": "cron"}))
+    ev = stalled / "events.jsonl"
+    ev.write_text('{"event":"step_update"}\n')
+    os.utime(ev, (old_ts, old_ts))
+
+    waiting = jobs_dir / "20261211-220001-ddeeff"
+    waiting.mkdir(parents=True)
+    (waiting / "pid").write_text(str(os.getpid()))
+    (waiting / "meta.json").write_text(json.dumps({"target": "hpc-ops", "started": old_ts, "initiator": "cron"}))
+    (waiting / "events.jsonl").write_text("")
+
+    with c:
+        c.execute(
+            "insert into router_timers(due_at,note,kind,status,created_at) values(?,?,?,?,?)",
+            (int(time.time()) - 600, "整理健康部署手册", "selftask", "failed", int(time.time()) - 600),
+        )
+
+    cfg = {
+        "paths": {"jobs_dir": str(jobs_dir), "workers_dir": str(tmp_path / "workers")},
+        "patrol": {"checks": {"stalled_job_minutes": 25, "queued_job_wait_minutes": 30}},
+    }
+    monkeypatch.setattr(patrol, "_state_dir", lambda _cfg: core.STATE)
+    found = patrol._find_stalled_live_jobs(cfg)
+    reasons = {item["job_id"]: item["reason"] for item in found}
+    assert reasons == {
+        "20261211-213001-aabbcc": "stalled_in_progress",
+        "20261211-220001-ddeeff": "waiting_for_lock",
+    }
+    failed_st = patrol._find_failed_selftasks(cfg)
+    assert len(failed_st) == 1 and failed_st[0]["status"] == "failed"
+
+    # Active lock holder (recently wrote events, even if process started >45m ago) must NOT false-alarm as jammed
+    lock_file = tmp_path / "agy.lock"
+    lock_file.write_text("")
+    active_job = jobs_dir / "20261211-230001-112233"
+    active_job.mkdir(parents=True)
+    (active_job / "pid").write_text("42424")
+    (active_job / "meta.json").write_text(json.dumps({"target": "hpc-ops", "started": old_ts, "initiator": "cron"}))
+    (active_job / "events.jsonl").write_text('{"event":"step_update"}\n')
+    cfg_lock = {
+        "paths": {"jobs_dir": str(jobs_dir), "workers_dir": str(tmp_path / "workers")},
+        "patrol": {"checks": {"agy_lock_path": str(lock_file), "agy_lock_stall_minutes": 20, "agy_lock_max_minutes": 45}},
+    }
+    monkeypatch.setattr(patrol, "_inspect_lock_pids", lambda _p: (42424, [50001, 50002]))
+    monkeypatch.setattr(patrol, "_proc_age_minutes", lambda _pid: 60.0)
+    monkeypatch.setattr(patrol, "_latest_agy_run_mtime", lambda _pid: 0.0)
+    with monkeypatch.context() as mp:
+        import fcntl as _fcntl
+        mp.setattr(_fcntl, "flock", lambda *a, **kw: (_ for _ in ()).throw(BlockingIOError()))
+        assert patrol._check_agy_lock_jam(cfg_lock, []) is None
+        os.utime(active_job / "events.jsonl", (old_ts, old_ts))
+        jam = patrol._check_agy_lock_jam(cfg_lock, [])
+        assert jam is not None and jam["holder_pid"] == 42424 and jam["waiter_count"] == 2
+
+
+def test_patrol_auto_remediation_runs_and_verifies(router_db, tmp_path, monkeypatch, capsys):
+    import patrol
+
+    cfg = {
+        "channels": {"wechat_enabled": False},
+        "patrol": {
+            "enabled": True,
+            "auto_remediate": {"enabled": True, "cooldown_minutes": 30},
+            "alert_levels": {"auto_heal": "silent", "high": "wechat"},
+        },
+    }
+    state_dir = tmp_path / "router/state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(patrol, "_state_dir", lambda _cfg: state_dir)
+    monkeypatch.setattr(patrol, "_append_board", lambda *a, **kw: None)
+    monkeypatch.setattr(patrol, "_append_history", lambda *a, **kw: None)
+    monkeypatch.setattr(patrol.xc, "resolve_identity_file", lambda *a, **kw: tmp_path / "persona.md")
+    (tmp_path / "persona.md").write_text("我是小r")
+
+    broken = {
+        "live_jobs_count": 1,
+        "deadlocks": [],
+        "stalled_live_jobs": [{"job_id": "20261211-213001-36a782", "pid": 99999, "target": "ml-train", "reason": "stalled_in_progress", "age_min": 120, "idle_min": 120, "child_cmds": ["clearml_status.py"]}],
+        "agy_lock_jam": {"lock_path": "/tmp/.lock", "holder_pid": 99999, "holder_cmd": "agentctl", "holder_job": "20261211-213001-36a782", "holder_age_min": 120, "holder_idle_min": 120, "holder_children": [], "waiter_count": 3, "waiters": []},
+        "failed_selftasks": [],
+        "stalled_oneshots": [],
+        "stale_inbox": [],
+        "wechat_fail": None,
+        "mem_sync": {"enabled": False, "conflicts": [], "state": "skipped"},
+        "disk_alerts": [],
+        "service_alerts": [],
+        "unread_evolve_alerts": 0,
+        "recent_failures": [],
+        "online_autodl": [],
+        "gpu_idle_alerts": [],
+        "heartbeat_stuck": False,
+        "high_issues": ["agy_lock_jam:pid=99999:waiters=3:120m", "stalled_job:ml-train:20261211-213001-36a782:stalled_in_progress:120m"],
+        "decision_issues": [],
+        "info_notes": [],
+    }
+    clean = {**broken, "stalled_live_jobs": [], "agy_lock_jam": None, "high_issues": []}
+    calls = {"n": 0}
+
+    def fake_checks(_cfg):
+        calls["n"] += 1
+        return broken if calls["n"] == 1 else clean
+
+    rem_calls = []
+
+    def fake_remediate(_cfg, prompt, schema):
+        rem_calls.append(prompt)
+        return {
+            "resolved": True,
+            "root_cause": "ml-train 阻塞在 clearml_status.py 占住 agy 锁",
+            "actions_taken": ["agentctl cancel 20261211-213001-36a782", "清理 3_analyze.lock"],
+            "notify_owner": False,
+            "urgent": False,
+            "wechat_text": "",
+            "board_line": "已自动取消卡死任务并释放 agy 锁",
+        }
+
+    monkeypatch.setattr(patrol, "_run_zero_token_checks", fake_checks)
+    monkeypatch.setattr(patrol, "_call_agy_remediate", fake_remediate)
+    rc = patrol.run_patrol(cfg, force=True, as_json=True)
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["tier"] == "auto_remediated" and out["resolved"] is True
+    assert len(rem_calls) == 1 and "clearml_status.py" in rem_calls[0]
+    assert calls["n"] == 2  # pre-check + post-heal verification
+
+
+def test_selftask_does_not_fallback_to_toolless_claude_and_hop2_keeps_draft(router_db, tmp_path, monkeypatch):
+    core, c = router_db
+    (core.ROOT / "workers").mkdir(parents=True, exist_ok=True)
+    called_claude = []
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            core.alwayson, "chat_with_gemini",
+            lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("gemini chat hop0 busy: 全局 agy 锁等待超过 900s")),
+        )
+        mp.setattr("session_history.model_request", lambda *a, **kw: called_claude.append(True))
+        with pytest.raises(RuntimeError, match="全局 agy 锁等待超过 900s"):
+            core.ask(c, "self-11", "执行后台任务", "wechat", long=True)
+    assert not called_claude
+
+    # Verify hop2 prompt retains hop1 draft reply when an action returns ok=False
+    seen_prompts = []
+
+    def fake_run(cmd, input=None, **kw):
+        seen_prompts.append(input or "")
+        if len(seen_prompts) == 1:
+            data = {
+                "mode": "act",
+                "reply": "查到 T11 因锁超时切备用线路失败，我已现场补写部署手册。",
+                "actions": [{"tool": "propose_evolve", "args_json": json.dumps({"title": "t", "source": "s", "expected": "e", "modules": ["router/protected/policy.json"], "acceptance": "a"})}],
+                "need_followup": False,
+            }
+        else:
+            data = {"mode": "reply", "reply": "如实说明 T11 失败且提案路径被拒。", "actions": [], "need_followup": False}
+        return SimpleNamespace(stdout=json.dumps({"ok": True, "data": data, "model": "gemini-test", "usage": {}}), returncode=0)
+
+    monkeypatch.setattr(core.alwayson.subprocess, "run", fake_run)
+    monkeypatch.setattr(core.alwayson, "_compact_context_pack", lambda *a: "ctx")
+    monkeypatch.setattr(core.alwayson, "_workspace_auto_commit", lambda *a: None)
+    out = core.alwayson.chat_with_gemini(
+        c, "wechat-owner", "怎么没动静了", "wechat",
+        sysmsg="sys", messages=[{"role": "user", "content": "怎么没动静了"}],
+        available_tools=[{"name": "propose_evolve", "description": "d", "input_schema": {"properties": {}, "required": []}}],
+        tool_fn=lambda *a: {"ok": False, "error": "涉及模块含 protected 或不允许的模块路径"},
+        workers_list=[],
+    )
+    assert "如实说明" in out and len(seen_prompts) == 2
+    assert "查到 T11 因锁超时切备用线路失败" in seen_prompts[1]
+

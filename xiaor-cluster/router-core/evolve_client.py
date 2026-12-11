@@ -212,6 +212,25 @@ def _policy(home):
     return _json(Path(home) / "router/protected/policy.json", {})
 
 
+def _normalize_module(home, module):
+    """Normalize home-prefixed or router/current|core/<file> module references to clean relative paths.
+    Never unwraps protected paths, releases/, lkg/, core-repo/, settings, or out-of-home absolute paths.
+    """
+    raw = str(module or "").strip()
+    if not raw:
+        return raw
+    root_prefix = Path(home).resolve().as_posix().rstrip("/") + "/"
+    if raw.startswith(root_prefix):
+        raw = raw[len(root_prefix):]
+    for prefix in ("router/current/", "router/core/", "current/", "core/"):
+        if raw.startswith(prefix):
+            leaf = raw[len(prefix):]
+            if (re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*\.(?:py|sh|md|json|yaml|yml)", leaf)
+                    and leaf not in (".release_meta.json", "agy-router-settings.json")):
+                return leaf
+    return raw
+
+
 def _protected_module(home, module, policy):
     path = Path(module)
     if (not path.parts or path.is_absolute() or path.as_posix() != module or not re.fullmatch(r"[\w./-]+", module)
@@ -248,9 +267,13 @@ def _submit(home, title, source, expected, modules, acceptance, risk, plan_id=""
     if (not isinstance(modules, (tuple, list)) or not modules
             or not all(isinstance(m, str) and m.strip() for m in modules)):
         return {"ok": False, "error": "需要填写涉及模块"}
+    modules = list(dict.fromkeys(_normalize_module(home, m) for m in modules))
     policy = _policy(home)
     if any(_protected_module(home, module, policy) for module in modules):
-        return {"ok": False, "error": "涉及模块含 protected 或不允许的模块路径"}
+        return {
+            "ok": False,
+            "error": "涉及模块含 protected 或不允许的模块路径（请填相对路径，router 核心模块直接写文件名如 router_core.py，禁止填 protected/releases/lkg/state 等受保护路径）",
+        }
     if risk not in ("low", "medium", "high"):
         return {"ok": False, "error": "风险等级须为 low、medium 或 high"}
     source = _render(source)
@@ -349,11 +372,16 @@ def save_goal_plan(home, *, goal, candidates, recommended_arch, owner_actions, r
         item_id = _new_id(plans, title, now)
         meta = {"id": item_id, "title": title, "created_at": now.isoformat()}
         if isinstance(recommended_arch, dict) and "modules" in recommended_arch:
-            meta["plan_modules"] = recommended_arch["modules"]
+            raw_mods = recommended_arch["modules"]
+            meta["plan_modules"] = (
+                list(dict.fromkeys(_normalize_module(home, m) for m in raw_mods if isinstance(m, str) and m.strip()))
+                if isinstance(raw_mods, (list, tuple)) else raw_mods
+            )
         else:
             # Only names in the recommended architecture describe the intended scope.
-            meta["plan_modules"] = list(dict.fromkeys(re.findall(
-                r"(?<![\w./-])([A-Za-z0-9_/-]+\.(?:py|sh|md|json|yaml))(?![\w./-])", sections[2][1])))
+            extracted = re.findall(
+                r"(?<![\w./-])([A-Za-z0-9_/-]+\.(?:py|sh|md|json|yaml))(?![\w./-])", sections[2][1])
+            meta["plan_modules"] = list(dict.fromkeys(_normalize_module(home, m) for m in extracted))
         path = _data(home, "evolve", "plans", item_id + ".md")
         _atomic(path, _document(meta, title, sections))
     return {"ok": True, "id": item_id, "path": str(path)}

@@ -79,7 +79,81 @@ AGY_MAX_DAY = int(os.environ.get("AGY_TASK_MAX_DAY", "120"))
 AGY_BATCH_PACING_SEC = float(os.environ.get("AGY_BATCH_PACING_SEC", "3"))
 AGY_LAST_BATCH_TS = f"{AGY_STATE}/.last-batch-ts"
 AGY_EXEC_TIMEOUT = int(os.environ.get("AGY_EXEC_TIMEOUT", "0"))  # 0 = 不限长思考总时长（传 --print-timeout 0s）
+AGY_TOOL_STALL_SEC = int(os.environ.get("AGY_TOOL_STALL_SEC", "1200"))  # 单个工具调用无新事件上限（0 = 关闭；模型思考不受限）
 AGY_RUNS_DIR = f"{AGY_STATE}/runs"
+
+
+def _descendant_pids(root_pid):
+    """Collect descendant PIDs of root_pid via /proc (bottom-up order)."""
+    if not root_pid or root_pid <= 1 or not os.path.isdir("/proc"):
+        return []
+    children = {}
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        try:
+            stat_txt = open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace").read()
+            rp = stat_txt.rfind(")")
+            if rp < 0:
+                continue
+            fields = stat_txt[rp + 2:].split()
+            ppid = int(fields[1])
+            children.setdefault(ppid, []).append(pid)
+        except Exception:
+            continue
+    order = []
+    stack = [root_pid]
+    seen = {root_pid}
+    while stack:
+        cur = stack.pop()
+        for ch in children.get(cur, ()):
+            if ch not in seen:
+                seen.add(ch)
+                order.append(ch)
+                stack.append(ch)
+    order.reverse()
+    return order
+
+
+def _kill_proc_tree(root_pid, grace=2.0):
+    """Terminate root_pid, its process group, and any start_new_session descendants."""
+    if not root_pid or root_pid <= 1:
+        return
+    pids = _descendant_pids(root_pid) + [root_pid]
+    pgids = set()
+    for pid in pids:
+        try:
+            pg = os.getpgid(pid)
+            if pg > 1:
+                pgids.add(pg)
+        except OSError:
+            pass
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        for pg in list(pgids):
+            try:
+                os.killpg(pg, sig)
+            except OSError:
+                pass
+        for pid in pids:
+            try:
+                os.kill(pid, sig)
+            except OSError:
+                pass
+        if sig == signal.SIGTERM and grace > 0:
+            deadline = time.time() + grace
+            while time.time() < deadline:
+                alive = False
+                for pid in pids:
+                    try:
+                        os.kill(pid, 0)
+                        alive = True
+                        break
+                    except OSError:
+                        pass
+                if not alive:
+                    return
+                time.sleep(0.15)
 
 
 def _agy_recent_consec_errors():
@@ -1442,7 +1516,17 @@ def cmd_send(args, fifo=None):
 
     errfile = tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace")
     p = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.PIPE,
-                         stdout=subprocess.PIPE, stderr=errfile, text=True)
+                         stdout=subprocess.PIPE, stderr=errfile, text=True,
+                         start_new_session=(kind == "gemini"))
+    _prev_sigterm = None
+    if kind == "gemini":
+        def _on_term(_signum, _frame):
+            _kill_proc_tree(p.pid, grace=1.0)
+            raise SystemExit(143)
+        try:
+            _prev_sigterm = signal.signal(signal.SIGTERM, _on_term)
+        except (ValueError, OSError):
+            _prev_sigterm = None
     try:
         if kind != "gemini":
             p.stdin.write(user_line(prompt) if steer else prompt)
@@ -1463,8 +1547,64 @@ def cmd_send(args, fifo=None):
     leaked = False      # 这一轮的文字里漏出了 <tool_calls>：网关没解析成真正的工具调用
     retries = 0
     agy_out_tail = ""
+    agy_tool_active = ""
+    agy_last_activity = time.time()
+    agy_stalled_reason = ""
+
+    def _iter_stdout():
+        nonlocal agy_last_activity, agy_stalled_reason
+        if kind != "gemini" or AGY_TOOL_STALL_SEC <= 0:
+            yield from p.stdout
+            return
+        import codecs, select
+        fd = p.stdout.fileno()
+        os.set_blocking(fd, False)
+        dec = codecs.getincrementaldecoder("utf-8")("replace")
+        buf = ""
+        while True:
+            ready, _, _ = select.select([fd], [], [], 2.0)
+            if ready:
+                try:
+                    chunk = os.read(fd, 65536)
+                except BlockingIOError:
+                    chunk = b""
+                except OSError:
+                    chunk = b""
+                if not chunk:
+                    tail = buf + dec.decode(b"", final=True)
+                    if tail:
+                        yield tail
+                    break
+                agy_last_activity = time.time()
+                buf += dec.decode(chunk)
+                while "\n" in buf:
+                    ln, buf = buf.split("\n", 1)
+                    yield ln + "\n"
+            else:
+                if agy_tool_active and (time.time() - agy_last_activity) > AGY_TOOL_STALL_SEC:
+                    agy_stalled_reason = (
+                        f"工具 {agy_tool_active} 超过 {AGY_TOOL_STALL_SEC}s 无事件输出，自动中止以释放 agy 锁"
+                    )
+                    _kill_proc_tree(p.pid, grace=1.5)
+                    break
+                if p.poll() is not None:
+                    # Drain any remaining buffered bytes after process exit
+                    try:
+                        chunk = os.read(fd, 65536)
+                    except OSError:
+                        chunk = b""
+                    if chunk:
+                        buf += dec.decode(chunk)
+                        while "\n" in buf:
+                            ln, buf = buf.split("\n", 1)
+                            yield ln + "\n"
+                    tail = buf + dec.decode(b"", final=True)
+                    if tail:
+                        yield tail
+                    break
+
     try:
-        for line in p.stdout:
+        for line in _iter_stdout():
             sys.stdout.write(line)
             sys.stdout.flush()
             if kind == "gemini":
@@ -1498,16 +1638,23 @@ def cmd_send(args, fifo=None):
                                 agy_last_step_usage = _su["usage"]
                             if _su.get("step_type") == "tool" and _su.get("state") == "ACTIVE":
                                 _si = _su.get("step_index")
+                                _ti = _su.get("tool_info") or {}
+                                agy_tool_active = str(_su.get("tool_name") or _ti.get("name") or "tool")
+                                agy_last_activity = time.time()
                                 if _si not in agy_seen_steps:
                                     agy_seen_steps.add(_si)
-                                    _ti = _su.get("tool_info") or {}
                                     agy_tools.append({
                                         "type": "tool_use",
                                         "id": f"agy-step-{_si}",
-                                        "name": _su.get("tool_name") or _ti.get("name") or "tool",
+                                        "name": agy_tool_active,
                                         "input": _ti.get("parameters") or {},
                                     })
+                            elif _su.get("step_type") == "tool" and _su.get("state") == "DONE":
+                                agy_tool_active = ""
+                            elif _su.get("step_type") and _su.get("step_type") != "tool":
+                                agy_tool_active = ""
                         elif _et == "result" and isinstance(_gev.get("result"), dict):
+                            agy_tool_active = ""
                             agy_last_res = _gev["result"]
                 except ValueError:
                     pass
@@ -1535,8 +1682,16 @@ def cmd_send(args, fifo=None):
                 state["result_at"] = None   # 又开始出新一轮了
     except (BrokenPipeError, OSError):
         pass
+    finally:
+        if _prev_sigterm is not None:
+            try:
+                signal.signal(signal.SIGTERM, _prev_sigterm)
+            except (ValueError, OSError):
+                pass
     state["stop"] = True
     _RETRIES["n"] = state.get("retries", 0)
+    if agy_stalled_reason:
+        sys.stdout.write(json.dumps({"event": "error", "status": "stalled", "error": agy_stalled_reason}, ensure_ascii=False) + "\n")
     sys.stdout.flush()
     p.wait()
     errfile.seek(0)
@@ -1552,7 +1707,8 @@ def cmd_send(args, fifo=None):
         if agy_nd_fh is not None:
             try:
                 agy_nd_fh.write(json.dumps({"event": "agentctl_agy_end", "time": time.strftime("%F %T"),
-                                            "seconds": sec, "exit_code": p.returncode}, ensure_ascii=False) + "\n")
+                                            "seconds": sec, "exit_code": p.returncode,
+                                            "stalled_reason": agy_stalled_reason}, ensure_ascii=False) + "\n")
                 agy_nd_fh.close()
             except OSError:
                 pass
@@ -1580,7 +1736,9 @@ def cmd_send(args, fifo=None):
             _u = agy_last_step_usage or res_obj.get("usage") or {}
             _blocks = list(agy_tools)
             _resp_txt = (res_obj.get("response") or "").strip()
-            if not _resp_txt and res_obj.get("error"):
+            if not _resp_txt and agy_stalled_reason:
+                _resp_txt = f"[agy 工具卡死中止] {agy_stalled_reason}"
+            elif not _resp_txt and res_obj.get("error"):
                 _resp_txt = f"[agy 错误] {res_obj.get('error')}"
             if _resp_txt:
                 _blocks.append({"type": "text", "text": _resp_txt})
@@ -1601,10 +1759,12 @@ def cmd_send(args, fifo=None):
                         },
                     },
                 })
-        ok = (p.returncode == 0 and res_obj.get("status") == "SUCCESS")
-        err_msg = str(res_obj.get("error") or err.strip()[-300:] or "")
+        ok = (not agy_stalled_reason and p.returncode == 0 and res_obj.get("status") == "SUCCESS")
+        err_msg = agy_stalled_reason or str(res_obj.get("error") or err.strip()[-300:] or "")
         low_all = (err_msg + "\n" + agy_out_tail).lower()
-        if not ok and any(k in low_all for k in (
+        if agy_stalled_reason:
+            st = "stalled"
+        elif not ok and any(k in low_all for k in (
             "resource_exhausted", "429", "quota reached", "rate limit",
             "too many requests", "temporarily blocked", "suspended", "verify your account",
         )):
@@ -1626,6 +1786,9 @@ def cmd_send(args, fifo=None):
                 agy_lock_fh.close()
             except OSError:
                 pass
+        if agy_stalled_reason:
+            sys.stderr.write(agy_stalled_reason + "\n")
+            return 124
     if err.strip():
         sys.stderr.write(err)
     return p.returncode
@@ -1774,6 +1937,29 @@ def _running_job_mtime(name):
     return best
 
 
+def _running_job_procs(name):
+    """Supplement proc_scan with active agentctl jobs (e.g. sg codexnet agy workers whose /proc cwd is unreadable)."""
+    out = []
+    if not os.path.isdir(JOBS):
+        return out
+    now = time.time()
+    for j in os.listdir(JOBS):
+        if job_state(j) != "running":
+            continue
+        try:
+            meta = job_meta(j)
+            if meta.get("target") != name:
+                continue
+            pid_s = jread(j, "pid")
+            if not pid_s.isdigit():
+                continue
+            started = float(meta.get("started") or 0)
+            out.append({"pid": int(pid_s), "cmd": f"job:{j}", "started_ago": int(now - started) if started else 0})
+        except Exception:
+            continue
+    return out
+
+
 def heartbeat_one(name, stuck_min):
     kind, cfg, tree = cfg_paths(name)
     sess = all_sessions(name, cfg, kind)
@@ -1783,12 +1969,17 @@ def heartbeat_one(name, stuck_min):
     last_job_ev = _running_job_mtime(name)
     act = max(last_sess, last_log, last_job_ev)
     procs = proc_scan(tree, cfg)
+    seen = {p["pid"] for p in procs}
     codex_cfg = f"{worker_dir(name)}/ctx/codex"
     if codex_cfg != cfg and os.path.isdir(codex_cfg):
-        seen = {p["pid"] for p in procs}
         for p in proc_scan(tree, codex_cfg):
             if p["pid"] not in seen:
+                seen.add(p["pid"])
                 procs.append(p)
+    for p in _running_job_procs(name):
+        if p["pid"] not in seen:
+            seen.add(p["pid"])
+            procs.append(p)
     now = time.time()
     idle_for = int(now - act) if act else -1
     if procs:
@@ -3427,7 +3618,19 @@ def _stop_runner(jid):
         runner_matches = cmdline.stdout.rstrip().endswith(" _run " + jid)
     if not runner_matches:
         raise OSError("job process identity changed")
+    descendants = _descendant_pids(pgid)
     for sig in (signal.SIGTERM, signal.SIGKILL):
+        for dpid in descendants:
+            try:
+                dpg = os.getpgid(dpid)
+                if dpg > 1 and dpg != pgid:
+                    os.killpg(dpg, sig)
+            except OSError:
+                pass
+            try:
+                os.kill(dpid, sig)
+            except OSError:
+                pass
         try:
             os.killpg(pgid, sig)
             for _ in range(25):

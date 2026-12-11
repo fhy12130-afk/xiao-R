@@ -71,7 +71,31 @@ BRIEFING_SCHEMA = {
     "required": ["headline", "wechat_text", "summary_md", "board_line"],
 }
 
+REMEDIATE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "resolved": {"type": "boolean"},
+        "root_cause": {"type": "string"},
+        "actions_taken": {"type": "array", "items": {"type": "string"}},
+        "notify_owner": {"type": "boolean"},
+        "urgent": {"type": "boolean"},
+        "wechat_text": {"type": "string"},
+        "board_line": {"type": "string"},
+    },
+    "required": [
+        "resolved",
+        "root_cause",
+        "actions_taken",
+        "notify_owner",
+        "urgent",
+        "wechat_text",
+        "board_line",
+    ],
+}
+
 ALERT_DEDUPE_SECONDS = 6 * 3600
+REMEDIATE_COOLDOWN_SECONDS = 30 * 60
+REMEDIATE_MAX_PER_24H = 6
 
 
 def _sh(cmd, timeout=25) -> str:
@@ -125,18 +149,33 @@ def _load_state(cfg: dict) -> dict:
     return {"last_patrol_ts": 0, "last_alerts": {}, "briefings_sent": {}}
 
 
-def _save_state(cfg: dict, state: dict) -> None:
+def _save_state(cfg: dict, state: dict, *, merge_keys: tuple[str, ...] | None = None) -> None:
     p = _state_dir(cfg) / "patrol_state.json"
-    with tempfile.NamedTemporaryFile(dir=p.parent, prefix=p.name + ".", delete=False,
-                                     mode="w", encoding="utf-8") as out:
-        tmp = Path(out.name)
-        try:
-            json.dump(state, out, ensure_ascii=False, indent=2)
-            out.write("\n")
-            out.flush()
-            os.replace(tmp, p)
-        finally:
-            tmp.unlink(missing_ok=True)
+    lock_path = _state_dir(cfg) / "patrol-state.flock"
+    with lock_path.open("a") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        payload = dict(state)
+        if merge_keys is not None and p.is_file():
+            try:
+                latest = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(latest, dict):
+                    merged = dict(latest)
+                    for k in merge_keys:
+                        if k in state:
+                            merged[k] = state[k]
+                    payload = merged
+            except Exception:
+                pass
+        with tempfile.NamedTemporaryFile(dir=p.parent, prefix=p.name + ".", delete=False,
+                                         mode="w", encoding="utf-8") as out:
+            tmp = Path(out.name)
+            try:
+                json.dump(payload, out, ensure_ascii=False, indent=2)
+                out.write("\n")
+                out.flush()
+                os.replace(tmp, p)
+            finally:
+                tmp.unlink(missing_ok=True)
 
 
 def _append_history(cfg: dict, kind: str, level: str, title: str, summary: str, source: str = "patrol.py") -> None:
@@ -292,7 +331,7 @@ def collect_usage(cfg: dict, hours: float = 24.0) -> dict:
             gk = (rec.get("name", "?"), rec.get("model", "?"))
             gn[gk] += 1
             gtok[gk] += (rec.get("usage") or {}).get("total_tokens") or 0
-            if rec.get("status") != "ok":
+            if rec.get("status") not in ("ok", "quota_low", "cooldown", "rate_limited", "busy"):
                 gfail[gk] += 1
 
     fail_lines = [
@@ -621,9 +660,304 @@ def _check_gpu_idle(cfg: dict) -> tuple[list[str], list[str]]:
     return sorted(set(online_autodl)), idle_alerts
 
 
+def _child_cmds(root_pid: int, limit: int = 5) -> list[str]:
+    """Collect descendant PIDs and commandlines of root_pid via /proc (best-effort)."""
+    if not root_pid or root_pid <= 1 or not os.path.isdir("/proc"):
+        return []
+    children: dict[int, list[int]] = {}
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        try:
+            txt = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+            rp = txt.rfind(")")
+            if rp < 0:
+                continue
+            ppid = int(txt[rp + 2:].split()[1])
+            children.setdefault(ppid, []).append(pid)
+        except Exception:
+            continue
+    out: list[str] = []
+    stack = list(children.get(root_pid, ()))
+    seen = {root_pid}
+    while stack and len(out) < limit:
+        pid = stack.pop(0)
+        if pid in seen:
+            continue
+        seen.add(pid)
+        try:
+            raw = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode("utf-8", "replace").strip()
+            if raw:
+                out.append(f"pid={pid}: {raw[:140]}")
+        except Exception:
+            out.append(f"pid={pid}")
+        stack.extend(children.get(pid, ()))
+    return out
+
+
+def _proc_age_minutes(pid: int) -> float | None:
+    try:
+        txt = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        rp = txt.rfind(")")
+        if rp < 0:
+            return None
+        start_ticks = int(txt[rp + 2:].split()[19])
+        clk = os.sysconf("SC_CLK_TCK")
+        uptime_s = float(Path("/proc/uptime").read_text().split()[0])
+        age_s = max(0.0, uptime_s - (start_ticks / clk))
+        return age_s / 60.0
+    except Exception:
+        return None
+
+
+def _latest_agy_run_mtime(pid: int) -> float:
+    runs_root = Path.home() / ".local/state/agy-task/runs"
+    if not runs_root.is_dir():
+        return 0.0
+    best = 0.0
+    today = time.strftime("%Y%m%d")
+    yest = time.strftime("%Y%m%d", time.localtime(time.time() - 86400))
+    for day in (today, yest):
+        d = runs_root / day
+        if not d.is_dir():
+            continue
+        for p in d.glob(f"*-{pid}.ndjson"):
+            try:
+                best = max(best, p.stat().st_mtime)
+            except OSError:
+                pass
+    return best
+
+
+def _find_stalled_live_jobs(cfg: dict) -> list[dict]:
+    """Detect live agentctl jobs that stopped producing events or waited too long for a lock."""
+    jobs_dir = xc.resolve_path(cfg, "jobs_dir", "jobs")
+    if not jobs_dir.is_dir():
+        return []
+    checks = (cfg.get("patrol") or {}).get("checks", {})
+    stall_min = float(checks.get("stalled_job_minutes", 25))
+    wait_min = float(checks.get("queued_job_wait_minutes", 30))
+    now = time.time()
+    stalled: list[dict] = []
+    for entry in sorted(jobs_dir.iterdir()):
+        if not entry.is_dir() or (entry / "exit").exists():
+            continue
+        try:
+            pid = int((entry / "pid").read_text().strip())
+            os.kill(pid, 0)
+            meta = json.loads((entry / "meta.json").read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        started = float(meta.get("started") or 0)
+        age_min = (now - started) / 60.0 if started else 0.0
+        ev_path = entry / "events.jsonl"
+        ev_size = 0
+        ev_mtime = 0.0
+        if ev_path.is_file():
+            try:
+                st = ev_path.stat()
+                ev_size = st.st_size
+                ev_mtime = st.st_mtime
+            except OSError:
+                pass
+        run_mtime = _latest_agy_run_mtime(pid)
+        last_act = max(ev_mtime, run_mtime)
+        if ev_size > 0 or run_mtime > 0:
+            idle_min = (now - last_act) / 60.0 if last_act else age_min
+            if idle_min >= stall_min and age_min >= stall_min:
+                stalled.append({
+                    "job_id": entry.name,
+                    "pid": pid,
+                    "target": meta.get("target", "?"),
+                    "initiator": meta.get("initiator", "?"),
+                    "reason": "stalled_in_progress",
+                    "age_min": round(age_min),
+                    "idle_min": round(idle_min),
+                    "child_cmds": _child_cmds(pid),
+                })
+        elif started and age_min >= wait_min:
+            stalled.append({
+                "job_id": entry.name,
+                "pid": pid,
+                "target": meta.get("target", "?"),
+                "initiator": meta.get("initiator", "?"),
+                "reason": "waiting_for_lock",
+                "age_min": round(age_min),
+                "idle_min": round(age_min),
+                "child_cmds": _child_cmds(pid, limit=2),
+            })
+    return stalled
+
+
+def _inspect_lock_pids(lock_path: Path) -> tuple[int | None, list[int]]:
+    """Find (holder_pid, waiter_pids) for a flock'd file via Linux /proc fdinfo."""
+    try:
+        st = lock_path.stat()
+    except OSError:
+        return None, []
+    target_key = (st.st_dev, st.st_ino)
+    holder: int | None = None
+    openers: list[int] = []
+    me = os.getpid()
+    if os.path.isdir("/proc"):
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            pid = int(entry)
+            if pid == me:
+                continue
+            fd_dir = Path(f"/proc/{pid}/fd")
+            try:
+                fds = list(fd_dir.iterdir())
+            except OSError:
+                continue
+            matched_fd = None
+            for fd_link in fds:
+                try:
+                    fst = fd_link.stat()
+                    if (fst.st_dev, fst.st_ino) == target_key:
+                        matched_fd = fd_link.name
+                        break
+                except OSError:
+                    continue
+            if matched_fd is None:
+                continue
+            openers.append(pid)
+            try:
+                fdinfo = Path(f"/proc/{pid}/fdinfo/{matched_fd}").read_text(encoding="utf-8", errors="replace")
+                if re.search(r"^lock:\s+\d+:\s+FLOCK\s+", fdinfo, re.M):
+                    holder = pid
+            except OSError:
+                pass
+    waiters = [p for p in openers if p != holder]
+    return holder, waiters
+
+
+def _check_agy_lock_jam(cfg: dict, stalled_live_jobs: list[dict] | None = None) -> dict | None:
+    """Detect batch agy-task/.lock deadlocks or long pileups."""
+    checks = (cfg.get("patrol") or {}).get("checks", {})
+    if checks.get("check_agy_lock", True) is False:
+        return None
+    lock_path = Path(os.path.expanduser(str(checks.get("agy_lock_path") or "~/.local/state/agy-task/.lock")))
+    if not lock_path.is_file():
+        return None
+    try:
+        with lock_path.open("r+") as fh:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fh, fcntl.LOCK_UN)
+                return None
+            except BlockingIOError:
+                pass
+    except OSError:
+        return None
+
+    holder_pid, waiter_pids = _inspect_lock_pids(lock_path)
+    stall_min = float(checks.get("agy_lock_stall_minutes", 20))
+    max_min = float(checks.get("agy_lock_max_minutes", 45))
+
+    def _cmd_of(pid: int) -> str:
+        try:
+            return Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode("utf-8", "replace").strip()[:160]
+        except Exception:
+            return f"pid={pid}"
+
+    holder_age = _proc_age_minutes(holder_pid) if holder_pid else None
+    holder_job = None
+    holder_idle = None
+    for item in (stalled_live_jobs or ()):
+        if holder_pid and item.get("pid") == holder_pid:
+            holder_job = item.get("job_id")
+            holder_idle = float(item.get("idle_min") or 0)
+            break
+    if holder_pid and holder_idle is None:
+        # Check live job events.jsonl mtime too so a queued job that just started is recognized as active.
+        jobs_dir = xc.resolve_path(cfg, "jobs_dir", "jobs")
+        best_act = _latest_agy_run_mtime(holder_pid)
+        if jobs_dir.is_dir():
+            for entry in jobs_dir.iterdir():
+                if not entry.is_dir() or (entry / "exit").exists():
+                    continue
+                try:
+                    if int((entry / "pid").read_text().strip()) == holder_pid:
+                        holder_job = holder_job or entry.name
+                        ev = entry / "events.jsonl"
+                        if ev.is_file() and ev.stat().st_size > 0:
+                            best_act = max(best_act, ev.stat().st_mtime)
+                        break
+                except Exception:
+                    continue
+        if best_act > 0:
+            holder_idle = (time.time() - best_act) / 60.0
+
+    jammed = False
+    if holder_idle is not None:
+        # Only flag as jammed if the lock holder actually stopped producing events for >= stall_min.
+        # A job that waited in line earlier and is now actively streaming (holder_idle < stall_min) is healthy.
+        if holder_idle >= stall_min:
+            jammed = True
+    elif holder_age is not None and holder_age >= max_min and len(waiter_pids) >= 1:
+        jammed = True
+    elif len(waiter_pids) >= 2 and (holder_age is None or holder_age >= stall_min):
+        jammed = True
+
+    if not jammed:
+        return None
+
+    return {
+        "lock_path": str(lock_path),
+        "holder_pid": holder_pid,
+        "holder_cmd": _cmd_of(holder_pid) if holder_pid else "unknown",
+        "holder_job": holder_job or "",
+        "holder_age_min": round(holder_age) if holder_age is not None else None,
+        "holder_idle_min": round(holder_idle) if holder_idle is not None else None,
+        "holder_children": _child_cmds(holder_pid) if holder_pid else [],
+        "waiter_count": len(waiter_pids),
+        "waiters": [
+            {"pid": wp, "cmd": _cmd_of(wp), "age_min": round(_proc_age_minutes(wp) or 0)}
+            for wp in waiter_pids[:8]
+        ],
+    }
+
+
+def _find_failed_selftasks(cfg: dict) -> list[dict]:
+    """Detect recently failed or stuck background selftask/self timers."""
+    now = time.time()
+    out: list[dict] = []
+    db_path = _state_dir(cfg) / "router.sqlite"
+    if db_path.is_file():
+        try:
+            con = sqlite3.connect(str(db_path))
+            rows = con.execute(
+                """SELECT id, kind, status, due_at, substr(note, 1, 140)
+                   FROM router_timers
+                   WHERE kind IN ('selftask', 'self')
+                     AND ((status = 'failed' AND due_at >= ?)
+                          OR (status IN ('running', 'starting') AND due_at < ?))
+                   ORDER BY id DESC LIMIT 6""",
+                (int(now - 6 * 3600), int(now - 45 * 60)),
+            ).fetchall()
+            con.close()
+            for tid, kind, st, due_at, note in rows:
+                out.append({
+                    "id": tid,
+                    "kind": kind,
+                    "status": st,
+                    "age_min": round(max(0.0, (now - float(due_at or now)) / 60.0)),
+                    "note": str(note or ""),
+                })
+        except Exception:
+            pass
+    return out
+
+
 def _run_zero_token_checks(cfg: dict) -> dict:
     live_jobs = _active_job_targets(cfg)
     deadlocks = _find_deadlocks(cfg, live_jobs)
+    stalled_live_jobs = _find_stalled_live_jobs(cfg)
+    agy_lock_jam = _check_agy_lock_jam(cfg, stalled_live_jobs)
+    failed_selftasks = _find_failed_selftasks(cfg)
     stalled_oneshots = _find_stalled_oneshots(cfg, live_jobs)
     stale_inbox = _find_stale_inbox(cfg)
     wechat_fail = _check_wechat_delivery(cfg)
@@ -653,6 +987,17 @@ def _run_zero_token_checks(cfg: dict) -> dict:
         decision_issues.append(f"演进告警待查看：{unread_alerts} 条")
     info_notes = []
 
+    if agy_lock_jam:
+        dur = agy_lock_jam.get("holder_idle_min")
+        if dur is None:
+            dur = agy_lock_jam.get("holder_age_min") or 0
+        high_issues.append(
+            f"agy_lock_jam:pid={agy_lock_jam.get('holder_pid')}:waiters={agy_lock_jam.get('waiter_count', 0)}:{dur}m"
+        )
+    for x in stalled_live_jobs:
+        high_issues.append(f"stalled_job:{x['target']}:{x['job_id']}:{x['reason']}:{x['idle_min']}m")
+    for x in failed_selftasks:
+        high_issues.append(f"selftask:{x['kind']}:T{x['id']}:{x['status']}:{x['age_min']}m")
     for x in active_stalled:
         high_issues.append(f"oneshot:{x['worker']}:{x['role']}:{x['age_min']}m")
     for x in active_stale_inbox:
@@ -679,6 +1024,9 @@ def _run_zero_token_checks(cfg: dict) -> dict:
     return {
         "live_jobs_count": len(live_jobs),
         "deadlocks": deadlocks,
+        "stalled_live_jobs": stalled_live_jobs,
+        "agy_lock_jam": agy_lock_jam,
+        "failed_selftasks": failed_selftasks,
         "stalled_oneshots": stalled_oneshots,
         "stale_inbox": stale_inbox,
         "wechat_fail": wechat_fail,
@@ -732,20 +1080,69 @@ def _alert_signature(high_issues: list[str], decision_issues: list[str]) -> str:
     return hashlib.sha256("|".join(norm).encode("utf-8")).hexdigest()[:16]
 
 
-def _call_agy(cfg: dict, name: str, tier: str, prompt: str, schema: dict) -> dict | None:
+def _call_agy(cfg: dict, name: str, tier: str, prompt: str, schema: dict, *,
+              lane: str = "batch", lock_wait: int = 120, fallback_interactive: bool = False) -> dict | None:
     bin_dir = xc.resolve_path(cfg, "bin_dir", "~/opt/bin")
     agy_task = bin_dir / "agy-task"
     if not agy_task.is_file():
         return None
     timeout_s = int((cfg.get("patrol") or {}).get("llm", {}).get("timeout_seconds", -1))
-    with tempfile.TemporaryDirectory(prefix=f"{name}-") as td:
+
+    def _run_once(use_lane: str, use_wait: int) -> tuple[dict | None, str]:
+        with tempfile.TemporaryDirectory(prefix=f"{name}-") as td:
+            sp = Path(td) / "schema.json"
+            sp.write_text(json.dumps(schema, ensure_ascii=False), encoding="utf-8")
+            cmd = [
+                str(agy_task), "--name", name, "--lane", use_lane, "--tier", tier,
+                "--no-tools", "--cwd", td, "--schema", str(sp),
+                "--lock-wait", str(use_wait), "--timeout", str(timeout_s),
+            ]
+            p = subprocess.run(cmd, input=prompt, capture_output=True, text=True)
+            try:
+                res = json.loads(p.stdout.strip().splitlines()[-1])
+            except Exception:
+                return None, "parse_error"
+            if not res.get("ok") or not isinstance(res.get("data"), dict):
+                return None, str(res.get("status") or "error")
+            return res["data"], "ok"
+
+    data, status = _run_once(lane, lock_wait)
+    if data is None and fallback_interactive and lane == "batch" and status == "busy":
+        data, _ = _run_once("interactive", 30)
+    return data
+
+
+def _call_agy_remediate(cfg: dict, prompt: str, schema: dict) -> dict | None:
+    """Invoke executable LLM on the interactive lane so it can diagnose and remediate even when batch .lock is jammed."""
+    bin_dir = xc.resolve_path(cfg, "bin_dir", "~/opt/bin")
+    agy_task = bin_dir / "agy-task"
+    if not agy_task.is_file():
+        return None
+    rem_cfg = (cfg.get("patrol") or {}).get("auto_remediate") or {}
+    model = str(rem_cfg.get("model") or "gemini-4-neon-medium")
+    timeout_s = int(rem_cfg.get("timeout_seconds", 300))
+    tool_stall_s = int(rem_cfg.get("tool_stall_seconds", 120))
+    exec_settings = xc.resolve_path(cfg, "exec_settings", "router/agy-router-settings.json")
+    workspace = xc.resolve_path(cfg, "workspace", "router/workspace")
+    workspace.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="xiaor-selfheal-") as td:
         sp = Path(td) / "schema.json"
         sp.write_text(json.dumps(schema, ensure_ascii=False), encoding="utf-8")
-        p = subprocess.run(
-            [str(agy_task), "--name", name, "--lane", "batch", "--tier", tier,
-             "--no-tools", "--cwd", td, "--schema", str(sp), "--timeout", str(timeout_s)],
-            input=prompt, capture_output=True, text=True,
-        )
+        cmd = [
+            str(agy_task),
+            "--name", "xiaor-selfheal",
+            "--lane", "interactive",
+            "--model", model,
+            "--schema", str(sp),
+            "--lock-wait", "45",
+            "--timeout", str(timeout_s),
+            "--tool-stall", str(tool_stall_s),
+            "--cwd", str(workspace),
+            "--add-dir", str(xc.xiaor_home()),
+        ]
+        if exec_settings.is_file():
+            cmd += ["--exec-settings", str(exec_settings)]
+        p = subprocess.run(cmd, input=prompt, capture_output=True, text=True)
         try:
             res = json.loads(p.stdout.strip().splitlines()[-1])
         except Exception:
@@ -753,6 +1150,116 @@ def _call_agy(cfg: dict, name: str, tier: str, prompt: str, schema: dict) -> dic
         if not res.get("ok") or not isinstance(res.get("data"), dict):
             return None
         return res["data"]
+
+
+def _remediable_issues(checks: dict, heal_failed: list[str]) -> list[str]:
+    """Identify operational anomalies suitable for autonomous LLM self-maintenance."""
+    items: list[str] = []
+    if checks.get("agy_lock_jam"):
+        jam = checks["agy_lock_jam"]
+        items.append(f"agy_lock_jam:pid={jam.get('holder_pid')}:waiters={jam.get('waiter_count', 0)}")
+    for x in checks.get("stalled_live_jobs") or ():
+        items.append(f"stalled_job:{x['target']}:{x['job_id']}:{x['reason']}")
+    for x in checks.get("failed_selftasks") or ():
+        items.append(f"selftask:{x['kind']}:T{x['id']}:{x['status']}")
+    for x in checks.get("stalled_oneshots") or ():
+        if not x.get("paused"):
+            items.append(f"oneshot:{x['worker']}:{x['role']}")
+    for x in checks.get("service_alerts") or ():
+        if x.get("service") not in ("evolve-alerts",):
+            items.append(f"service:{x['service']}:{x['state']}")
+    if checks.get("heartbeat_stuck"):
+        items.append("heartbeat:可能卡住")
+    for x in heal_failed:
+        items.append(f"heal_failed:{x}")
+    return items
+
+
+def _run_auto_remediation(cfg: dict, state: dict, checks: dict, heal_failed: list[str],
+                          now_ts: float, *, dry: bool, no_llm: bool, force: bool) -> dict | None:
+    """When operational stalls/deadlocks occur, invoke an executable LLM on the interactive lane to clean up and verify."""
+    rem_cfg = (cfg.get("patrol") or {}).get("auto_remediate") or {}
+    if rem_cfg.get("enabled", True) is False or dry or no_llm:
+        return None
+    rem_issues = _remediable_issues(checks, heal_failed)
+    if not rem_issues:
+        return None
+
+    sig = _alert_signature(rem_issues, [])
+    cooldown_s = int(rem_cfg.get("cooldown_minutes", REMEDIATE_COOLDOWN_SECONDS // 60)) * 60
+    max_24h = int(rem_cfg.get("max_per_24h", REMEDIATE_MAX_PER_24H))
+    last_rems = dict(state.get("last_remediations") or {})
+    runs_24h = [float(ts) for ts in (state.get("remediate_runs") or []) if now_ts - float(ts) < 86400]
+    if not force:
+        if now_ts - float(last_rems.get(sig) or 0) < cooldown_s:
+            return {"skipped": "cooldown", "sig": sig}
+        if len(runs_24h) >= max_24h:
+            return {"skipped": "daily_cap", "sig": sig}
+
+    persona = xc.resolve_identity_file(cfg, "persona_path", "persona.md").read_text(encoding="utf-8", errors="replace")
+    board_dir = xc.resolve_path(cfg, "board_dir", "board")
+    logs_dir = xc.resolve_path(cfg, "logs_dir", "router/logs")
+    bin_dir = xc.resolve_path(cfg, "bin_dir", "~/opt/bin")
+    snapshot = {
+        "agy_lock_jam": checks.get("agy_lock_jam"),
+        "stalled_live_jobs": checks.get("stalled_live_jobs"),
+        "failed_selftasks": checks.get("failed_selftasks"),
+        "stalled_oneshots": [x for x in (checks.get("stalled_oneshots") or []) if not x.get("paused")],
+        "service_alerts": checks.get("service_alerts"),
+        "heartbeat_stuck": checks.get("heartbeat_stuck"),
+        "heal_failed": heal_failed,
+    }
+    prompt = (
+        f"{persona.strip()}\n\n"
+        "你是小r 的【后台自维护收拾 Agent】（可执行模式，独立运行在 interactive 通道，不会被堵死的 batch 锁阻塞）。\n"
+        "0-token 巡检刚才抓到以下运行异常，请你按规矩自主排查、安全收拾并复测验证：\n\n"
+        "=== 允许自主执行的操作 ===\n"
+        f"1. 查进程与日志：检查卡死任务的 `{xc.resolve_path(cfg, 'jobs_dir', 'jobs')}/<job_id>/events.jsonl`、子进程命令行、`~/.local/state/agy-task/runs/` 和 `{logs_dir}/selfrun.log`，先确认是真的卡死而不是正常推理/正常算卡。\n"
+        f"2. 解除死锁/卡死任务：若某 `agentctl` 任务确认长期无输出或阻塞在无响应子进程（如网络/API 挂死）且堵住 `.lock`，执行 `{bin_dir}/agentctl cancel <job_id>`；若 cancel 后仍有同任务残留子进程，仅终止已核实属于该卡死任务的进程，随后清理对应 worker 已被证实无活进程占用的过期 `sched/*.lock`，再检查 `.lock` 是否恢复流转。\n"
+        "3. 重启挂掉的本机白名单 user systemd 服务（仅限 `xiaor.yaml` `patrol.checks.services` 列表内服务），并验证 `is-active` 恢复 `active`。\n"
+        "4. 记录根因与提案：若发现脚本/代码级缺陷导致重复卡死，在个人工作区 `notes/` 写简短诊断，并可在需要时记录修复建议（注意不要直接改系统核心目录）。\n"
+        "5. 收拾完必须跑一次复检命令确认问题已解除，诚实填写 JSON 结果（没修好必须 `resolved=false`）。\n\n"
+        "=== 严禁触碰的红线 ===\n"
+        "- 绝不修改 `router/protected/`、`router/releases/`、`router/current`、`router/lkg`、`router/core`、`router/agy-router-settings.json`、`~/opt/bin/`；\n"
+        "- 绝不提交/取消超算作业（`bsub`/`bkill`/`sbatch`/`scancel`），绝不删不可逆数据或读密钥目录；\n"
+        "- 绝不终止正在正常训练的 GPU 进程，绝不擅自解除主人设置的 worker `PAUSE`。\n\n"
+        f"=== 本次检出的可自维护异常 ===\n{json.dumps(snapshot, ensure_ascii=False, indent=2)}\n\n"
+        f"=== LIVE-STATE.md ===\n{_head(board_dir / 'LIVE-STATE.md', 60, 3200)}\n\n"
+        f"=== 最近 selfrun.log ===\n{_tail(logs_dir / 'selfrun.log', 15, 1600)}\n\n"
+        f"=== 最近巡检记录 ===\n{_tail(board_dir / 'patrol.md', 10, 1600)}\n"
+    )
+    llm_res = _call_agy_remediate(cfg, prompt, REMEDIATE_SCHEMA)
+
+    last_rems[sig] = now_ts
+    state["last_remediations"] = {k: v for k, v in last_rems.items() if now_ts - float(v) < 48 * 3600}
+    runs_24h.append(now_ts)
+    state["remediate_runs"] = runs_24h[-20:]
+
+    if not llm_res:
+        return {"attempted": True, "ok": False, "resolved": False, "root_cause": "自维护模型未返回有效结果", "actions_taken": [], "sig": sig}
+
+    # Independent 0-token post-verification
+    post_checks = _run_zero_token_checks(cfg)
+    post_healed, post_heal_failed = _auto_heal_deadlocks(cfg, post_checks["deadlocks"], dry=False)
+    remaining_rem = _remediable_issues(post_checks, post_heal_failed)
+    verified_resolved = bool(llm_res.get("resolved")) and (not remaining_rem)
+    return {
+        "attempted": True,
+        "ok": True,
+        "resolved": verified_resolved,
+        "llm_claimed_resolved": bool(llm_res.get("resolved")),
+        "root_cause": str(llm_res.get("root_cause") or "").strip(),
+        "actions_taken": [str(a).strip() for a in (llm_res.get("actions_taken") or []) if str(a).strip()],
+        "notify_owner": bool(llm_res.get("notify_owner")),
+        "urgent": bool(llm_res.get("urgent")),
+        "wechat_text": _strip_markdown(llm_res.get("wechat_text") or ""),
+        "board_line": str(llm_res.get("board_line") or "").strip(),
+        "post_checks": post_checks,
+        "post_healed": post_healed,
+        "post_heal_failed": post_heal_failed,
+        "remaining_remediable": remaining_rem,
+        "sig": sig,
+    }
 
 
 def _push_via_alwayson(cfg: dict, text: str, urgent: bool = False) -> str:
@@ -765,23 +1272,25 @@ def _push_via_alwayson(cfg: dict, text: str, urgent: bool = False) -> str:
         c.close()
 
 
-def _state_writer(run):
-    @functools.wraps(run)
-    def serialized(cfg, **kwargs):
-        if kwargs.get("dry"):
-            return run(cfg, **kwargs)
-        with (_state_dir(cfg) / "patrol-state.flock").open("a") as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                message = "another patrol or briefing is running"
-                print(json.dumps({"ok": True, "skipped": True, "message": message}) if kwargs.get("as_json") else message)
-                return 0
-            return run(cfg, **kwargs)
-    return serialized
+def _mode_lock(mode: str):
+    def decorator(run):
+        @functools.wraps(run)
+        def serialized(cfg, **kwargs):
+            if kwargs.get("dry"):
+                return run(cfg, **kwargs)
+            with (_state_dir(cfg) / f"patrol-{mode}.flock").open("a") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    message = f"another {mode} is running"
+                    print(json.dumps({"ok": True, "skipped": True, "message": message}) if kwargs.get("as_json") else message)
+                    return 0
+                return run(cfg, **kwargs)
+        return serialized
+    return decorator
 
 
-@_state_writer
+@_mode_lock("patrol")
 def run_patrol(cfg: dict, *, dry: bool = False, if_due: bool = False, force: bool = False,
                no_llm: bool = False, as_json: bool = False) -> int:
     if not xc.is_patrol_enabled(cfg):
@@ -814,6 +1323,9 @@ def run_patrol(cfg: dict, *, dry: bool = False, if_due: bool = False, force: boo
     alert_levels = (cfg.get("patrol") or {}).get("alert_levels") or {}
     summary_parts = [
         f"死锁 {len(checks['deadlocks'])}",
+        f"卡死任务 {len(checks.get('stalled_live_jobs') or [])}",
+        f"agy锁阻塞 {'是' if checks.get('agy_lock_jam') else '否'}",
+        f"自任务异常 {len(checks.get('failed_selftasks') or [])}",
         f"断档 {len(checks['stalled_oneshots'])}",
         f"积压信箱 {len(checks['stale_inbox'])}",
         f"记忆冲突 {len((checks['mem_sync'] or {}).get('conflicts') or [])}",
@@ -830,7 +1342,7 @@ def run_patrol(cfg: dict, *, dry: bool = False, if_due: bool = False, force: boo
         title = "0-token 守护巡检 · 正常" if not info_notes else "0-token 守护巡检 · 微信主动推送异常（待主人发一句激活）"
         if not dry:
             state["last_patrol_ts"] = now_ts
-            _save_state(cfg, state)
+            _save_state(cfg, state, merge_keys=("last_patrol_ts",))
             _append_history(cfg, "patrol", level, title, compact_summary + (f" | {'; '.join(info_notes)}" if info_notes else ""))
             if info_notes:
                 _append_board(cfg, "patrol", f"{title}：{'; '.join(info_notes)}")
@@ -853,7 +1365,7 @@ def run_patrol(cfg: dict, *, dry: bool = False, if_due: bool = False, force: boo
         detail = f"已静默清理真死锁：{', '.join(healed)} | {compact_summary}"
         if not dry:
             state["last_patrol_ts"] = now_ts
-            _save_state(cfg, state)
+            _save_state(cfg, state, merge_keys=("last_patrol_ts",))
             _append_history(cfg, "patrol", "info", title, detail)
             _append_board(cfg, "patrol-heal", detail)
         res_obj = {
@@ -866,6 +1378,53 @@ def run_patrol(cfg: dict, *, dry: bool = False, if_due: bool = False, force: boo
             prefix = "[dry-run] " if dry else ""
             print(f"{prefix}[patrol] {title}：{detail} (auto_heal={alert_levels.get('auto_heal', 'silent')}, 0 token, no WeChat)")
         return 0
+
+    # Tier 2.5: Autonomous LLM self-maintenance remediation for operational stalls/lock jams
+    remediation = _run_auto_remediation(cfg, state, checks, heal_failed, now_ts, dry=dry, no_llm=no_llm, force=force)
+    if remediation and remediation.get("attempted"):
+        actions_str = "；".join(remediation.get("actions_taken") or []) or "无写操作"
+        rc_str = remediation.get("root_cause") or "未明确"
+        try:
+            evolve_client.record_failure(
+                xc.xiaor_home(),
+                "patrol-selfheal",
+                f"自维护{'成功' if remediation.get('resolved') else '未完全恢复'}：{rc_str[:120]}",
+                f"actions={actions_str[:300]} | remaining={remediation.get('remaining_remediable') or []}",
+            )
+        except (ValueError, OSError):
+            pass
+        if remediation.get("post_checks") is not None:
+            checks = remediation["post_checks"]
+            healed = list(healed) + list(remediation.get("post_healed") or [])
+            heal_failed = list(remediation.get("post_heal_failed") or [])
+            high_issues = list(checks["high_issues"]) + [f"heal_failed:{x}" for x in heal_failed]
+            decision_issues = list(checks["decision_issues"])
+            info_notes = list(checks["info_notes"])
+        if remediation.get("resolved") and not high_issues and not decision_issues:
+            board_line = remediation.get("board_line") or f"自维护已自主收拾：{rc_str}（动作：{actions_str}）"
+            wants_rem_push = (
+                (remediation.get("notify_owner") or alert_levels.get("auto_heal") == "wechat")
+                and bool((cfg.get("channels") or {}).get("wechat_enabled", False))
+                and (checks["wechat_fail"] is None)
+            )
+            pushed = ""
+            if wants_rem_push:
+                wtxt = remediation.get("wechat_text") or f"主人，刚才后台自维护发现并自动收拾了一个异常：{rc_str}。已处理：{actions_str}，目前复检已恢复正常。"
+                try:
+                    pushed = _push_via_alwayson(cfg, wtxt, urgent=bool(remediation.get("urgent")))
+                except Exception as exc:
+                    pushed = f"error:{exc}"
+            state["last_patrol_ts"] = now_ts
+            _save_state(cfg, state, merge_keys=("last_patrol_ts", "last_remediations", "remediate_runs"))
+            _append_history(cfg, "patrol", "info", "自主自维护已恢复", f"{board_line} | push={pushed or 'silent'}")
+            _append_board(cfg, "patrol-selfheal", board_line)
+            res_obj = {
+                "ok": True, "enabled": True, "dry_run": False, "tier": "auto_remediated",
+                "resolved": True, "root_cause": rc_str, "actions_taken": remediation.get("actions_taken") or [],
+                "push": pushed, "board_line": board_line,
+            }
+            print(json.dumps(res_obj, ensure_ascii=False) if as_json else f"[patrol] tier=auto_remediated push={pushed or 'silent'} | {board_line}")
+            return 0
 
     # Tier 3: High-severity or Owner-Decision issues
     sig = _alert_signature(high_issues, decision_issues)
@@ -920,7 +1479,17 @@ def run_patrol(cfg: dict, *, dry: bool = False, if_due: bool = False, force: boo
             f"=== 最近巡检记录 ===\n{_tail(board_dir / 'patrol.md', 10, 2000)}\n"
         )
         tier_name = (cfg.get("patrol") or {}).get("llm", {}).get("patrol_tier", "fast")
-        llm_res = _call_agy(cfg, "xiaor-patrol", tier_name, prompt, PATROL_SCHEMA)
+        if remediation and remediation.get("attempted"):
+            prompt += (
+                "\n=== 刚尝试的自维护收拾结果（仍有残留异常） ===\n"
+                + json.dumps({
+                    "root_cause": remediation.get("root_cause"),
+                    "actions_taken": remediation.get("actions_taken"),
+                    "remaining_remediable": remediation.get("remaining_remediable"),
+                }, ensure_ascii=False, indent=2)
+                + "\n"
+            )
+        llm_res = _call_agy(cfg, "xiaor-patrol", tier_name, prompt, PATROL_SCHEMA, lane="interactive", lock_wait=30)
         if llm_res:
             notify_confirmed = wants_wechat and bool(llm_res.get("notify"))
             urgent = bool(llm_res.get("urgent"))
@@ -946,7 +1515,7 @@ def run_patrol(cfg: dict, *, dry: bool = False, if_due: bool = False, force: boo
 
     # Prune old alert signatures (>48h)
     state["last_alerts"] = {k: v for k, v in last_alerts.items() if now_ts - float(v) < 48 * 3600}
-    _save_state(cfg, state)
+    _save_state(cfg, state, merge_keys=("last_patrol_ts", "last_alerts", "last_remediations", "remediate_runs"))
     _append_history(cfg, "patrol", "error" if high_issues else "warn",
                     f"巡检告警（{notify_tier}）", f"{board_line} | push={pushed or 'silent'}")
     _append_board(cfg, "patrol", board_line)
@@ -1291,7 +1860,7 @@ def _match_due_slot(cfg: dict, state: dict, now_dt: datetime.datetime) -> str | 
     return None
 
 
-@_state_writer
+@_mode_lock("briefing")
 def run_briefing(cfg: dict, *, dry: bool = False, if_due: bool = False, force: bool = False,
                  slot: str | None = None, no_llm: bool = False, as_json: bool = False) -> int:
     if not xc.is_patrol_enabled(cfg) or not (cfg.get("patrol") or {}).get("briefing_enabled", True):
@@ -1365,7 +1934,8 @@ def run_briefing(cfg: dict, *, dry: bool = False, if_due: bool = False, force: b
             + snap_text
         )
         tier_name = (cfg.get("patrol") or {}).get("llm", {}).get("briefing_tier", "fast")
-        llm_res = _call_agy(cfg, "xiaor-briefing", tier_name, prompt, BRIEFING_SCHEMA)
+        llm_res = _call_agy(cfg, "xiaor-briefing", tier_name, prompt, BRIEFING_SCHEMA,
+                            lane="batch", lock_wait=120, fallback_interactive=True)
         if llm_res and (llm_res.get("wechat_text") or "").strip():
             data = _include_morning_diff(cfg, {
                 "headline": (llm_res.get("headline") or "").strip(),
@@ -1427,7 +1997,7 @@ def run_briefing(cfg: dict, *, dry: bool = False, if_due: bool = False, force: b
     # Keep last 14 days
     cutoff_day = (now_dt - datetime.timedelta(days=14)).strftime("%Y-%m-%d")
     state["briefings_sent"] = {k: v for k, v in sent.items() if k[:10] >= cutoff_day}
-    _save_state(cfg, state)
+    _save_state(cfg, state, merge_keys=("briefings_sent",))
 
     ok = not pushed.startswith("error:")
     _append_history(cfg, "briefing", "info" if ok else "error", f"定时简报 · {slot}", f"{data['headline']} (push={pushed})")
