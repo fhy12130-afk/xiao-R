@@ -1,0 +1,31 @@
+{
+  "stage": "P1",
+  "publish_window": {"start": "04:00", "end": "10:00", "timezone": "Asia/Shanghai"},
+  "quotas": {"max_proposals_per_night": 3, "max_releases_per_night": 1, "keep_releases": 10},
+  "observe": {
+    "duration_minutes": 30,
+    "interval_seconds": 60,
+    "heartbeat_max_age_seconds": 180,
+    "ping_timeout_seconds": 30,
+    "max_consecutive_ping_fails": 2,
+    "max_restarts": 2,
+    "max_new_errors": 5
+  },
+  "circuit_breaker": {"window_days": 7, "max_rollbacks_per_module": 2},
+  "review": {"primary_engine": "gemini-agy", "blind_engine": "claude-agy-or-api", "agy_claude_min_remaining_fraction": 0.30},
+  "stages_allowed_modules": {
+    "P0": [],
+    "P1": [],
+    "P2": [],
+    "P3": ["stickers.py", "mobile.py", "patrol.py", "persona.md", "instructions.md"],
+    "P4": ["*"],
+    "P5": ["*"]
+  },
+  "protected_paths": ["router/protected", "router/agy-router-settings.json", "router/releases", "router/current", "router/lkg", "router/core-repo"],
+  "device_risk_tiers": {
+    "low": ["light", "air_purifier", "curtain", "humidifier"],
+    "medium": ["air_conditioner:18-28C", "water_heater_schedule"],
+    "high": ["door_lock", "gas_valve", "heater_plug", "electric_blanket_plug", "camera_power"]
+  },
+  "phone_app_blacklist": ["com.tencent.xin", "com.alipay.iphoneclient", "bank", "securities", "password_manager"]
+}

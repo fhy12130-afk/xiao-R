@@ -1,16 +1,45 @@
 # 更新记录
 
-## 未发布
+## v1.1.0（2026-12-11）小r 受控自迭代、用户画像蒸馏与独立告警
 
-- **小r 集群**位于 `xiaor-cluster/`，包括工作台 `workbench/` 和桌面壳 `desktop-app/`。PR 与主分支推送增加集群测试、静态检查和工作台依赖审计。Windows 打包校验默认工作台 URL，找不到安装包时构建失败。
-- **仓库工具**修复本地密钥扫描对中文路径的处理，收紧示例凭证豁免。CI 独立运行密钥检测。
+### 新增与升级
+
+- **P0 发布、按需测活与确定性回滚（`xiaor-cluster/evolve/`）**
+  - 引入四区分离目录布局：`router/skills/`（技能）、`router/person/`（主人画像，永不进公开仓）、`router/releases/<sha>/` + `current`/`lkg` 原子软链 + `core -> current`（本体代码）与 `router/protected/`（护栏、闸门、测活与回滚脚本）。
+  - 持久化运行态抽离至独立 `router/state/`（带 `.state_ready` 迁移校验与双库冲突保护），切版或回滚不再丢失 SQLite 对话与锁状态；`xiaor_config.py` 原生兼容 `releases/<sha>` 软链解析。
+  - 按需测活（`health_check.sh`）与零模型确定性回滚（`rollback.sh`）：平时零开销，仅在发布后 30 分钟观察期按固定规则校验进程、心跳、严格 `/ping` 响应与新增错误日志；连续失败自动切回 `lkg`、按 `deploy_epoch` 防延迟回调误回滚、对 LKG 持续故障止损并支持 7 天同模块 2 次回滚熔断；配合 `systemd OnFailure=fhy-router-rollback.service` 兜底。
+  - 新增 `harden_root.sh`（支持 `--source` 与 `--allow-user-parent`），通过 `O_NOFOLLOW` + `renameat2` + `ioctl(FS_IOC_SETFLAGS)` 零竞态完成 `root:root` 与内核不可变位 `+i` 加固。
+- **三权复核闸门与专职 `evolver` Worker**
+  - 新增 `evolve_review_gate.py` 与 `evolver_runner.py`：作者（Codex API `gpt-6.2-sol`/`astra`）≠ 主审（Gemini）≠ 盲审（agy 内置 Claude 剩余 >30% 才用，否则自动退回 Claude API），静态检查前移，`deploy` 强制校验阶段门控（默认 `stage: P1`）、非模拟双审决议与候选树 SHA-256 摘要。
+  - 新增 `worker-roles/evolver/` 角色模板与 systemd 观察/发布窗口模板（默认发布窗口 `04:00–10:00`，夜间归并 `03:00`，晨报 `11:30`）。
+- **用户画像蒸馏、技能草稿隔离与目标调研（`router-core/` & `dream-nightly`）**
+  - 新增 `person_store.py`：原始观察（绑定可信来源与事件去重）→ 夜间 `dream-nightly` 按 ≥3 次独立观察升格至 `person/profile.md`（8 维度 + 证据标注 + 冲突替代标注 + 每日 diff）→ 注入对话上下文；支持 `/不对 <条目>` 极性否决（写入 `vetoed.md` 永不回流）与既有 SQLite 偏好同步迁移/撤销。
+  - 新增 `evolve_client.py` 与 8 条确定性主人命令：`/ping`、`/freeze`、`/unfreeze`、`/blind`、`/unblind`、`/rollback`、`/不对`、`/evolve`；技能草稿严格隔离在 `skills/_draft/`（加载器跳过 `_`/`.` 前缀目录），新增 6 段格式目标扩展方案报告（`save_goal_plan` / `approve_goal_plan`）；`patrol.py` 晨报自动附昨晚画像与演进 diff。
+- **独立告警链路与新版 macOS `Router.app` 2.1.0（`agentctl` / `workbench` / `desktop-app` / `router-ui`）**
+  - 告警直接读写 `router/evolve/alerts.jsonl`，完全不依赖 `router_core` 或微信网关；`agentctl overview`/`alerts` 与工作台 `/api/evolve/alerts`、`/api/evolve/status` 均支持游标分页、非回环 ACK 鉴权保护与损坏行容错。
+  - 工作台后端升至 `v1.1.0`，总览页顶部新增未读自迭代告警横幅与一键确认；macOS 原生 `Router.app` 升至 `v2.1.0`，新增 10 秒后台轮询、睡眠唤醒 3 秒补弹 `UNUserNotificationCenter` 原生系统通知与会话 Cookie 源绑定；Legacy `router-ui` 同步兼容。
+- **质量门禁与自动化回归**
+  - 新增 `tests/test_xiaor_evolve.py`（66 项测试 + 57 子测试），CI 补齐 `xiaor-cluster/evolve` 静态检查与脚本语法验证；同时收录前期 `xiaor-cluster` CI 门禁与中文路径密钥扫描修复。
+
+### 从旧版（v1.0 / 实体 `router/core/` 部署）升级步骤
+
+1. **停写与备份**：临时停止 `fhy-router-*.timer` 与 `fhy-router-wechat.service`，备份原 `router/core`、`xiaor.yaml`、`agy-router-settings.json`、`agentctl`、`dream-nightly` 与工作台文件（建议后缀 `.bak-20261211-evolve`）。
+2. **部署 `protected/` 并初始化原子发布结构**：将 `xiaor-cluster/evolve/` 放至 `$XIAOR_HOME/router/protected/`，复制 `policy.default.json` 为 `policy.json`（默认 `stage: P1`），更新 `router-core` 文件后执行：
+   ```bash
+   python3 "$XIAOR_HOME/router/protected/release_mgr.py" --home "$XIAOR_HOME" init --sha v1.1.0
+   ```
+   此命令会自动迁移 `core/state` → `router/state`（写 `.state_ready` 校验）、生成 `releases/v1.1.0` 并原子切换 `current`/`lkg`/`core` 软链。
+3. **迁入既有偏好与更新护栏**：运行一次 `person_store.migrate_from_sqlite()` 迁移原 SQLite 偏好；按 `config-templates/agy-router-settings.json` 补齐 `protected` / `releases` / `current` / `lkg` / `core-repo` / `skills` / `evolver` 写保护。
+4. **启用守护与升级桌面端**：安装 `config-templates/systemd/fhy-router-rollback.service`、`fhy-evolve-observe.*`、`fhy-evolve-window.*` 并为既有 router 服务加 `OnFailure=fhy-router-rollback.service`；重启工作台；在 macOS 执行 `bash xiaor-cluster/desktop-app/macos/build.sh --url <工作台地址> --install` 升级 `Router.app`。
+5. **可选 root 不可变加固**：在 Linux 中枢执行 `sudo bash .../harden_root.sh "$XIAOR_HOME" --source <root暂存目录>`（若 `$XIAOR_HOME` 父目录归普通用户所有可加 `--allow-user-parent`）。
+6. **回退方法**：任意阶段发送 `/freeze` → 停用 `fhy-evolve-*` 定时器 → 将 `router/core` 指回备份目录即可恢复旧版运行方式。
 
 从 `git clone https://github.com/fhy12130-afk/xiao-R.git` 得到的 `xiao-R/` 根目录运行测试，依赖安装见[贡献指南](CONTRIBUTING.md)。
 
 | 系统 | 测试命令 |
 |---|---|
-| 小r 集群与仓库工具 | `python -m pytest -q tests/test_xiaor_cluster_core.py tests/test_xiaor_workbench_sync.py tests/test_repo_tooling.py` |
-| 早期单机原型（`core/`、`src/abs_lab/`、`desktop/`） | `python -m pytest -q --ignore=tests/test_xiaor_cluster_core.py --ignore=tests/test_xiaor_workbench_sync.py --ignore=tests/test_repo_tooling.py` |
+| 小r 集群、自迭代与仓库工具 | `python -m pytest -q tests/test_xiaor_cluster_core.py tests/test_xiaor_workbench_sync.py tests/test_xiaor_evolve.py tests/test_repo_tooling.py` |
+| 早期单机原型（`core/`、`src/abs_lab/`、`desktop/`） | `python -m pytest -q --ignore=tests/test_xiaor_cluster_core.py --ignore=tests/test_xiaor_workbench_sync.py --ignore=tests/test_xiaor_evolve.py --ignore=tests/test_repo_tooling.py` |
 
 以下版本和里程碑属于早期单机原型 abs-lab。
 

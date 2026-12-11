@@ -20,7 +20,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
 from . import __version__
 from .config import load_yaml_safe, settings
-from .routers import chat, mail_proxy, memory, overview, patrol, skills
+from .routers import chat, evolve, mail_proxy, memory, overview, patrol, skills
 from .security import SESSION_COOKIE, WorkbenchAccess, session_cookie, token_matches
 from .services.shell_util import now_iso
 
@@ -123,6 +123,7 @@ async def health() -> dict[str, Any]:
 
 
 app.include_router(overview.router)
+app.include_router(evolve.router)
 app.include_router(chat.router)
 app.include_router(mail_proxy.router)
 app.include_router(memory.router)

@@ -12,6 +12,7 @@ from ..config import settings
 from ..services.agentctl_svc import call_agentctl
 from ..services.memory_parser import resolve_md_path
 from ..services.shell_util import now_iso, parse_json_output, run_cmd
+from .evolve import overview_evolve
 from .mail_proxy import fetch_recent_mail
 from .memory import get_mem_sync_status_data
 from .skills import get_skills_status_data
@@ -193,12 +194,13 @@ async def _build_overview(fresh: bool = False) -> dict[str, Any]:
     agents_registry = _read_agents_registry()
     open_decisions = _read_open_decisions(live_state)
 
-    ultra_quota, mem_sync, skills_sync, recent_mail, targets_summary = await asyncio.gather(
+    ultra_quota, mem_sync, skills_sync, recent_mail, targets_summary, evolve = await asyncio.gather(
         _read_ultra_quota(),
         get_mem_sync_status_data(),
         get_skills_status_data(),
         fetch_recent_mail(limit=8),
         _read_targets_summary(),
+        asyncio.to_thread(_read_evolve),
         return_exceptions=False,
     )
 
@@ -222,7 +224,16 @@ async def _build_overview(fresh: bool = False) -> dict[str, Any]:
         "open_decisions": open_decisions,
         "recent_mail": recent_mail,
         "targets_summary": targets_summary,
+        "evolve": evolve,
     }
+
+
+def _read_evolve() -> dict[str, Any]:
+    try:
+        return overview_evolve()
+    except OSError:
+        return {"unread_alerts": [], "unread_count": None, "stage": None, "frozen": None,
+                "blind": None, "current_sha": None, "lkg_sha": None, "error": "无法读取自迭代状态"}
 
 
 @router.get("")

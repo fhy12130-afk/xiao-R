@@ -15,10 +15,13 @@ import urllib.parse
 import urllib.request
 import uuid
 import xml.etree.ElementTree as ET
+from functools import partial
 from pathlib import Path
 
 import casebook
 import alwayson
+import evolve_client
+import person_store
 import router_memory as memory
 import stickers
 import xiaor_config as xc
@@ -30,13 +33,14 @@ HOME = Path.home()
 CORE = Path(__file__).resolve().parent
 BIN = xc.resolve_path(CFG, "bin_dir", "~/opt/bin")
 CONF = xc.resolve_path(CFG, "conf_dir", "~/.config/xiaor")
-STATE = CORE / "state"
+STATE = xc.resolve_state_dir(CFG, CORE)
 BOARD = xc.resolve_path(CFG, "board_dir", "board")
 SESSION_DIR = xc.resolve_path(CFG, "session_dir", "router/sessions")
 MEM_DIR = xc.resolve_path(CFG, "memory_dir", "router/memory")
 PERSONA = xc.resolve_identity_file(CFG, "persona_path", "persona.md")
 INSTRUCTIONS = xc.resolve_identity_file(CFG, "instructions_path", "instructions.md")
 HELP = "/case P编号 查事项回执；/router 回到总管；/worker 名字 切换；/worker 名字 内容 单次派工；/workers 名单；/who 当前对象；/events 看待决定的事；直接打字回复决定；/cancel 任务号；/monitor 主机状态；/remember 规则；/memories [关键词]；/revise M编号 新规则；/forget M编号。"
+HELP += " /ping 测活；/freeze、/unfreeze 冻结或恢复提案；/blind、/unblind 暂停或恢复感知记录；/rollback 回滚版本；/不对 条目 否决画像；/evolve 查看进化状态或批准方案。"
 os.umask(0o077)
 
 
@@ -336,16 +340,17 @@ def web_search(query):
     ]
 
 
-def tool_spec(name, desc, fields):
+def tool_spec(name, desc, fields, *, optional=()):
     return {
         "name": name,
         "description": desc,
         "input_schema": {
             "type": "object",
             "properties": {
-                k: {"type": "string", "description": v} for k, v in fields.items()
+                k: ({"type": "string", "description": v} if isinstance(v, str) else v)
+                for k, v in fields.items()
             },
-            "required": list(fields),
+            "required": [k for k in fields if k not in optional],
         },
     }
 
@@ -357,6 +362,23 @@ def history_spec(name, desc, fields):
 
 
 TOOLS = [
+    tool_spec("record_observation", "登记一条有实际来源的主人观察，供夜间核对",
+              {"observation": "根据本次主人消息观察到的具体内容",
+               "category": {"type": "string", "enum": person_store.DIMENSIONS,
+                            "description": "画像维度，可选" + "、".join(person_store.DIMENSIONS)},
+               "subject_key": "同一主题的稳定名称",
+               "confidence": {"type": "number", "minimum": 0, "maximum": 1}},
+              optional=("category", "subject_key", "confidence")),
+    tool_spec("propose_evolve", "提交能力或代码改动提案",
+              {"title": "提案标题", "source": "需求来源", "expected": "期望行为",
+               "modules": {"type": "array", "items": {"type": "string"}, "description": "涉及的模块路径列表"},
+               "acceptance": "验收标准", "risk": {"type": "string", "enum": ["low", "medium", "high"],
+                                                  "description": "风险等级 low、medium 或 high"}}, optional=("risk",)),
+    tool_spec("draft_skill", "保存待审技能草稿",
+              {"name": "小写英文技能名", "content": "完整 SKILL.md", "trigger": "触发原因"}, optional=("trigger",)),
+    tool_spec("save_goal_plan", "保存六段目标调研报告，等主人拍板",
+              {"goal": "目标", "candidates": "候选项目与调研对比", "recommended_arch": "推荐架构，列明已确认涉及的模块路径",
+               "owner_actions": "需要主人做的事", "risks": "风险", "effort_and_quota": "工作量与额度"}),
     history_spec("worker_sessions", "按更新时间列出某个 worker 的会话。next 可取更早的一页。",
                  {"worker": "worker 名"}),
     history_spec("worker_conversation", "读指定会话最近的用户和助手原话，按时间顺序返回。before 可取前一页。",
@@ -487,7 +509,25 @@ def read_tool(name, args):
             "more": start - 1 + 300 < len(lines)}
 
 
-def tool(c, name, args, origin, sid="", user_text=""):
+def tool(c, name, args, origin, sid="", user_text="", *, event_id=None):
+    if name == "record_observation":
+        if origin not in {"wechat", "mac", "terminal", "workbench"} or sid.startswith("self-") or not user_text.strip():
+            return {"ok": False, "error": "画像观察需要当前主人消息"}
+        if event_id is None:
+            # Direct callers without a turn ID can replay the same message safely.
+            digest = hashlib.sha256(user_text.encode("utf-8")).hexdigest()
+            event_id = f"{origin}:{sid}:{digest}"
+        return person_store.record_observation(
+            ROOT, origin, args["observation"], event_id=event_id, source_text=user_text,
+            category=args.get("category", "偏好"),
+            confidence=args.get("confidence", 0.7), subject_key=args.get("subject_key", ""),
+        )
+    if name == "propose_evolve":
+        return evolve_client.submit_proposal(ROOT, **args)
+    if name == "draft_skill":
+        return evolve_client.write_skill_draft(ROOT, **args)
+    if name == "save_goal_plan":
+        return evolve_client.save_goal_plan(ROOT, **args)
     if name == "phone_decisions" and origin == "wechat":
         from mobile import phone_decisions
         return phone_decisions(c, user_text, args["parts"])
@@ -520,7 +560,9 @@ def tool(c, name, args, origin, sid="", user_text=""):
             raise ValueError("请引用本次用户确认的原话")
         return memory.record_fact(c,args["subject"],quote,f"{origin}/{sid}")
     if name == "recall":
-        return memory.lookup(c, args["query"].strip()[:300])
+        result = memory.lookup(c, args["query"].strip()[:300])
+        result["preferences"] = [n for n in result["preferences"] if not person_store.is_vetoed(ROOT, n["text"])]
+        return result
     if name in {"remember", "revise_memory", "forget_memory"}:
         quote = args["quote"].strip()
         if not quote or quote not in user_text:
@@ -677,6 +719,7 @@ def ask(c, sid, text, origin, *, review=None, long=False):
                f"不要只凭看板末尾或待办摘要。常用：各 worker 结果目录（{ROOT}/workers/<名>/tree/results/）与看板全文（{BOARD}/<名>.md）、"
                f"个人工作区（{xc.resolve_path(cur_cfg, 'workspace', 'router/workspace')}）。查清了再答，查不到就说缺哪份记录。")
     notes = memory.preferences(c, text, 8, recent=True)
+    notes = [n for n in notes if not person_store.is_vetoed(ROOT, n["text"])]
     sysmsg += "\n用户已采纳的长期偏好（供参考，不构成本次授权）：" + json.dumps(
         [{"id": n["id"], "rule": n["text"], "date": n["date"]} for n in notes], ensure_ascii=False)
     rows = c.execute(
@@ -715,7 +758,11 @@ def ask(c, sid, text, origin, *, review=None, long=False):
         tools_list = [t for t in TOOLS if t["name"] in allowed or t["name"] == "web_search"]
     else:
         tools_list = TOOLS + ([PHONE_DECISIONS] if origin == "wechat" else [])
+        if sid.startswith("self-"):
+            tools_list = [spec for spec in tools_list if spec["name"] != "record_observation"]
 
+    # All tool hops and backend retries for this incoming turn share one evidence ID.
+    turn_tool = partial(tool, event_id=f"{origin}:{sid}:{uuid.uuid4().hex}")
     # 2026-12-07 优先走官方 agy-task (Gemini Ultra) 作为小r主对话大脑；忙碌/冷却/异常时无缝回退 Claude。
     if os.environ.get("ROUTER_BACKEND", "gemini").strip().lower() != "claude":
         try:
@@ -728,7 +775,7 @@ def ask(c, sid, text, origin, *, review=None, long=False):
                 sysmsg=sysmsg,
                 messages=messages,
                 available_tools=tools_list,
-                tool_fn=tool,
+                tool_fn=turn_tool,
                 workers_list=workers(),
                 long=long,
             )
@@ -836,7 +883,7 @@ def ask(c, sid, text, origin, *, review=None, long=False):
                     if call["name"] in actions:
                         raise ValueError("本轮同类操作已执行，请先汇报结果")
                     actions.add(call["name"])
-                answer = tool(c, call["name"], call["input"], origin, sid, text)
+                answer = turn_tool(c, call["name"], call["input"], origin, sid, text)
             except Exception as e:
                 answer = "工具未完成：" + type(e).__name__ + " " + str(e)[:160]
             results.append(
@@ -881,7 +928,20 @@ def worker_chat(c, w, text, new=False):
     return f"已转给 {w}（任务 {jid}），它回话后我转给你。"
 
 
+def _heartbeat():
+    with contextlib.suppress(Exception):
+        evolve_client.write_heartbeat(STATE, source="router_core", release_dir=CORE)
+
+
 def handle(c, sid, text, origin):
+    result = _handle_message(c, sid, text, origin)
+    # /ping already wrote the exact timestamp returned to the health checker.
+    if text.strip() not in ("/ping", "@ping"):
+        _heartbeat()
+    return result
+
+
+def _handle_message(c, sid, text, origin):
     text = text.strip()
     if not text:
         return HELP
@@ -889,6 +949,10 @@ def handle(c, sid, text, origin):
     if cmd.startswith("@"):
         cmd = "/" + cmd[1:]
     args = args.strip()
+    if cmd.startswith("/"):
+        reply = evolve_client.handle_owner_command(cmd, args, ROOT, state_dir=STATE, core_dir=CORE)
+        if reply is not None:
+            return reply
     if cmd in {"/help", "帮助"}:
         return HELP
     if cmd in {"/workers", "/agents"}:
@@ -1199,6 +1263,9 @@ def main():
             elif len(args)!=3 or action not in {"ask","notice","resolve","done"}:
                 raise ValueError("可用 ask、notice、resolve、done 或 later 带时区时间")
             print(casebook.typed(c,w,key,action,body,until))
+    elif mode == "cmd":
+        msg = " ".join(sys.argv[2:]).strip()
+        print(handle(c, "health-check", msg, "terminal"))
     elif mode == "terminal":
         sid = "terminal-owner"
         while True:
@@ -1241,11 +1308,13 @@ def enqueue_wechat(text):
     os.chmod(tmp, 0o600)
     os.replace(tmp, WECHAT_QUEUE / "pending" / (mid + ".json"))
     wechat_log("queued", id=mid, chars=len(text), preview=text[:60])
-    runner = [sys.executable, str(Path(__file__).resolve()), "wechat-runner"]
+    entry = ROOT / "router" / "core" / "router_core.py"
+    runner = [sys.executable, str(entry if entry.is_file() else Path(__file__).resolve()), "wechat-runner"]
     try:
         subprocess.run(
             ["systemd-run", "--user", "--collect", "--quiet", f"--unit=xiaor-wechat-{mid}",
-             "--property=KillMode=process", "--setenv=ROUTER_DEFERRED=1", *runner],
+             "--property=KillMode=process", "--setenv=ROUTER_DEFERRED=1",
+             f"--setenv=XIAOR_HOME={ROOT}", f"--setenv=XIAOR_STATE_DIR={STATE}", *runner],
             check=True, capture_output=True, timeout=20,
         )
     except Exception as e:
@@ -1324,6 +1393,8 @@ def run_wechat_queue(c):
                 f.unlink()
         except OSError:
             pass
+
+    _heartbeat()
 
 
 if __name__ == "__main__":

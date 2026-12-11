@@ -1,0 +1,9 @@
+[Unit]
+Description=Check the active Xiaor release observation
+
+[Service]
+Type=oneshot
+Environment=XIAOR_HOME=%h/.xiaor
+ExecStart=/bin/bash ${XIAOR_HOME}/router/protected/health_check.sh
+TimeoutStartSec=4min
+UMask=0077

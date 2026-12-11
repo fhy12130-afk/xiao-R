@@ -1,0 +1,9 @@
+[Unit]
+Description=Process Xiaor proposals and skill drafts during the publish window
+
+[Service]
+Type=oneshot
+Environment=XIAOR_HOME=%h/.xiaor
+# Run both queues even when one contains a failed proposal.
+ExecStart=/bin/sh -c 'rc=0; /usr/bin/python3 -B "$$1" --once || rc=$$?; /usr/bin/python3 -B "$$1" --process-skill-drafts || rc=$$?; exit "$$rc"' sh ${XIAOR_HOME}/router/protected/evolver_runner.py
+UMask=0077

@@ -1,0 +1,557 @@
+"""Owner controls and file-based handoff to the evolution supervisor."""
+from __future__ import annotations
+
+from contextlib import contextmanager
+from datetime import datetime
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from zoneinfo import ZoneInfo
+
+import xiaor_config as xc
+
+
+DEFAULT_FLAGS = {
+    "frozen": False, "frozen_at": "", "frozen_reason": "",
+    "blind": False, "blind_at": "", "blind_reason": "",
+}
+
+
+def _now():
+    return datetime.now().astimezone()
+
+
+def _data(home, *parts):
+    """Writable data directories must never redirect into a release or protected/."""
+    path = Path(home).resolve().joinpath("router", *parts)
+    if path.resolve() != path:
+        raise ValueError(f"数据路径包含软链或越界路径：{path.name}")
+    return path
+
+
+def _json(path, default):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return default
+
+
+def _rows(path):
+    try:
+        with path.open(encoding="utf-8", errors="replace") as stream:
+            for line in stream:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(row, dict):
+                    yield row
+    except FileNotFoundError:
+        return
+
+
+def _atomic(path, content):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as output:
+        tmp = Path(output.name)
+        try:
+            output.write(content.encode("utf-8"))
+            output.flush()
+            os.fsync(output.fileno())
+            output.close()
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def _dump(path, data):
+    _atomic(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+
+
+@contextmanager
+def _lock(home, *, shared=False):
+    directory = _data(home, "evolve")
+    directory.mkdir(parents=True, exist_ok=True)
+    mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+    fd = os.open(directory / ".evolve.lock", os.O_CREAT | os.O_NOFOLLOW | os.O_RDONLY, 0o600)
+    try:
+        fcntl.flock(fd, mode)
+        # Older publishers and alert clients flock the directory inode. Take it
+        # second so these installations can share the transition to .evolve.lock.
+        dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fcntl.flock(dir_fd, mode)
+            yield
+        finally:
+            os.close(dir_fd)
+    finally:
+        os.close(fd)
+
+
+def _release(directory):
+    entry = Path(directory)
+    directory = entry.resolve()
+    try:
+        meta = _json(directory / ".release_meta.json", {})
+        if isinstance(meta, dict):
+            value = meta.get("sha") or meta.get("release") or meta.get("commit")
+            if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", value.strip()):
+                return value.strip()
+    except (OSError, ValueError):
+        pass
+    if directory.parent.name == "releases" and (not entry.is_symlink() or directory.is_dir()):
+        return directory.name
+    if entry.name in ("current", "lkg") and entry.is_symlink() and directory.is_dir():
+        return directory.name
+    return None
+
+
+def write_heartbeat(state_dir, source="router_core", release_dir=None):
+    state_dir = Path(state_dir)
+    router = state_dir.parent if state_dir.parent.name == "router" else xc.xiaor_home() / "router"
+    if release_dir is not None and Path(release_dir).parent.name == "router":
+        router = Path(release_dir).parent
+    # A running process may have been launched before current switched.
+    # Prefer its pinned directory; use current for installations with a plain core.
+    release = _release(release_dir) if release_dir is not None else None
+    if not release and (router / "current").is_symlink():
+        release = _release(router / "current")
+    if not release and release_dir is None:
+        release = _release(router / "core")
+    now = _now()
+    data = {"ts": now.timestamp(), "iso": now.isoformat(), "release": release or "core",
+            "source": source, "pid": os.getpid()}
+    _dump(state_dir / "heartbeat.json", data)
+    return data
+
+
+def read_flags(home):
+    with _lock(home, shared=True):
+        return _read_flags_unlocked(home)
+
+
+@contextmanager
+def sensing_allowed(home):
+    """Hold the flags snapshot until the sensor observation has been committed."""
+    with _lock(home, shared=True):
+        try:
+            allowed = _read_flags_unlocked(home)["blind"] is False
+        except (OSError, ValueError):
+            allowed = False
+        yield allowed
+
+
+def _read_flags_unlocked(home):
+    values = _json(_data(home, "evolve", "flags.json"), {})
+    if not isinstance(values, dict):
+        raise ValueError("flags.json 需为对象")
+    return {**DEFAULT_FLAGS, **values}
+
+
+def update_flag(home, key, val, reason=""):
+    if key not in ("frozen", "blind") or not isinstance(val, bool):
+        raise ValueError("未知开关或无效状态")
+    with _lock(home):
+        flags = _read_flags_unlocked(home)
+        flags[key] = val
+        flags[f"{key}_at"] = _now().isoformat() if val else ""
+        flags[f"{key}_reason"] = str(reason).strip() if val else ""
+        _dump(_data(home, "evolve", "flags.json"), flags)
+    return flags
+
+
+def record_failure(home, source, summary, detail=""):
+    now = _now()
+    row = {"ts": now.timestamp(), "iso": now.isoformat(), "source": source,
+           "summary": summary, "detail": detail}
+    with _lock(home):
+        path = _data(home, "evolve", "failures.jsonl")
+        with path.open("a", encoding="utf-8") as stream:
+            if os.fstat(stream.fileno()).st_nlink != 1:
+                raise ValueError("拒绝追加到硬链文件")
+            stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+    return row
+
+
+def _document(meta, title, sections):
+    # JSON scalars on individual YAML frontmatter lines survive punctuation/newlines.
+    front = "\n".join(f"{key}: {json.dumps(value, ensure_ascii=False)}" for key, value in meta.items())
+    body = "\n\n".join(f"## {caption}\n\n{value}" for caption, value in sections)
+    return f"---\n{front}\n---\n\n# {title}\n\n{body}\n"
+
+
+def _render(value):
+    if isinstance(value, (list, tuple)):
+        return "\n".join("- " + _render(x) for x in value)
+    if isinstance(value, dict):
+        return "\n".join(f"{k}：{_render(v)}" for k, v in value.items())
+    return str(value or "").strip()
+
+
+def _new_id(directory, title, now):
+    slug = re.sub(r"[^a-z0-9_-]+", "-", title.lower()).strip("-_")[:40]
+    if not slug:
+        slug = hashlib.sha256(title.encode()).hexdigest()[:10]
+    base = f"{now:%Y%m%d-%H%M%S}-{slug}"
+    proposal_id = base
+    suffix = 1
+    while (directory / (proposal_id + ".md")).exists():
+        suffix += 1
+        proposal_id = f"{base}-{suffix}"
+    return proposal_id
+
+
+def _policy(home):
+    return _json(Path(home) / "router/protected/policy.json", {})
+
+
+def _protected_module(home, module, policy):
+    path = Path(module)
+    if (not path.parts or path.is_absolute() or path.as_posix() != module or not re.fullmatch(r"[\w./-]+", module)
+            or module.startswith("-")
+            or any(part in ("..", ".git", "protected") for part in path.parts)):
+        return True
+    names = {"router/protected", "router/releases", "router/current", "router/lkg", "router/core-repo",
+             "router/agy-router-settings.json", "workers/evolver", "worker-roles/evolver", "router/evolve",
+             "router/state", ".release_meta.json", "worktrees", *policy.get("protected_paths", ())}
+    root = Path(home).resolve()
+    blocked = [root / name for name in names]
+    for candidate in (root / path, root / "router" / path):
+        if any(candidate.is_relative_to(base) or candidate.resolve().is_relative_to(base.resolve())
+               for base in blocked):
+            return True
+    return False
+
+
+def _proposal_text(value):
+    """Keep embedded Markdown from being interpreted as another proposal field."""
+    pattern = (r"^(?:[#*-]+\s*)?(?:来源|source|期望行为|expected(?: behavior)?|requirement|"
+               r"涉及模块|modules|验收标准|acceptance(?: criteria)?|风险等级|risk(?: level)?)\s*(?:[:：]|$)")
+    lines = []
+    for line in value.splitlines():
+        label = line.strip().replace("**", "").replace("_", " ")
+        lines.append("> " + line if label == "---" or re.match(pattern, label, re.I) else line)
+    return "\n".join(lines)
+
+
+def _submit(home, title, source, expected, modules, acceptance, risk, plan_id=""):
+    """Called with the evolve lock held."""
+    if isinstance(modules, str):
+        modules = [modules]
+    if (not isinstance(modules, (tuple, list)) or not modules
+            or not all(isinstance(m, str) and m.strip() for m in modules)):
+        return {"ok": False, "error": "需要填写涉及模块"}
+    policy = _policy(home)
+    if any(_protected_module(home, module, policy) for module in modules):
+        return {"ok": False, "error": "涉及模块含 protected 或不允许的模块路径"}
+    if risk not in ("low", "medium", "high"):
+        return {"ok": False, "error": "风险等级须为 low、medium 或 high"}
+    source = _render(source)
+    title = " ".join(str(title or "").split())
+    expected, acceptance = _render(expected), _render(acceptance)
+    if not all((title, str(source or "").strip(), expected, acceptance, str(risk or "").strip())):
+        return {"ok": False, "error": "提案缺少标题、来源、期望行为、验收标准或风险等级"}
+
+    zone = policy.get("publish_window", {}).get("timezone")
+    now = datetime.now(ZoneInfo(zone)) if zone else _now()
+    inbox = _data(home, "evolve", "inbox")
+    day = now.strftime("%Y%m%d")
+    ledger = _data(home, "evolve", ".proposal-count.json")
+    history = _json(ledger, {})
+    # Keep quota and nightly review IDs after the supervisor consumes the inbox.
+    items = history.get("items", {}) if history.get("day") == day else {}
+    approved = history.get("approved", {})
+    if plan_id in approved:
+        return {"ok": True, "id": approved[plan_id], "already_approved": True}
+    for existing in inbox.glob("*.md"):
+        if existing.is_symlink() or not existing.is_file():
+            continue
+        dated_name = re.match(r"^(\d{8})-", existing.stem)
+        file_day = (dated_name[1] if dated_name else
+                    datetime.fromtimestamp(existing.stat().st_mtime, now.tzinfo).strftime("%Y%m%d"))
+        if file_day == day:
+            items.setdefault(existing.stem, "")
+        # Recover after an interrupted ledger write.
+        if plan_id or source.startswith("dream-nightly/"):
+            meta = _header(existing)
+            if (plan_id and meta.get("plan_id") == plan_id
+                    or existing.stem in items and meta.get("origin") == source and source.startswith("dream-nightly/")):
+                if plan_id:
+                    approved[plan_id] = existing.stem
+                if existing.stem in items:
+                    items[existing.stem] = source
+                _dump(ledger, {"day": day, "items": items, "approved": approved})
+                return {"ok": True, "id": existing.stem, "existing": True}
+    if source.startswith("dream-nightly/"):
+        for item_id, old_source in items.items():
+            if old_source == source:
+                return {"ok": True, "id": item_id, "existing": True}
+    if _read_flags_unlocked(home)["frozen"]:
+        return {"ok": False, "error": "frozen：进化已冻结"}
+    if len(items) >= int(policy.get("quotas", policy).get("max_proposals_per_night", 3)):
+        return {"ok": False, "error": "quota：当晚提案数已达上限"}
+    item_id = _new_id(inbox, title, now)
+    while item_id in items:
+        item_id += "-2"
+    meta = {"id": item_id, "title": title, "origin": source,
+            "created_at": now.isoformat()}
+    if plan_id:
+        meta["plan_id"] = plan_id
+    sections = [("来源", _proposal_text(source)), ("期望行为", _proposal_text(expected)),
+                ("涉及模块", _render(modules)), ("验收标准", _proposal_text(acceptance)), ("风险等级", risk)]
+    path = _data(home, "evolve", "inbox", item_id + ".md")
+    doc = _document(meta, _proposal_text(title), sections)
+    if len(doc.encode("utf-8")) > 128 * 1024:
+        return {"ok": False, "error": "提案超过 128 KiB"}
+    _atomic(path, doc)
+    items[item_id] = source
+    if plan_id:
+        approved[plan_id] = item_id
+    _dump(ledger, {"day": day, "items": items, "approved": approved})
+    return {"ok": True, "id": item_id, "path": str(path)}
+
+
+def submit_proposal(home, *, title, source, expected, modules, acceptance, risk="low"):
+    with _lock(home):
+        return _submit(home, title, source, expected, modules, acceptance, risk)
+
+
+def write_skill_draft(home, name, content, trigger=""):
+    if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{1,48}", name):
+        return {"ok": False, "error": "无效技能名"}
+    if not isinstance(content, str) or not content.strip():
+        return {"ok": False, "error": "技能草稿为空"}
+    with _lock(home):
+        path = _data(home, "skills", "_draft", name, "SKILL.md")
+        meta = _data(home, "skills", "_draft", name, "_meta.json")
+        _atomic(path, content.rstrip() + "\n")
+        _dump(meta, {"name": name, "trigger": trigger, "updated_at": _now().isoformat()})
+    return {"ok": True, "name": name, "path": str(path)}
+
+
+def save_goal_plan(home, *, goal, candidates, recommended_arch, owner_actions, risks, effort_and_quota):
+    sections = [(caption, _render(value)) for caption, value in (
+        ("目标", goal), ("候选项目对比", candidates), ("推荐架构", recommended_arch),
+        ("需要主人做的事", owner_actions), ("风险", risks), ("工作量与额度", effort_and_quota))]
+    if not all(value for _, value in sections):
+        return {"ok": False, "error": "目标方案六段均需填写"}
+    title = " ".join(sections[0][1].split())
+    with _lock(home):
+        now = _now()
+        plans = _data(home, "evolve", "plans")
+        item_id = _new_id(plans, title, now)
+        meta = {"id": item_id, "title": title, "created_at": now.isoformat()}
+        if isinstance(recommended_arch, dict) and "modules" in recommended_arch:
+            meta["plan_modules"] = recommended_arch["modules"]
+        else:
+            # Only names in the recommended architecture describe the intended scope.
+            meta["plan_modules"] = list(dict.fromkeys(re.findall(
+                r"(?<![\w./-])([A-Za-z0-9_/-]+\.(?:py|sh|md|json|yaml))(?![\w./-])", sections[2][1])))
+        path = _data(home, "evolve", "plans", item_id + ".md")
+        _atomic(path, _document(meta, title, sections))
+    return {"ok": True, "id": item_id, "path": str(path)}
+
+
+def approve_goal_plan(home, plan_id):
+    if not isinstance(plan_id, str) or not re.fullmatch(r"[\w-]{1,120}", plan_id):
+        return {"ok": False, "error": "无效方案 ID"}
+    with _lock(home):
+        path = _data(home, "evolve", "plans", plan_id + ".md")
+        if not path.is_file():
+            return {"ok": False, "error": "未找到方案"}
+        plan = path.read_text(encoding="utf-8")
+        body = plan.split("---\n", 2)[-1].strip()
+        title = next((s[2:].strip() for s in body.splitlines() if s.startswith("# ")), plan_id)
+        modules = _header(path).get("plan_modules")
+        return _submit(home, title, f"主人批准目标方案 {plan_id}", body,
+                       modules or ["待明确涉及模块"], f"按已批准方案验证目标：{title}", "high", plan_id)
+
+
+def _header(path):
+    meta = {}
+    with path.open(encoding="utf-8", errors="replace") as stream:
+        if stream.readline().strip() != "---":
+            return meta
+        for line in stream:
+            if line.strip() == "---":
+                break
+            key, _, raw = line.partition(":")
+            try:
+                meta[key] = json.loads(raw)
+            except ValueError:
+                meta[key] = raw.strip()
+    return meta
+
+
+def unread_alert_count(home):
+    with _lock(home, shared=True):
+        return _unread_alert_count_unlocked(home)
+
+
+def _unread_alert_count_unlocked(home):
+    return sum(1 for row in _rows(_data(home, "evolve", "alerts.jsonl"))
+               if not any(row.get(k) for k in ("read", "read_at", "acked", "acknowledged_at"))
+               and row.get("status") not in ("read", "acked", "resolved"))
+
+
+def _release_line(row):
+    action = row.get("action") or row.get("event") or row.get("type") or "发布记录"
+    version = row.get("sha") or row.get("release") or row.get("to") or row.get("version") or ""
+    if action == "rollback" and row.get("lkg"):
+        version = f"{version} → {row['lkg']}"
+    return " ".join(str(x) for x in (action, version, row.get("reason")) if x)
+
+
+def format_evolve_status(home):
+    with _lock(home, shared=True):
+        return _format_evolve_status_unlocked(home)
+
+
+def _format_evolve_status_unlocked(home):
+    router = Path(home) / "router"
+    flags = _read_flags_unlocked(home)
+    evolve = _data(home, "evolve")
+    versions = [f"{k}={_release(router / k) or '未设置'}" for k in ("current", "lkg")]
+    observe = _json(evolve / "observe.json", {})
+    recent = list(_rows(evolve / "releases.jsonl"))[-3:]
+    observation = "未开启"
+    if observe.get("active"):
+        observation = f"观察中 {observe.get('sha') or ''}，已检查 {observe.get('checks', 0)} 次"
+    pending = sum(not (evolve / "plans" / (p.stem + ".json")).exists() for p in (evolve / "inbox").glob("*.md"))
+    lines = ["进化状态 " + "  ".join(versions)]
+    for key, label in (("frozen", "冻结"), ("blind", "盲模式")):
+        reason = flags.get(key + "_reason", "") if flags[key] else ""
+        lines.append(f"{label} ({key}) {'开启' if flags[key] else '关闭'} {reason}".rstrip())
+    lines += ["观察期 " + observation,
+              f"待处理提案 {pending}",
+              f"待审技能草稿 {len(list(_data(home, 'skills', '_draft').glob('*/SKILL.md')))}",
+              f"未读告警 {_unread_alert_count_unlocked(home)}",
+              "最近发布/回滚 " + ("\n" + "\n".join(_release_line(r) for r in recent) if recent else "无")]
+    approved = _json(evolve / ".proposal-count.json", {}).get("approved", {})
+    plans = [p for p in sorted((evolve / "plans").glob("*.md"), reverse=True)
+             if p.stem not in approved and not p.is_symlink()]
+    if plans:
+        lines.append(f"待拍板方案 {len(plans)}（/evolve approve-plan <id>）")
+        for p in plans[:5]:
+            title = " ".join(str(_header(p).get("title", "")).split())[:48]
+            lines.append(f"{p.stem}  {title}".rstrip())
+    return "\n".join(lines)
+
+
+def _timestamp(row):
+    for key in ("ts", "iso", "timestamp", "created_at", "at", "time"):
+        raw = row.get(key)
+        if raw is None:
+            continue
+        try:
+            return float(raw)
+        except (ValueError, TypeError):
+            try:
+                return datetime.fromisoformat(str(raw).replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                continue
+    return 0
+
+
+def format_morning_diff(home):
+    with _lock(home, shared=True):
+        return _format_morning_diff_unlocked(home)
+
+
+def _format_morning_diff_unlocked(home):
+    now = time.time()
+    cutoff = now - 86400
+    sections = []
+    evolve = _data(home, "evolve")
+
+    def recent_files(directory, pattern):
+        return sorted(p for p in directory.glob(pattern)
+                      if not p.is_symlink() and p.is_file() and cutoff <= p.stat().st_mtime <= now)
+
+    def summarize(label, items, limit=60):
+        if items:
+            sample = "、".join(" ".join(item.split()) for item in items)
+            sections.append(f"{label}（{len(items)}） " + (sample[:limit-1] + "…" if len(sample) > limit else sample))
+
+    import person_store
+    changes = []
+    for p in recent_files(_data(home, "person", "diffs"), "*.md"):
+        for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.strip() and not line.startswith("#") and not person_store.is_vetoed(home, line):
+                changes.append(line.strip().removeprefix("- "))
+    summarize("画像变化", changes)
+    skills = _data(home, "skills")
+    for path, pattern, title in ((skills, "*/SKILL.md", "新技能"), (skills / "_draft", "*/SKILL.md", "技能草稿")):
+        summarize(title, [p.parent.name for p in recent_files(path, pattern)], 30)
+    summarize("发布/回滚", [_release_line(row) for row in _rows(evolve / "releases.jsonl")
+                          if cutoff <= _timestamp(row) <= now], 50)
+    approved = _json(evolve / ".proposal-count.json", {}).get("approved", {})
+    plans = [p for p in recent_files(evolve / "plans", "*.md") if p.stem not in approved]
+    summarize("待拍板方案", [str(_header(p).get("title", p.stem)) for p in plans], 50)
+    return "\n".join(sections)
+
+
+def _rollback(home, reason):
+    base = Path(home).resolve()
+    protected = base / "router/protected"
+    script = protected / "rollback.sh"
+    if script.is_file():
+        argv = ["/bin/bash", str(script)]
+    else:
+        manager = protected / "release_mgr.py"
+        if not manager.is_file():
+            return "未安装 rollback.sh 或 release_mgr.py，无法执行回滚。"
+        argv = [sys.executable, str(manager), "rollback"]
+    reason = "主人手动 /rollback" + (" " + reason if reason else "")
+    result = subprocess.run(argv + ["--reason", reason], cwd=base, env={**os.environ, "XIAOR_HOME": str(base)},
+                            capture_output=True, text=True, timeout=120)
+    output = (result.stdout if result.returncode == 0 else result.stderr or result.stdout).strip()
+    # The supervisor also exits successfully for an in-flight or debounced rollback.
+    if result.returncode == 0:
+        return output[-1500:] or "已执行回滚命令。"
+    return f"回滚失败 ({result.returncode})" + ("\n" + output[-1500:] if output else "")
+
+
+def handle_owner_command(cmd, args, home, state_dir=None, core_dir=None):
+    args = str(args or "").strip()
+    switches = {"/freeze": ("frozen", True), "/unfreeze": ("frozen", False),
+                "/blind": ("blind", True), "/unblind": ("blind", False)}
+    try:
+        if cmd == "/ping":
+            router = Path(home) / "router"
+            core_dir = core_dir or router / "core"
+            if state_dir is None:
+                state_dir = xc.resolve_state_dir(core_dir=core_dir, home=home)
+            heartbeat = write_heartbeat(state_dir, release_dir=core_dir)
+            return f"pong {heartbeat['release']} {heartbeat['iso']}"
+        if cmd in switches:
+            key, val = switches[cmd]
+            update_flag(home, key, val, args)
+            label = "进化冻结" if key == "frozen" else "盲模式"
+            return label + ("已开启" if val else "已关闭") + (f"（{args}）" if val and args else "")
+        if cmd == "/rollback":
+            return _rollback(home, args)
+        if cmd == "/不对":
+            if not args:
+                return "用法：/不对 <画像条目>"
+            import person_store
+            result = person_store.veto_entry(home, args)
+            return result.get("message") or result.get("error") or f"已否决，移除 {result.get('removed', 0)} 条画像。"
+        if cmd == "/evolve":
+            if not args:
+                return format_evolve_status(home)
+            words = args.split()
+            if len(words) == 2 and words[0] == "approve-plan":
+                result = approve_goal_plan(home, words[1])
+                return ("方案已转为提案 " + result["id"]) if result["ok"] else result["error"]
+            return "用法：/evolve 或 /evolve approve-plan <id>"
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        return f"{cmd} 失败：{exc}"
+    return None

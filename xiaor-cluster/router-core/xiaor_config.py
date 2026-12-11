@@ -42,6 +42,11 @@ DEFAULT_CONFIG: dict = {
         "jobs_dir": "jobs",
         "secrets_dir": "secrets",
         "memory_dir": "router/memory",
+        "state_dir": "router/state",
+        "person_dir": "router/person",
+        "evolve_dir": "router/evolve",
+        "protected_dir": "router/protected",
+        "skills_draft_dir": "router/skills/_draft",
         "session_dir": "router/sessions",
         "stickers_dir": "router/stickers",
         "exec_settings": "router/agy-router-settings.json",
@@ -116,7 +121,37 @@ def xiaor_home() -> Path:
     here = Path(__file__).resolve()
     if here.parent.name == "core" and here.parent.parent.name == "router":
         return here.parent.parent.parent
+    if here.parent.parent.name == "releases" and here.parent.parent.parent.name == "router":
+        return here.parent.parent.parent.parent
+    abs_here = Path(os.path.abspath(__file__))
+    if abs_here.parent.name in ("core", "current") and abs_here.parent.parent.name == "router":
+        return abs_here.parent.parent.parent
     return Path.home() / ".xiaor"
+
+
+def resolve_state_dir(cfg=None, core_dir=None, *, home=None) -> Path:
+    """Select the migrated state or the legacy one without creating either."""
+    override = os.environ.get("XIAOR_STATE_DIR")
+    if override:
+        return Path(override).expanduser()
+    shared = (Path(home) if home is not None else xiaor_home()) / "router" / "state"
+    legacy = (Path(core_dir) if core_dir else Path(__file__).resolve().parent) / "state"
+    shared_db = shared / "router.sqlite"
+    legacy_db = legacy / "router.sqlite"
+    if shared_db.is_file():
+        if not legacy_db.exists() or shared_db.samefile(legacy_db):
+            return shared
+        if legacy_db.is_file():
+            shared_size = shared_db.stat().st_size
+            legacy_size = legacy_db.stat().st_size
+            if shared_size and legacy_size:
+                raise RuntimeError(f"检测到两份独立的非空 Router 数据库：{shared_db} 与 {legacy_db}。"
+                                   "请核对后设置 XIAOR_STATE_DIR。")
+            if shared_size and not legacy_size:
+                return shared
+    if (shared / ".state_ready").is_file():
+        return shared
+    return legacy
 
 
 def config_path(override: str | os.PathLike | None = None) -> Path:
@@ -370,12 +405,20 @@ def list_mounted_skills(cfg: dict | None = None) -> list[dict]:
     if not skills_dir.is_dir():
         return []
     out = []
+    root = skills_dir.resolve()
     for entry in sorted(skills_dir.iterdir(), key=lambda p: p.name):
         try:
-            if not entry.is_dir():
+            if entry.name.startswith(("_", ".")) or not entry.is_dir():
                 continue
             skill_md = entry / "SKILL.md"
             if not skill_md.is_file():
+                continue
+            # A public alias pointing back into the local draft/archive tree
+            # must not activate it. External mounted skill libraries still work.
+            target = skill_md.resolve()
+            if target.is_relative_to(root) and any(
+                part.startswith(("_", ".")) for part in target.relative_to(root).parts[:-1]
+            ):
                 continue
             name, desc = _parse_skill_frontmatter(skill_md)
             layer = "equip" if name.startswith("equip-") else "core"

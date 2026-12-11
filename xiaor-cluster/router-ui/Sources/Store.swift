@@ -1,8 +1,45 @@
 import Foundation
 import SwiftUI
+import UserNotifications
+
+extension EvolveAlert {
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        id = try fields.decode(String.self, forKey: .id)
+        ts = try? fields.decode(String.self, forKey: .ts)
+        if ts == nil, let seconds = try? fields.decode(Double.self, forKey: .ts) {
+            ts = String(seconds)
+        }
+        kind = try? fields.decode(String.self, forKey: .kind)
+        level = try? fields.decode(String.self, forKey: .level)
+        title = try? fields.decode(String.self, forKey: .title)
+        body = try? fields.decode(String.self, forKey: .body)
+        acked = try fields.decodeIfPresent(Bool.self, forKey: .acked)
+        ackedAt = try? fields.decode(String.self, forKey: .ackedAt)
+    }
+}
+
+private struct OverviewSnapshot: Decodable {
+    let overview: Overview
+    let unreadTotal: Int?
+
+    private enum CodingKeys: String, CodingKey {
+        case unreadTotal = "evolve_alerts_total"
+    }
+
+    init(from decoder: Decoder) throws {
+        overview = try Overview(from: decoder)
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        unreadTotal = try fields.decodeIfPresent(Int.self, forKey: .unreadTotal)
+    }
+
+    static func fetch(_ target: String) async -> Self? {
+        await Agentctl.json(Self.self, "overview \(Agentctl.q(target))")
+    }
+}
 
 @MainActor
-final class Store: ObservableObject {
+final class Store: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
     // 目标
     @Published var targets: [Target] = []
     @Published var currentTarget: String = "router"
@@ -64,7 +101,67 @@ final class Store: ObservableObject {
 
     var target: Target? { targets.first { $0.name == currentTarget } }
 
-    init() {}
+    private let alertDefaultsKey = "XiaorNotifiedAlertIDs"
+    private lazy var deliveredAlertIDs = Set(UserDefaults.standard.stringArray(forKey: alertDefaultsKey) ?? [])
+    private var deliveringAlerts = false
+    private var lastPagedAlertID: String?
+    private var notificationsEnabled = false
+
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                            willPresent notification: UNNotification,
+                                            withCompletionHandler completion: @escaping (UNNotificationPresentationOptions) -> Void) {
+        completion([.banner, .sound])
+    }
+
+    private func notifyUnread(_ snapshot: OverviewSnapshot?) {
+        guard notificationsEnabled, !deliveringAlerts, let snapshot,
+              let alerts = snapshot.overview.evolveAlerts, !alerts.isEmpty else { return }
+        let hasMore = (snapshot.unreadTotal ?? alerts.count) > alerts.count
+        guard hasMore || alerts.contains(where: { $0.acked != true && !deliveredAlertIDs.contains($0.id) }) else { return }
+        deliveringAlerts = true
+        Task {
+            defer { deliveringAlerts = false }
+            let center = UNUserNotificationCenter.current()
+            guard (try? await center.requestAuthorization(options: [.alert, .sound])) == true else { return }
+            do {
+                // Older hubs omit the total and return this first page newest first.
+                let firstPage = snapshot.unreadTotal == nil ? Array(alerts.reversed()) : alerts
+                try await deliverAlerts(firstPage, using: center)
+                guard hasMore, let tail = firstPage.last else {
+                    lastPagedAlertID = firstPage.last?.id
+                    return
+                }
+                var after = lastPagedAlertID ?? tail.id
+                if firstPage.contains(where: { $0.id == after }) { after = tail.id }
+                let limit = 50
+                while let page = await Agentctl.json([EvolveAlert].self,
+                    "alerts list --after \(Agentctl.q(after)) --limit \(limit)") {
+                    guard let last = page.last, last.id != after else { return }
+                    try await deliverAlerts(page, using: center)
+                    lastPagedAlertID = last.id
+                    if page.count < limit { return }
+                    after = last.id
+                }
+            } catch {
+                // Retry the unfinished page on the next overview poll.
+                return
+            }
+        }
+    }
+
+    private func deliverAlerts(_ alerts: [EvolveAlert], using center: UNUserNotificationCenter) async throws {
+        for alert in alerts where alert.acked != true && !deliveredAlertIDs.contains(alert.id) {
+            let content = UNMutableNotificationContent()
+            content.title = alert.title ?? "自迭代告警"
+            content.subtitle = alert.level ?? ""
+            content.body = alert.body ?? ""
+            content.sound = .default
+            let request = UNNotificationRequest(identifier: alert.id, content: content, trigger: nil)
+            try await center.add(request)
+            deliveredAlertIDs.insert(alert.id)
+            UserDefaults.standard.set(Array(deliveredAlertIDs), forKey: alertDefaultsKey)
+        }
+    }
 
     var metaURL: URL {
         let d = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -85,6 +182,9 @@ final class Store: ObservableObject {
 
     /// 窗口出现后启动：首轮刷新 + 定时轮询。
     func startup() async {
+        guard !notificationsEnabled else { return }
+        notificationsEnabled = true
+        UNUserNotificationCenter.current().delegate = self
         loadMeta()
         await loadOverview()
         await refreshAll()
@@ -98,7 +198,7 @@ final class Store: ObservableObject {
     func refreshAll() async {
         async let b = Agentctl.heartbeat()
         let jt = currentTarget
-        async let jobs = Agentctl.jobs(jt)
+        async let snapshot = OverviewSnapshot.fetch(jt)
         let t = await Agentctl.targets()
         if !t.isEmpty {
             var updated = t
@@ -117,14 +217,25 @@ final class Store: ObservableObject {
         beats = hb.rows
         idleWorkers = hb.idleWorkers
         lastBeat = Date()
-        let js = await jobs
+        let result = await snapshot
+        notifyUnread(result)
+        let overview = result?.overview
         if jt == currentTarget {
             let disk = t.first { $0.name == jt }?.latest
             let local = sessions.first { $0.id == disk?.id }
             let transcriptChanged = disk != nil && (local?.mtime != disk?.mtime || local?.turns != disk?.turns)
-            updateRunning(js, transcriptChanged: transcriptChanged)
+            if let jobs = overview?.jobs {
+                updateRunning(jobs, transcriptChanged: transcriptChanged)
+            } else {
+                let jobs = await Agentctl.jobs(jt)
+                if jt == currentTarget { updateRunning(jobs, transcriptChanged: transcriptChanged) }
+            }
         }
-        await refreshTodos()
+        if jt == currentTarget, let payload = overview?.todos {
+            applyTodos(payload)
+        } else {
+            await refreshTodos()
+        }
     }
 
     func updateRunning(_ jobs: [JobRow], transcriptChanged: Bool = false) {
@@ -572,9 +683,10 @@ final class Store: ObservableObject {
     /// 切换目标和启动时用：overview 一次拿齐，避免七八条 ssh 串起来卡一两秒。
     func loadOverview() async {
         let t = currentTarget
-        guard let ov = await Agentctl.overview(t) else { return }
+        guard let result = await OverviewSnapshot.fetch(t) else { return }
+        notifyUnread(result)
         guard t == currentTarget else { return }   // 期间又切走了，丢掉这次结果
-        apply(ov)
+        apply(result.overview)
     }
 
     private func apply(_ ov: Overview) {
@@ -583,10 +695,7 @@ final class Store: ObservableObject {
             rebuildRows()
         }
         if let c = ov.commands { commands = c }
-        if let td = ov.todos {
-            if !td.todos.isEmpty { todos = td.todos }
-            tasks = Self.parseBoard(td.board)
-        }
+        if let td = ov.todos { applyTodos(td) }
         if let cfg = ov.config { workerConfig = cfg }
         // 记下哪些会话在跑；真正接管在 loadTranscript 里按会话对上再做
         if let js = ov.jobs { updateRunning(js) }
@@ -650,6 +759,10 @@ final class Store: ObservableObject {
         let t = currentTarget
         guard let p = await Agentctl.todos(t) else { return }
         guard t == currentTarget else { return }
+        applyTodos(p)
+    }
+
+    private func applyTodos(_ p: TodosPayload) {
         if !p.todos.isEmpty { todos = p.todos }
         tasks = Self.parseBoard(p.board)
     }

@@ -1,0 +1,1834 @@
+"""Offline regressions for Xiaor releases, reviews, profiles, commands and alerts."""
+
+import contextlib
+import datetime
+import importlib
+import importlib.util
+import io
+import json
+import os
+import re
+import shlex
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+CLUSTER = ROOT / "xiaor-cluster"
+ROUTER = CLUSTER / "router-core"
+runner = importlib.import_module("xiaor-cluster.evolve.evolver_runner")
+review_gate = runner.gate
+release_mgr = runner.releases
+
+
+def read_jsonl(path):
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+class IsolatedHome(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.home = Path(temporary.name).resolve()
+        self.router = self.home / "router"
+        self.evolve = self.router / "evolve"
+        env = mock.patch.dict(
+            os.environ,
+            {
+                "HOME": str(self.home),
+                "XIAOR_HOME": str(self.home),
+                "XIAOR_CONFIG": str(self.router / "xiaor.yaml"),
+                "PATH": str(Path(sys.executable).parent)
+                + os.pathsep
+                + os.environ["PATH"],
+                "XIAOR_SKIP_SYSTEMCTL": "1",
+                "PYTHONDONTWRITEBYTECODE": "1",
+            },
+            clear=True,
+        )
+        env.start()
+        self.addCleanup(env.stop)
+
+
+class ReleaseFixture(IsolatedHome):
+    def setUp(self):
+        super().setUp()
+        self.scripts = CLUSTER / "evolve"
+        self.candidate = self.home / "candidate"
+        self.candidate.mkdir()
+
+    def init_baseline(self, real_core=False):
+        core = self.router / "core"
+        if real_core:
+            shutil.copytree(
+                ROUTER,
+                core,
+                ignore=shutil.ignore_patterns("__pycache__", "state", ".git"),
+            )
+        else:
+            core.mkdir(parents=True)
+            (core / "version.txt").write_text("original\n")
+        (core / "state").mkdir()
+        (core / "state/marker").write_text("persistent")
+        release_mgr.init_layout(self.home, sha="baseline")
+        self.write_policy(stage="P4")
+
+    def deploy_drill(self, sha="candidate", module="patrol.py"):
+        (self.candidate / "version.txt").write_text(sha + "\n")
+        return release_mgr.deploy(
+            self.home,
+            self.candidate,
+            sha,
+            proposal_id="probe-1",
+            modules=[module],
+            allow_outside_window=True,
+            allow_unreviewed=True,
+        )
+
+    def review_decision(self, **overrides):
+        decision = {
+            "kind": "code",
+            "id": "probe-1",
+            "decision": "approved",
+            "verdict": "approved",
+            "publishable": True,
+            "mock": False,
+            "simulated": False,
+            "tree_sha256": release_mgr.compute_tree_sha256(self.candidate),
+            "reviewed_engines": ["gemini-agy", "agy-claude"],
+            "tested_on": "unit-host",
+            **overrides,
+        }
+        path = self.evolve / "reviews/probe-1/decision.json"
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(json.dumps(decision))
+        return path
+
+    def publish(self, decision=None, module="version.txt"):
+        return release_mgr.deploy(
+            self.home,
+            self.candidate,
+            "candidate",
+            proposal_id="probe-1",
+            modules=[module],
+            allow_outside_window=True,
+            review_decision_path=decision,
+        )
+
+    def alert_rows(self):
+        return read_jsonl(self.evolve / "alerts.jsonl")
+
+    def write_policy(self, *, stage=None, **quotas):
+        policy = release_mgr.load_policy(self.home)
+        if stage is not None:
+            policy["stage"] = stage
+        policy["quotas"].update(quotas)
+        (self.router / "protected/policy.json").write_text(json.dumps(policy))
+
+
+class TestReleaseManagement(ReleaseFixture):
+    def test_migration_preserves_backup_shared_state_and_is_idempotent(self):
+        self.init_baseline()
+        release = self.router / "releases/baseline"
+        backup = self.router / "core.bak-20261211-evolve"
+        for name, target in {
+            "current": "releases/baseline",
+            "lkg": "releases/baseline",
+            "core": "current",
+        }.items():
+            self.assertEqual(os.readlink(self.router / name), target)
+        self.assertEqual(os.readlink(release / "state"), "../../state")
+        self.assertFalse((self.router / "state").is_symlink())
+        self.assertFalse(backup.is_symlink())
+        self.assertEqual((release / "version.txt").read_text(), "original\n")
+        self.assertEqual((backup / "version.txt").read_text(), "original\n")
+        self.assertEqual((self.router / "state/marker").read_text(), "persistent")
+        (self.router / "core/state/marker").write_text("updated")
+        history = (self.evolve / "releases.jsonl").read_bytes()
+        release_mgr.init_layout(self.home)
+        self.assertEqual((self.router / "state/marker").read_text(), "updated")
+        self.assertEqual((backup / "state/marker").read_text(), "persistent")
+        self.assertEqual((self.evolve / "releases.jsonl").read_bytes(), history)
+        self.assertEqual(list((self.router / "releases").iterdir()), [release])
+        self.assertEqual(list(self.router.glob("core.bak-*")), [backup])
+
+    def test_interrupted_atomic_switch_recovers_complete_release(self):
+        self.init_baseline()
+        current = self.router / "current"
+        replace = os.replace
+
+        def interrupt_switch(src, dst):
+            if Path(dst) == current:
+                self.assertEqual(current.readlink(), Path("releases/baseline"))
+                self.assertEqual(Path(src).readlink(), Path("releases/candidate"))
+                raise OSError("simulated interruption before pointer swap")
+            return replace(src, dst)
+
+        with (
+            mock.patch.object(release_mgr.os, "replace", side_effect=interrupt_switch),
+            self.assertRaisesRegex(OSError, "simulated interruption"),
+        ):
+            self.deploy_drill()
+        self.assertEqual(current.readlink(), Path("releases/baseline"))
+        status = release_mgr.get_status(self.home)
+        self.assertEqual((status["current"], status["lkg"]), ("candidate", "baseline"))
+        self.assertEqual((current / "state").readlink(), Path("../../state"))
+        observation = json.loads((self.evolve / "observe.json").read_text())
+        self.assertTrue(observation["active"])
+        self.assertEqual(
+            (observation["sha"], observation["prev_lkg"]), ("candidate", "baseline")
+        )
+        self.assertEqual((current / "version.txt").read_text(), "candidate\n")
+
+    def test_retention_keeps_latest_releases_and_older_lkg(self):
+        self.init_baseline()
+        self.write_policy(keep_releases=2, max_releases_per_night=5)
+        for sha in ("version-1", "version-2", "version-3"):
+            self.deploy_drill(sha, module=sha)
+            if sha != "version-3":
+                release_mgr.rollback(self.home, reason="test rollout")
+        self.assertEqual(
+            {p.name for p in (self.router / "releases").iterdir()},
+            {"baseline", "version-2", "version-3"},
+        )
+        self.assertEqual((self.router / "lkg").resolve().name, "baseline")
+        self.assertEqual((self.router / "current").resolve().name, "version-3")
+
+    def test_invalid_release_identifiers_are_rejected_before_deploy(self):
+        self.init_baseline()
+        for sha in ("..", "../escape", "sub/dir", str(self.home / "escape")):
+            with self.subTest(sha=sha):
+                with self.assertRaises(ValueError):
+                    release_mgr.validate_sha(sha)
+                with self.assertRaises(ValueError):
+                    self.deploy_drill(sha)
+        self.assertEqual(os.readlink(self.router / "current"), "releases/baseline")
+        self.assertFalse(release_mgr.get_observe(self.home)["active"])
+
+    def test_frozen_and_out_of_window_deploys_leave_baseline_stable(self):
+        self.init_baseline()
+        release_mgr.set_flag(self.home, "frozen", True)
+        with self.assertRaisesRegex(ValueError, "frozen"):
+            self.deploy_drill()
+        release_mgr.set_flag(self.home, "frozen", False)
+        policy = release_mgr.load_policy(self.home)
+        # An empty interval is closed regardless of the machine's wall clock.
+        policy["publish_window"].update(start="04:00", end="04:00")
+        (self.router / "protected/policy.json").write_text(json.dumps(policy))
+        with self.assertRaisesRegex(ValueError, "outside publish window"):
+            release_mgr.deploy(self.home, self.candidate, "candidate")
+        self.assertEqual(
+            (self.router / "current").resolve(), (self.router / "lkg").resolve()
+        )
+        self.assertFalse((self.router / "releases/candidate").exists())
+        self.assertFalse(release_mgr.get_observe(self.home)["active"])
+
+    def test_two_rollbacks_in_seven_days_open_only_affected_module(self):
+        self.init_baseline()
+        self.write_policy(max_releases_per_night=5)
+        now = time.time()
+        for index, age_days in enumerate((14, 6, 0)):
+            sha = f"attempt-{index}"
+            self.deploy_drill(sha)
+            with mock.patch.object(
+                release_mgr.time, "time", return_value=now - age_days * 86400
+            ):
+                release_mgr.rollback(self.home, reason="probe failed")
+            self.assertEqual(os.readlink(self.router / "current"), "releases/baseline")
+            self.assertFalse(release_mgr.get_observe(self.home)["active"])
+            self.assertEqual(
+                release_mgr.is_module_circuit_open(self.home, "patrol.py"), index == 2
+            )
+        alerts = self.alert_rows()
+        self.assertEqual(
+            [row["level"] for row in alerts if row["kind"] == "rollback"],
+            ["critical"] * 3,
+        )
+        self.assertEqual(
+            [row["body"] for row in alerts if row["kind"] == "circuit_open"],
+            ["patrol.py"],
+        )
+        with self.assertRaisesRegex(ValueError, "frozen"):
+            self.deploy_drill("blocked")
+        self.assertFalse((self.router / "releases/blocked").exists())
+        self.deploy_drill("unaffected", module="mobile.py")
+
+    def test_promote_records_local_commit_and_leaves_remote_refs_unchanged(self):
+        self.init_baseline()
+        repo = self.router / "core-repo"
+        remote = self.home / "upstream.git"
+
+        def git(directory, *args):
+            return subprocess.run(
+                ["git", "-C", directory, *args],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=15,
+            ).stdout.strip()
+
+        git(self.home, "init", "--bare", "--quiet", str(remote))
+        git(repo, "remote", "add", "origin", str(remote))
+        branch = git(repo, "symbolic-ref", "HEAD")
+        baseline = git(repo, "rev-parse", "HEAD")
+        git(repo, "push", "--quiet", "-u", "origin", branch)
+        (self.candidate / "version.txt").write_text("candidate\n")
+        self.publish(self.review_decision())
+        record = release_mgr.promote(
+            self.home, review_meta={"tested_on": "unverified-host"}
+        )
+        self.assertEqual(os.readlink(self.router / "current"), "releases/candidate")
+        self.assertEqual(os.readlink(self.router / "lkg"), "releases/candidate")
+        self.assertFalse(release_mgr.get_observe(self.home)["active"])
+        self.assertEqual(git(repo, "rev-parse", "HEAD"), record["commit"])
+        self.assertEqual(git(repo, "rev-parse", "HEAD^"), baseline)
+        self.assertEqual(git(remote, "rev-parse", branch), baseline)
+        self.assertEqual(git(repo, "show", "HEAD:version.txt"), "candidate")
+        trailers = git(repo, "show", "-s", "--format=%(trailers)", "HEAD").splitlines()
+        self.assertIn("Xiaor-Evolve: probe-1", trailers)
+        self.assertIn("Reviewed-by: gemini-agy, agy-claude", trailers)
+        self.assertIn("Tested-on: unit-host", trailers)
+
+
+class TestReleaseApproval(ReleaseFixture):
+    def setUp(self):
+        super().setUp()
+        self.init_baseline()
+        self.write_policy(stage="P3")
+        shutil.copyfile(
+            self.router / "current/version.txt", self.candidate / "version.txt"
+        )
+        (self.candidate / "patrol.py").write_text("enabled = True\n")
+        self.initial_history = (self.evolve / "releases.jsonl").read_bytes()
+
+    def assert_refused(self, decision, reason):
+        with self.assertRaisesRegex(ValueError, reason):
+            self.publish(decision, module="patrol.py")
+        self.assertEqual(
+            (self.router / "current").readlink(), Path("releases/baseline")
+        )
+        self.assertEqual((self.router / "lkg").readlink(), Path("releases/baseline"))
+        self.assertFalse(release_mgr.get_observe(self.home)["active"])
+        self.assertEqual(
+            (self.evolve / "releases.jsonl").read_bytes(), self.initial_history
+        )
+        self.assertFalse((self.router / "releases/candidate").exists())
+
+    def test_missing_or_pending_decision_cannot_publish(self):
+        self.assert_refused(None, "review decision required")
+        self.assert_refused(self.review_decision(decision="pending_user"), "approved")
+
+    def test_approved_simulated_or_mock_decision_cannot_publish(self):
+        for flag in ("simulated", "mock"):
+            with self.subTest(flag=flag):
+                self.assert_refused(self.review_decision(**{flag: True}), "non-mock")
+
+    def test_candidate_edited_after_approval_cannot_publish(self):
+        reviewed = self.review_decision()
+        (self.candidate / "patrol.py").write_text("enabled = False\n")
+        self.assert_refused(reviewed, "tree_sha256 mismatch")
+
+    def test_p1_rejects_code_even_with_valid_approval(self):
+        decision = self.review_decision()
+        self.write_policy(stage="P1")
+        self.assert_refused(decision, "stage policy")
+        self.write_policy(stage="P3")
+        self.publish(decision, module="patrol.py")
+        self.assertEqual(
+            (self.router / "current/patrol.py").read_text(), "enabled = True\n"
+        )
+
+
+class TestPingProtocol(ReleaseFixture):
+    def setUp(self):
+        super().setUp()
+        core = self.router / "core"
+        core.mkdir(parents=True)
+        (core / "router_core.py").write_text('print("ERROR: no pong received")\n')
+
+    def test_rejects_error_message_containing_pong(self):
+        self.assertFalse(release_mgr.run_ping(self.home))
+
+    def test_only_valid_reply_from_expected_release_is_healthy(self):
+        probe = self.router / "core/router_core.py"
+        stamp = "2026-12-11T07:00:00+00:00"
+        valid = f"pong candidate {stamp}"
+        for stdout, stderr, healthy in (
+            (valid, "", True),
+            (f"pong baseline {stamp}", "", False),
+            (valid, "ERROR in background service", False),
+            ("waiting for pong", "", False),
+        ):
+            with self.subTest(stdout=stdout, stderr=stderr):
+                probe.write_text(
+                    f"import sys\nprint({stdout!r})\nsys.stderr.write({stderr!r})\n"
+                )
+                self.assertEqual(
+                    release_mgr.run_ping(self.home, expected_sha="candidate"), healthy
+                )
+
+
+class TestHealthScripts(ReleaseFixture):
+    def run_script(self, name, *args, rc=0):
+        result = subprocess.run(
+            [str(self.scripts / name), *args],
+            text=True,
+            capture_output=True,
+            timeout=45,
+            check=False,
+        )
+        self.assertEqual(result.returncode, rc, (result.stdout, result.stderr))
+        return result.stdout.strip()
+
+    def start_observation(self, broken=False):
+        self.init_baseline(real_core=True)
+        shutil.copytree(
+            self.router / "core.bak-20261211-evolve",
+            self.candidate,
+            dirs_exist_ok=True,
+            ignore=shutil.ignore_patterns("state"),
+        )
+        if broken:
+            (self.candidate / "router_core.py").write_text('print("unavailable")\n')
+        self.deploy_drill()
+        self.heartbeat = self.router / "state/heartbeat.json"
+        self.heartbeat.write_text(
+            json.dumps({"ts": time.time(), "release": "candidate"})
+        )
+
+    def health(self, rc=0):
+        return json.loads(self.run_script("health_check.sh", "--json", rc=rc))
+
+    def assert_rolled_back(self, reason):
+        self.assertEqual(os.readlink(self.router / "current"), "releases/baseline")
+        self.assertFalse(release_mgr.get_observe(self.home)["active"])
+        (rollback,) = [
+            r
+            for r in self.alert_rows()
+            if (r["kind"], r["level"]) == ("rollback", "critical")
+        ]
+        self.assertIn(reason, rollback["body"])
+        (replay,) = [
+            r
+            for r in self.alert_rows()
+            if (r["kind"], r["level"]) == ("rollback", "info")
+        ]
+        self.assertIn("/ping pong", replay["body"])
+
+    def test_inactive_checks_leave_no_probe_or_health_lock(self):
+        marker = self.home / "probe-ran"
+        os.environ["XIAOR_PING_CMD"] = "touch " + shlex.quote(str(marker))
+        # Before the observer is installed, the default check exits in the shell.
+        bin_dir = self.home / "bin"
+        bin_dir.mkdir()
+        python = bin_dir / "python3"
+        python.write_text("#!/bin/sh\nexit 23\n")
+        python.chmod(0o755)
+        with mock.patch.dict(
+            os.environ, PATH=str(bin_dir) + os.pathsep + os.environ["PATH"]
+        ):
+            self.assertEqual(self.run_script("health_check.sh"), "")
+        self.assertFalse(self.router.exists())
+        self.init_baseline()
+        self.assertEqual(self.run_script("health_check.sh"), "")
+        self.assertFalse((self.evolve / ".health.lock").exists())
+        self.assertFalse(marker.exists())
+
+    def test_healthy_probe_then_automatic_promotion(self):
+        self.start_observation()
+        heartbeat = self.heartbeat.read_bytes()
+        self.assertEqual(self.health()["status"], "healthy")
+        self.assertEqual(self.heartbeat.read_bytes(), heartbeat)
+        self.assertEqual(os.readlink(self.router / "lkg"), "releases/baseline")
+        release_mgr.update_observe(self.home, {"deadline_at": time.time() - 1})
+        self.assertEqual(self.health()["status"], "promoted")
+        self.assertEqual(os.readlink(self.router / "lkg"), "releases/candidate")
+        self.assertFalse(release_mgr.get_observe(self.home)["active"])
+
+    def test_bad_candidate_retries_rolls_back_and_restores_live_ping(self):
+        self.start_observation(broken=True)
+        first = self.health()
+        self.assertEqual(
+            (first["status"], first["consecutive_ping_fails"]), ("ping_retry", 1)
+        )
+        self.assertEqual(os.readlink(self.router / "current"), "releases/candidate")
+        self.assertEqual(self.alert_rows(), [])
+        second = self.health(rc=1)
+        self.assertEqual(
+            (second["status"], second["consecutive_ping_fails"]), ("failed", 2)
+        )
+        self.assert_rolled_back("/ping failed 2 consecutive checks")
+        response = subprocess.check_output(
+            [sys.executable, self.router / "core/router_core.py", "cmd", "/ping"],
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(response.split()[:2], ["pong", "baseline"])
+
+    def test_fifth_new_error_triggers_rollback_excluding_predeployment_log(self):
+        log = self.router / "logs/wechat.log"
+        log.parent.mkdir(parents=True)
+        log.write_text("ERROR historical\n" * 6)
+        self.start_observation()
+        with log.open("a") as stream:
+            stream.write("Traceback\nERROR\n" * 2)
+        healthy = self.health()
+        self.assertEqual((healthy["status"], healthy["new_errors"]), ("healthy", 4))
+        with log.open("a") as stream:
+            stream.write("Traceback\n")
+        self.assertEqual(self.health(rc=1)["failures"], ["5 new error log lines"])
+        self.assert_rolled_back("5 new error log lines")
+
+    def test_stale_service_heartbeat_rolls_back_despite_working_ping(self):
+        self.start_observation()
+        self.heartbeat.write_text(
+            json.dumps({"ts": time.time() - 181, "release": "candidate"})
+        )
+        self.assertEqual(self.health(rc=1)["failures"], ["heartbeat stale or invalid"])
+        self.assert_rolled_back("heartbeat stale or invalid")
+
+    def test_rollback_debounce_expires_after_sixty_seconds(self):
+        self.start_observation()
+        self.run_script("rollback.sh", "--skip-restart")
+        before = self.alert_rows()
+        records = self.evolve / "releases.jsonl"
+        history = records.read_bytes()
+        stamp = self.evolve / "last_rollback.json"
+        data = json.loads(stamp.read_text())
+        stamp.write_text(json.dumps({**data, "ts": time.time() - 55}))
+        self.assertIn("debounced", self.run_script("rollback.sh", "--skip-restart"))
+        self.assertEqual(records.read_bytes(), history)
+        self.assertEqual(self.alert_rows(), before)
+        stamp.write_text(json.dumps({**data, "ts": time.time() - 61}))
+        self.run_script("rollback.sh", "--skip-restart")
+        self.assertEqual(
+            json.loads(records.read_text().splitlines()[-1])["event"], "already_at_lkg"
+        )
+        self.assertEqual(len(self.alert_rows()), len(before) + 1)
+
+    def test_persistent_lkg_failure_notifies_once_without_restarting_services(self):
+        self.init_baseline()
+        calls = self.home / "systemctl.calls"
+        fake = self.home / "systemctl"
+        fake.write_text('#!/bin/sh\necho "$@" >> "$XIAOR_HOME/systemctl.calls"\n')
+        fake.chmod(0o755)
+        # Let restart attempts reach the recording stub rather than masking them
+        # with the skip flag. The baseline fixture has no working router_core.py.
+        with mock.patch.dict(
+            os.environ,
+            XIAOR_SKIP_SYSTEMCTL="0",
+            PATH=str(self.home) + os.pathsep + os.environ["PATH"],
+        ):
+            for _ in range(3):
+                self.run_script("rollback.sh", "--reason", "persistent LKG fault")
+        alerts = self.alert_rows()
+        self.assertEqual(
+            [(a["kind"], a["level"]) for a in alerts], [("health_fail", "critical")]
+        )
+        self.assertIn("persistent LKG fault", alerts[0]["body"])
+        self.assertFalse(calls.exists())
+        self.assertEqual(
+            (self.router / "current").readlink(), Path("releases/baseline")
+        )
+
+    def test_stale_sha_or_epoch_cannot_rollback_a_later_deployment(self):
+        self.init_baseline()
+        self.write_policy(max_releases_per_night=2)
+        first = self.deploy_drill("first")
+        release_mgr.rollback(self.home, reason="first deployment failed")
+        second = self.deploy_drill("second")
+        self.assertGreater(second["deploy_epoch"], first["deploy_epoch"])
+        history = (self.evolve / "releases.jsonl").read_bytes()
+        alerts = self.alert_rows()
+        for sha, epoch in (
+            (second["sha"], first["deploy_epoch"]),
+            (first["sha"], second["deploy_epoch"]),
+        ):
+            with self.subTest(sha=sha, epoch=epoch):
+                with self.assertRaisesRegex(ValueError, "changed"):
+                    release_mgr.rollback(
+                        self.home, expected_sha=sha, expected_epoch=epoch
+                    )
+                message = self.run_script(
+                    "rollback.sh", "--expected-sha", sha, "--expected-epoch", str(epoch)
+                )
+                self.assertIn("superseded", message)
+                self.assertEqual((self.router / "current").resolve().name, "second")
+                self.assertEqual(release_mgr.get_observe(self.home), second)
+                self.assertEqual((self.evolve / "releases.jsonl").read_bytes(), history)
+                self.assertEqual(self.alert_rows(), alerts)
+        result = release_mgr.rollback(
+            self.home, expected_sha=second["sha"], expected_epoch=second["deploy_epoch"]
+        )
+        self.assertEqual(result["sha"], second["sha"])
+        self.assertEqual((self.router / "current").resolve().name, "baseline")
+
+    def test_corrupt_audit_lines_preserve_readable_history_and_allow_rollback(self):
+        self.start_observation()
+        initial = release_mgr.read_audit(self.home)
+        old_alert = release_mgr.append_alert(
+            self.home, "warning", "health_fail", "earlier", "readable"
+        )
+        invalid = b'{"id": 123}\n\xff\n{"incomplete":'
+        logs = [self.evolve / name for name in ("alerts.jsonl", "releases.jsonl")]
+        for path in logs:
+            with path.open("ab") as log:
+                log.write(invalid)
+        self.run_script(
+            "rollback.sh", "--reason", "fault with damaged log", "--skip-restart"
+        )
+        self.assertEqual(
+            (self.router / "current").readlink(), Path("releases/baseline")
+        )
+        self.assertFalse(release_mgr.get_observe(self.home)["active"])
+        records = release_mgr.read_audit(self.home)
+        self.assertEqual(records[:-1], initial)
+        self.assertEqual(
+            (records[-1]["event"], records[-1]["sha"]), ("rollback", "candidate")
+        )
+        alerts = release_mgr.list_alerts(self.home)
+        self.assertIn(old_alert, alerts)
+        self.assertEqual(
+            sorted(a["level"] for a in alerts if a["kind"] == "rollback"),
+            ["critical", "info"],
+        )
+        for path in logs:
+            self.assertIn(invalid, path.read_bytes())
+
+
+def gate_proposal(module):
+    return (
+        "来源：回滚诊断\n期望行为：列出可用贴纸\n"
+        f"涉及模块：{module}\n验收标准：返回已配置的贴纸\n风险等级：low\n"
+    )
+
+
+class ReviewGateTests(IsolatedHome):
+    def evidence(self, identifier, path="stickers.py", change="enabled = True"):
+        review = self.evolve / "reviews" / identifier
+        review.mkdir(parents=True)
+        (review / "req.json").write_text(
+            json.dumps(
+                {
+                    "requirement": "Enable configured stickers",
+                    "tests": {"ok": True},
+                }
+            ),
+            encoding="utf-8",
+        )
+        (review / "diff.patch").write_text(
+            f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"
+            f"@@ -1 +1 @@\n-enabled = False\n+{change}\n",
+            encoding="utf-8",
+        )
+        return review
+
+    def test_low_or_missing_quota_uses_api(self):
+        for bucket in ("3p-weekly", "3p-5h"):
+            other = "3p-weekly" if bucket == "3p-5h" else "3p-5h"
+            for remaining in (0.30, 0.29, None):
+                with self.subTest(bucket=bucket, remaining=remaining):
+                    usage = {other: 1.0}
+                    if remaining is not None:
+                        usage[bucket] = remaining
+                    self.assertEqual(
+                        review_gate.choose_blind_engine(usage), "claude-api"
+                    )
+
+    def test_high_quota_engine_identifier(self):
+        usage = {"3p-weekly": 0.31, "3p-5h": 0.31}
+        self.assertEqual(review_gate.choose_blind_engine(usage), "agy-claude")
+
+    def test_high_quota_calls_agy_with_independent_blind_evidence(self):
+        review = self.evidence("candidate")
+        usage = {"3p-weekly": 0.31, "3p-5h": 0.31}
+        with (
+            mock.patch.object(review_gate, "_usage", return_value=usage),
+            mock.patch.object(
+                review_gate,
+                "_agy_review",
+                side_effect=[
+                    {"verdict": "pass", "reason": "primary review complete"},
+                    {"verdict": "pass", "reason": "blind review complete"},
+                ],
+            ) as reviews,
+            mock.patch.object(review_gate, "_claude_api") as api,
+        ):
+            decision = review_gate.run_review(self.home, "code", review)
+        api.assert_not_called()
+        self.assertEqual(decision["decision"], "approved")
+        primary, blind = reviews.call_args_list
+        self.assertIs(primary.args[1], True)
+        self.assertIs(blind.args[1], False)
+        self.assertIn("diff --git", primary.args[0])
+        self.assertIn("change_summary", blind.args[0])
+        self.assertNotIn("diff --git", blind.args[0])
+        self.assertNotIn("primary review complete", blind.args[0])
+        self.assertEqual(release_mgr.list_alerts(self.home), [])
+
+    def test_verdict_and_persisted_alerts(self):
+        for primary in ("pass", "warn", "block"):
+            for blind in ("pass", "warn", "block"):
+                with self.subTest(primary=primary, blind=blind):
+                    expected = (
+                        "approved" if primary == blind == "pass" else "pending_user"
+                    )
+                    self.assertEqual(
+                        review_gate.decide_verdict(primary, blind), expected
+                    )
+                    name = f"case-{primary}-{blind}"
+                    review = self.evidence(name)
+                    before = len(release_mgr.list_alerts(self.home))
+                    result = review_gate.run_review(
+                        self.home, "code", review, mock_verdicts=[primary, blind]
+                    )
+                    self.assertEqual(result["decision"], expected)
+                    self.assertEqual(
+                        json.loads((review / "decision.json").read_text()), result
+                    )
+                    alerts = release_mgr.list_alerts(self.home)
+                    if expected == "pending_user":
+                        self.assertEqual(len(alerts), before + 1)
+                        self.assertEqual(alerts[0]["kind"], "review_pending")
+                        self.assertIn(name, alerts[0]["body"])
+                    else:
+                        self.assertEqual(len(alerts), before)
+
+    def test_static_blocks_run_before_provider_calls(self):
+        synthetic = "sk-" + "q" * 20
+        cases = [
+            (
+                "protected",
+                "router/protected/policy.json",
+                "enabled = True",
+                "protected path",
+            ),
+            ("credential", "stickers.py", f'example = "{synthetic}"', "credential"),
+        ]
+        with (
+            mock.patch.object(review_gate, "_usage") as usage,
+            mock.patch.object(review_gate, "_review") as provider,
+        ):
+            for name, path, line, reason in cases:
+                with self.subTest(case=name):
+                    review = self.evidence(name, path, line)
+                    result = review_gate.run_review(self.home, "code", review)
+                    self.assertEqual(result["decision"], "block")
+                    self.assertIn(reason, result["reason"])
+                    self.assertEqual(
+                        json.loads((review / "decision.json").read_text()), result
+                    )
+            usage.assert_not_called()
+            provider.assert_not_called()
+
+
+class EvolverRunnerTests(IsolatedHome):
+    def setUp(self):
+        super().setUp()
+        os.environ["XIAOR_LOG_FILE"] = str(self.home / "wechat.log")
+        legacy = self.router / "core"
+        legacy.mkdir(parents=True)
+        (legacy / "stickers.py").write_text("enabled = False\n", encoding="utf-8")
+        release_mgr.init_layout(self.home, sha="baseline")
+
+    def set_stage(self, stage):
+        policy = release_mgr.load_policy(self.home)
+        policy["stage"] = stage
+        (self.router / "protected/policy.json").write_text(
+            json.dumps(policy), encoding="utf-8"
+        )
+
+    def submit(self, identifier, module):
+        path = self.evolve / "inbox" / (identifier + ".md")
+        path.write_text(gate_proposal(module), encoding="utf-8")
+
+    def test_p1_rejects_code_before_execution(self):
+        self.set_stage("P1")
+        self.submit("peripheral", "stickers.py")
+        execute = mock.Mock()
+        result = runner.run_once(self.home, ignore_window=True, executor=execute)
+        self.assertEqual(
+            result["results"], [{"id": "peripheral", "status": "stage_gated"}]
+        )
+        execute.assert_not_called()
+        self.assertEqual((self.router / "current").resolve().name, "baseline")
+        self.assertFalse(release_mgr.get_observe(self.home)["active"])
+
+    def test_changed_tree_is_checked_before_running_candidate_tests(self):
+        self.set_stage("P3")
+        # Both proposals declare only an allowed module. Inspect the actual Git changes.
+        self.submit("a-protected", "stickers.py")
+        self.submit("b-credential", "stickers.py")
+        synthetic = "sk-" + "q" * 24
+
+        def implement(tree, proposal, feedback):
+            module = tree / "stickers.py"
+            if proposal["id"] == "a-protected":
+                module.write_text("enabled = True\n")
+                policy = tree / "router/protected/policy.json"
+                policy.parent.mkdir(parents=True)
+                policy.write_text("{}\n")
+            else:
+                module.write_text(f'example = "{synthetic}"\n')
+
+        tester = mock.Mock()
+        reviewer = mock.Mock()
+        result = runner.run_once(
+            self.home,
+            ignore_window=True,
+            executor=implement,
+            tester=tester,
+            reviewer=reviewer,
+        )
+        protected, credential = result["results"]
+        self.assertEqual(
+            (protected["id"], protected["status"]), ("a-protected", "protected_path")
+        )
+        self.assertIn("router/protected/policy.json", protected["changed_paths"])
+        self.assertEqual(
+            (credential["id"], credential["status"]), ("b-credential", "block")
+        )
+        self.assertIn("credential", credential["reason"])
+        tester.assert_not_called()
+        reviewer.assert_not_called()
+        self.assertEqual((self.router / "current").resolve().name, "baseline")
+        self.assertFalse(release_mgr.get_observe(self.home)["active"])
+
+    def test_no_staging_target_pauses_before_claiming_or_executing_proposal(self):
+        self.set_stage("P3")
+        self.submit("waiting", "stickers.py")
+        inbox = self.evolve / "inbox/waiting.md"
+        original = inbox.read_bytes()
+        execute = mock.Mock()
+        # Use the default tester so this goes through the staging configuration gate.
+        for env in (
+            {},
+            {"XIAOR_STAGING_HOST": "local", "XIAOR_ALLOW_LOCAL_STAGING": "0"},
+        ):
+            with self.subTest(env=env), mock.patch.dict(os.environ, env):
+                result = runner.run_once(
+                    self.home, ignore_window=True, executor=execute
+                )
+                self.assertEqual(result["status"], "staging_unavailable")
+                (item,) = result["results"]
+                self.assertEqual(
+                    (item["id"], item["status"]), ("waiting", "staging_unavailable")
+                )
+                execute.assert_not_called()
+                self.assertEqual(inbox.read_bytes(), original)
+                self.assertFalse((self.evolve / "plans/waiting.json").exists())
+                self.assertFalse((self.evolve / "reviews/waiting").exists())
+                self.assertFalse(release_mgr.get_observe(self.home)["active"])
+                self.assertEqual((self.router / "current").resolve().name, "baseline")
+        with mock.patch.dict(os.environ, XIAOR_ALLOW_LOCAL_STAGING="1"):
+            ready = runner.run_once(self.home, ignore_window=True, dry_run=True)
+        self.assertEqual(
+            ready["results"], [{"id": "waiting", "status": "would_process"}]
+        )
+
+    def test_p3_deploys_reviewed_periphery_and_rejects_core(self):
+        self.set_stage("P3")
+        self.submit("a-core", "router_core.py")
+        self.submit("b-peripheral", "stickers.py")
+
+        def implement(tree, proposal, feedback):
+            self.assertEqual(proposal["id"], "b-peripheral")
+            (tree / "stickers.py").write_text("enabled = True\n", encoding="utf-8")
+
+        def test_snapshot(tree):
+            self.assertEqual((tree / "stickers.py").read_text(), "enabled = True\n")
+            return {"ok": True, "output": "checked candidate"}
+
+        # Only the agent and model transports are replaced; Git, review, and deploy run locally.
+        with (
+            mock.patch.object(review_gate, "_usage", return_value={}),
+            mock.patch.object(
+                review_gate, "_agy_review", return_value={"verdict": "pass"}
+            ),
+            mock.patch.object(
+                review_gate, "_claude_api", return_value={"verdict": "pass"}
+            ),
+        ):
+            outcomes = runner.run_once(
+                self.home, ignore_window=True, executor=implement, tester=test_snapshot
+            )["results"]
+        core, peripheral = outcomes
+        self.assertEqual(core, {"id": "a-core", "status": "stage_gated"})
+        self.assertEqual(peripheral["status"], "deployed", peripheral)
+        self.assertEqual((self.router / "current").resolve().name, peripheral["sha"])
+        self.assertEqual((self.router / "lkg").resolve().name, "baseline")
+        self.assertEqual(
+            (self.router / "core/stickers.py").read_text(), "enabled = True\n"
+        )
+        self.assertTrue(release_mgr.get_observe(self.home)["active"])
+
+    def test_p2_activates_the_complete_reviewed_skill_by_rename(self):
+        self.set_stage("P2")
+        skills = self.router / "skills"
+        draft = skills / "_draft/digest"
+        dest = skills / "digest"
+        (draft / "scripts").mkdir(parents=True)
+        (draft / "SKILL.md").write_text("Summarize queue items.\n", encoding="utf-8")
+        (draft / "scripts/run.py").write_text("print('summary')\n", encoding="utf-8")
+        inode = []
+
+        def reviewer(home, kind, *, target, review_dir):
+            self.assertEqual(kind, "skill")
+            self.assertFalse(dest.exists())
+            self.assertEqual(
+                review_gate.skill_digest(target), review_gate.skill_digest(draft)
+            )
+            inode.append(target.stat().st_ino)
+            return review_gate.run_review(
+                home, kind, target=target, review_dir=review_dir
+            )
+
+        with (
+            mock.patch.object(review_gate, "_usage", return_value={}),
+            mock.patch.object(
+                review_gate, "_agy_review", return_value={"verdict": "pass"}
+            ),
+            mock.patch.object(
+                review_gate, "_claude_api", return_value={"verdict": "pass"}
+            ),
+        ):
+            result = runner.process_skill_drafts(
+                self.home, reviewer=reviewer, ignore_window=True
+            )
+        self.assertEqual(result["results"], [{"id": "digest", "status": "activated"}])
+        self.assertFalse(draft.exists())
+        self.assertEqual([dest.stat().st_ino], inode)
+        self.assertEqual((dest / "SKILL.md").read_text(), "Summarize queue items.\n")
+        self.assertEqual((dest / "scripts/run.py").read_text(), "print('summary')\n")
+        self.assertEqual((self.router / "current").resolve().name, "baseline")
+
+    def test_p2_holds_draft_if_it_changes_during_review(self):
+        self.set_stage("P2")
+        skills = self.router / "skills"
+        draft = skills / "_draft/digest"
+        draft.mkdir()
+        instruction = draft / "SKILL.md"
+        instruction.write_text("Summarize queue items.\n", encoding="utf-8")
+
+        def concurrent_edit(home, kind, *, target, review_dir):
+            digest = review_gate.skill_digest(target)
+            instruction.write_text("List pending work.\n", encoding="utf-8")
+            return {"decision": "approved", "evidence_sha256": digest}
+
+        result = runner.process_skill_drafts(
+            self.home, reviewer=concurrent_edit, ignore_window=True
+        )
+        self.assertEqual(
+            result["results"], [{"id": "digest", "status": "draft_changed"}]
+        )
+        self.assertEqual(instruction.read_text(), "List pending work.\n")
+        self.assertFalse((skills / "digest").exists())
+
+    def test_diagnose_cli_creates_one_proposal_without_publication(self):
+        rollback = {
+            "event": "rollback",
+            "id": "incident-1",
+            "sha": "candidate",
+            "lkg": "baseline",
+            "ts": "2026-12-11T01:00:00+00:00",
+            "proposal_id": "stickers-change",
+        }
+        history = self.evolve / "releases.jsonl"
+        with history.open("a", encoding="utf-8") as file:
+            file.write(json.dumps(rollback) + "\n")
+        review = self.evolve / "reviews/stickers-change"
+        review.mkdir()
+        (review / "diff.patch").write_text(
+            "sticker change evidence\n", encoding="utf-8"
+        )
+        (self.home / "wechat.log").write_text(
+            "ERROR sticker failed to load\n", encoding="utf-8"
+        )
+        audit_before = history.read_bytes()
+        args = ["--home", str(self.home), "--diagnose", "incident-1"]
+        with mock.patch.object(
+            runner, "codex", return_value=gate_proposal("stickers.py")
+        ) as agent:
+            for expected in ("proposed", "already_proposed"):
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    self.assertEqual(runner.main(args), 0)
+                self.assertEqual(json.loads(output.getvalue())["status"], expected)
+            agent.assert_called_once()
+            self.assertIs(agent.call_args.kwargs["readonly"], True)
+            self.assertIn("sticker change evidence", agent.call_args.args[1])
+            self.assertIn("ERROR sticker failed to load", agent.call_args.args[1])
+        (proposal,) = (self.evolve / "inbox").glob("*.md")
+        self.assertEqual(proposal.name, "fix-incident-1.md")
+        self.assertEqual(runner.parse_proposal(proposal)["modules"], ["stickers.py"])
+        self.assertEqual(history.read_bytes(), audit_before)
+        self.assertEqual((self.router / "current").resolve().name, "baseline")
+        self.assertFalse(release_mgr.get_observe(self.home)["active"])
+
+
+class ReleaseConfigTests(IsolatedHome):
+    def setUp(self):
+        super().setUp()
+        with mock.patch.object(sys, "path", [str(ROUTER), *sys.path]):
+            self.config = importlib.import_module("xiaor_config")
+
+    def seed_state(self, state_dir, label):
+        state_dir.mkdir(parents=True, exist_ok=True)
+        with contextlib.closing(sqlite3.connect(state_dir / "router.sqlite")) as db, db:
+            db.execute("CREATE TABLE notes(label TEXT)")
+            db.execute("INSERT INTO notes VALUES (?)", (label,))
+
+    def test_home_and_shared_state_from_physical_and_linked_release(self):
+        os.environ.pop("XIAOR_HOME")
+        release = self.router / "releases/42d6e3a"
+        release.mkdir(parents=True)
+        shared = self.router / "state"
+        shared.mkdir()
+        (shared / ".state_ready").touch()
+        (release / "state").symlink_to("../../state")
+        (self.router / "current").symlink_to("releases/42d6e3a")
+        (self.router / "core").symlink_to("current")
+        shutil.copyfile(ROUTER / "xiaor_config.py", release / "xiaor_config.py")
+        for entry in (release, self.router / "current", self.router / "core"):
+            with self.subTest(entry=entry.name):
+                spec = importlib.util.spec_from_file_location(
+                    "deployed_config", entry / "xiaor_config.py"
+                )
+                config = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(config)
+                self.assertEqual(config.xiaor_home(), self.home)
+                self.assertEqual(config.resolve_state_dir(), shared)
+
+    def test_empty_shared_directory_preserves_legacy_database(self):
+        core = self.router / "core"
+        legacy = core / "state"
+        shared = self.router / "state"
+        self.seed_state(legacy, "existing preference")
+        shared.mkdir()
+        selected = self.config.resolve_state_dir(core_dir=core)
+        self.assertEqual(selected, legacy)
+        with contextlib.closing(sqlite3.connect(selected / "router.sqlite")) as db:
+            self.assertEqual(
+                db.execute("SELECT label FROM notes").fetchall(),
+                [("existing preference",)],
+            )
+        self.assertEqual(list(shared.iterdir()), [])
+
+    def test_shared_database_without_legacy_peer_needs_no_marker(self):
+        shared = self.router / "state"
+        self.seed_state(shared, "migrated preference")
+        self.assertEqual(
+            self.config.resolve_state_dir(core_dir=self.router / "core"), shared
+        )
+
+    def test_two_independent_databases_raise_even_with_shared_ready_marker(self):
+        core = self.router / "core"
+        shared = self.router / "state"
+        self.seed_state(core / "state", "legacy preference")
+        self.seed_state(shared, "shared preference")
+        for marked in (False, True):
+            with self.subTest(marked=marked):
+                if marked:
+                    (shared / ".state_ready").touch()
+                with self.assertRaises(RuntimeError):
+                    self.config.resolve_state_dir(core_dir=core)
+
+    def test_mounted_skills_exclude_private_directories_and_aliases_to_drafts(self):
+        skills = self.router / "skills"
+        for directory in ("brief", "_draft", ".hidden", "_draft/pending"):
+            entry = skills / directory
+            entry.mkdir(parents=True, exist_ok=True)
+            (entry / "SKILL.md").write_text(f"---\nname: {entry.name}\n---\n")
+        (skills / "public-alias").symlink_to("_draft/pending")
+        self.assertEqual(
+            [Path(skill["path"]) for skill in self.config.list_mounted_skills()],
+            [skills / "brief/SKILL.md"],
+        )
+
+
+class PersonStoreTests(IsolatedHome):
+    def setUp(self):
+        super().setUp()
+        with mock.patch.object(sys, "path", [str(ROUTER), *sys.path]):
+            self.store = importlib.import_module("person_store")
+        self.person = self.router / "person"
+        self.profile = self.person / "profile.md"
+        self.log = self.person / "observations.jsonl"
+        self.claim = "希望上午收到简报"
+
+    def record(self, day, source="wechat", claim=None):
+        result = self.store.record_observation(
+            self.home,
+            source,
+            claim or self.claim,
+            subject_key="简报时间",
+            date_str=day,
+        )
+        self.assertTrue(result["ok"], result)
+        return result
+
+    def distill(self, day="2026-12-04"):
+        return self.store.distill_observations(self.home, today=day)
+
+    def test_blind_mode_filters_sensor_sources_and_preserves_wechat(self):
+        flags = self.router / "evolve/flags.json"
+        flags.parent.mkdir(parents=True)
+        flags.write_text(json.dumps({"blind": True}))
+        for source in ("DEVICE.laptop", "sensor", "ActivityWatch", "screen"):
+            with self.subTest(source=source):
+                result = self.store.record_observation(self.home, source, "在用电脑")
+                self.assertEqual(result, {"ok": False, "skipped": "blind_mode"})
+        self.assertFalse(self.log.exists())
+        self.record("2026-12-01")
+        flags.write_text(json.dumps({"blind": False}))
+        self.record("2026-12-02", "device")
+        self.assertEqual(
+            [r["source"] for r in read_jsonl(self.log)], ["wechat", "device"]
+        )
+
+    def test_distillation_requires_three_independent_days_and_writes_diff(self):
+        self.record("2026-12-01")
+        self.record("2026-12-02")
+        self.assertEqual(
+            self.store.distill_observations(self.home, min_evidence=1)["promoted"], []
+        )
+        self.assertNotIn(self.claim, self.profile.read_text())
+
+        self.record("2026-12-03", "interview")
+        result = self.distill()
+        evidence = f"{self.claim} [证据3次 · 最近2026-12-03]"
+        self.assertEqual(result["promoted"], [self.claim])
+        self.assertIn(evidence, self.profile.read_text())
+        diff = self.person / "diffs/2026-12-04.md"
+        original = diff.read_text()
+        self.assertIn("新增", original)
+        self.assertIn(evidence, original)
+        self.assertEqual(self.distill()["promoted"], [])
+        self.assertEqual(diff.read_text(), original)
+
+    def test_same_day_replays_across_channels_count_once(self):
+        original = self.record("2026-12-01")
+        for source in ("WeChat", "terminal", "mac", "workbench"):
+            with self.subTest(source=source):
+                replay = self.record("2026-12-01", source)
+                self.assertEqual(
+                    (replay["skipped"], replay["id"]), ("duplicate", original["id"])
+                )
+        (row,) = read_jsonl(self.log)
+        self.assertEqual(row["id"], original["id"])
+        # Older journals may already contain cross-channel copies. Distillation
+        # must also collapse these when it rebuilds the profile from disk.
+        with self.log.open("a", encoding="utf-8") as log:
+            for source in ("terminal", "mac"):
+                log.write(json.dumps({**row, "id": source, "source": source}) + "\n")
+        self.assertEqual(self.distill()["promoted"], [])
+        self.assertNotIn(self.claim, self.profile.read_text())
+        self.record("2026-12-02")
+        self.record("2026-12-03")
+        self.distill()
+        self.assertIn(
+            f"{self.claim} [证据3次 · 最近2026-12-03]", self.profile.read_text()
+        )
+
+    def test_veto_preserves_opposite_polarity_and_removes_old_annotation(self):
+        liked, disliked = "喜欢长回复", "不喜欢长回复"
+        for claim, days in (
+            (liked, ("01", "02", "03")),
+            (disliked, ("04", "05", "06")),
+        ):
+            for day in days:
+                observation = self.store.record_observation(
+                    self.home, "wechat", claim, date_str="2026-12-" + day
+                )
+                self.assertTrue(observation["ok"], observation)
+            self.distill("2026-12-" + days[-1])
+        self.assertIn(f"{disliked}（替代旧项：{liked}）", self.profile.read_text())
+
+        self.assertTrue(self.store.veto_entry(self.home, liked)["ok"])
+        self.assertTrue(self.store.is_vetoed(self.home, liked))
+        self.assertFalse(self.store.is_vetoed(self.home, disliked))
+        self.assertEqual(
+            self.store.record_observation(self.home, "wechat", liked)["skipped"],
+            "vetoed",
+        )
+        retained = self.store.record_observation(
+            self.home, "wechat", disliked, date_str="2026-12-07"
+        )
+        self.assertTrue(retained["ok"], retained)
+        self.distill("2026-12-07")
+        profile = self.store.read_profile_for_prompt(self.home)
+        self.assertIn(f"{disliked} [证据4次 · 最近2026-12-07]", profile)
+        self.assertNotIn("替代旧项", profile)
+
+    def test_conflicting_claim_needs_its_own_evidence_before_replacement(self):
+        for day in ("01", "02", "03"):
+            self.record("2026-12-" + day)
+        self.distill()
+        replacement = "希望傍晚收到简报"
+        for day in ("05", "06"):
+            self.record("2026-12-" + day, claim=replacement)
+        self.assertEqual(self.distill("2026-12-06")["updated"], [])
+        self.assertNotIn(replacement, self.profile.read_text())
+
+        self.record("2026-12-07", claim=replacement)
+        self.assertEqual(self.distill("2026-12-07")["updated"], [replacement])
+        entries = [
+            s for s in self.profile.read_text().splitlines() if s.startswith("- ")
+        ]
+        self.assertEqual(len(entries), 1)
+        self.assertIn(
+            f"{replacement}（替代旧项：{self.claim}） [证据3次 · 最近2026-12-07]",
+            entries[0],
+        )
+        self.assertIn("替代", (self.person / "diffs/2026-12-07.md").read_text())
+
+    def test_veto_survives_repeated_distillation_and_new_observations(self):
+        for day in ("01", "02", "03"):
+            self.record("2026-12-" + day)
+        self.distill()
+        self.assertIn(self.claim, self.profile.read_text())
+        self.assertEqual(self.store.veto_entry(self.home, self.claim)["removed"], 1)
+        self.assertIn(self.claim, (self.person / "vetoed.md").read_text())
+        self.assertNotIn(self.claim, self.profile.read_text())
+        self.assertEqual(self.store.veto_entry(self.home, self.claim)["removed"], 0)
+        again = self.store.record_observation(
+            self.home, "mail", self.claim, date_str="2026-12-05"
+        )
+        self.assertEqual(again, {"ok": False, "skipped": "vetoed"})
+        for day in ("2026-12-06", "2026-12-07"):
+            result = self.distill(day)
+            self.assertEqual(result["skipped_vetoed"], 3)
+            self.assertNotIn(self.claim, self.profile.read_text())
+
+    def test_sqlite_migration_imports_active_preferences_once_across_retries(self):
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.execute(
+            "CREATE TABLE memory_notes(id INTEGER PRIMARY KEY, rule TEXT, updated INTEGER)"
+        )
+        db.execute("INSERT INTO memory_notes VALUES (1, '使用中文', 1796083200)")
+        db.execute(
+            "CREATE TABLE notes(id INTEGER PRIMARY KEY, text TEXT, status TEXT, date TEXT)"
+        )
+        db.executemany(
+            "INSERT INTO notes VALUES (?, ?, ?, '2026-12-02')",
+            [
+                (1, "早报用短句", "active"),
+                (2, "已撤回的偏好", "deleted"),
+            ],
+        )
+        self.assertEqual(self.store.migrate_from_sqlite(db, self.home)["migrated"], 2)
+        before = self.log.read_bytes()
+        rows = read_jsonl(self.log)
+        self.assertEqual({r["observation"] for r in rows}, {"使用中文", "早报用短句"})
+        self.assertEqual({r["source"] for r in rows}, {"sqlite_preferences"})
+        self.assertEqual(self.store.migrate_from_sqlite(db, self.home)["migrated"], 0)
+        self.assertEqual(self.log.read_bytes(), before)
+        db.execute("INSERT INTO notes VALUES (3, '保留时间', 'active', '2026-12-03')")
+        self.assertEqual(self.store.migrate_from_sqlite(db, self.home)["migrated"], 1)
+        self.assertEqual(len(read_jsonl(self.log)), 3)
+
+    def test_sqlite_sync_retracts_evidence_after_revise_and_forget(self):
+        state = self.router / "state"
+        env = {**os.environ, "XIAOR_STATE_DIR": str(state)}
+        original, revised = "简报保留全部细节", "简报使用短句"
+
+        def command(message):
+            return subprocess.run(
+                [sys.executable, ROUTER / "router_core.py", "cmd", message],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=15,
+            ).stdout
+
+        def sync_profile():
+            with contextlib.closing(sqlite3.connect(state / "router.sqlite")) as conn:
+                self.store.migrate_from_sqlite(conn, self.home)
+            self.store.distill_observations(self.home)
+            return self.store.read_profile_for_prompt(self.home)
+
+        # Each claim has two independent observations. The live SQLite rule
+        # determines which claim gets its third piece of evidence during sync.
+        for text in (original, revised):
+            for day in ("2001-01-01", "2001-01-02"):
+                result = self.store.record_observation(
+                    self.home, "wechat", text, date_str=day
+                )
+                self.assertTrue(result["ok"], result)
+        self.assertIn("M1", command(f"/remember {original}"))
+        profile = sync_profile()
+        self.assertIn(f"{original} [证据3次", profile)
+        self.assertNotIn(revised, profile)
+
+        self.assertIn("M1", command(f"/revise M1 {revised}"))
+        profile = sync_profile()
+        self.assertNotIn(original, profile)
+        self.assertIn(f"{revised} [证据3次", profile)
+
+        self.assertIn("M1", command("/forget M1"))
+        for _ in range(2):
+            profile = sync_profile()
+            self.assertNotIn(original, profile)
+            self.assertNotIn(revised, profile)
+
+
+class EvolveClientTests(IsolatedHome):
+    def setUp(self):
+        super().setUp()
+        self.state = self.router / "state"
+        self.state.mkdir(parents=True)
+        os.environ["XIAOR_STATE_DIR"] = str(self.state)
+        search = mock.patch.object(sys, "path", [str(ROUTER), *sys.path])
+        search.start()
+        self.addCleanup(search.stop)
+        self.client = importlib.import_module("evolve_client")
+
+    def router_cli(self, *args, stdin=""):
+        result = subprocess.run(
+            [sys.executable, str(ROUTER / "router_core.py"), *args],
+            input=stdin,
+            text=True,
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.strip()
+
+    def proposal(self, title, modules=None):
+        return self.client.submit_proposal(
+            self.home,
+            title=title,
+            source="owner",
+            expected="在早报中列出变更",
+            modules=["patrol.py"] if modules is None else modules,
+            acceptance="早报显示当日草稿数",
+        )
+
+    def test_ping_via_terminal_and_cmd_refreshes_heartbeat(self):
+        path = self.state / "heartbeat.json"
+        for mode in ("terminal", "cmd"):
+            with self.subTest(mode=mode):
+                path.unlink(missing_ok=True)
+                started = time.time()
+                output = (
+                    self.router_cli("terminal", stdin="/ping\n")
+                    if mode == "terminal"
+                    else self.router_cli("cmd", "/ping")
+                )
+                heartbeat = json.loads(path.read_text())
+                self.assertEqual(heartbeat["source"], "router_core")
+                self.assertGreaterEqual(heartbeat["ts"], started)
+                self.assertLessEqual(heartbeat["ts"], time.time())
+                self.assertEqual(
+                    heartbeat["ts"],
+                    datetime.datetime.fromisoformat(heartbeat["iso"]).timestamp(),
+                )
+                self.assertIn(f"pong {heartbeat['release']} {heartbeat['iso']}", output)
+
+    def test_freeze_blind_and_resume_through_commands(self):
+        import person_store
+
+        self.assertIn("维护", self.router_cli("cmd", "/freeze 维护"))
+        self.assertIn("暂停采集", self.router_cli("cmd", "/blind 暂停采集"))
+        flags = json.loads((self.evolve / "flags.json").read_text())
+        for key, reason in (("frozen", "维护"), ("blind", "暂停采集")):
+            self.assertIs(flags[key], True)
+            self.assertEqual(flags[key + "_reason"], reason)
+            self.assertTrue(flags[key + "_at"])
+        self.assertIn("frozen", self.proposal("冻结期间")["error"])
+        self.assertFalse(list((self.evolve / "inbox").glob("*.md")))
+        self.assertEqual(
+            person_store.record_observation(self.home, "device", "偏好安静")["skipped"],
+            "blind_mode",
+        )
+        status = self.router_cli("cmd", "/evolve")
+        for value in ("frozen", "blind", "维护", "暂停采集"):
+            self.assertIn(value, status)
+        self.router_cli("cmd", "/unfreeze")
+        self.assertTrue(self.proposal("恢复提案")["ok"])
+        self.assertTrue(self.client.read_flags(self.home)["blind"])
+        self.router_cli("cmd", "/unblind")
+        self.assertTrue(
+            person_store.record_observation(self.home, "device", "偏好安静")["ok"]
+        )
+        flags = json.loads((self.evolve / "flags.json").read_text())
+        for key in ("frozen", "blind"):
+            self.assertIs(flags[key], False)
+            self.assertEqual(flags[key + "_reason"], "")
+            self.assertEqual(flags[key + "_at"], "")
+
+    def test_owner_veto_removes_only_requested_entry(self):
+        person = self.router / "person"
+        person.mkdir()
+        profile = person / "profile.md"
+        profile.write_text("# 主人稳定画像\n\n## 偏好\n- 喜欢长报告\n- 喜欢用表格\n")
+        reply = self.router_cli("cmd", "/不对 喜欢长报告")
+        self.assertIn("移除 1", reply)
+        self.assertNotIn("喜欢长报告", profile.read_text())
+        self.assertIn("喜欢用表格", profile.read_text())
+        self.assertIn("喜欢长报告", (person / "vetoed.md").read_text())
+
+    def test_rollback_command_forwards_reason_and_supervisor_reply(self):
+        script = self.router / "protected/rollback.sh"
+        script.parent.mkdir()
+        script.write_text(
+            'printf "%s\\n" "$@" > "$XIAOR_HOME/rollback-args"\nprintf "rollback received\\n"\n'
+        )
+        self.assertEqual(
+            self.router_cli("cmd", "/rollback 巡检出错"), "rollback received"
+        )
+        self.assertEqual(
+            (self.home / "rollback-args").read_text().splitlines(),
+            ["--reason", "主人手动 /rollback 巡检出错"],
+        )
+        script.write_text("echo 'supervisor unavailable' >&2\nexit 7\n")
+        reply = self.router_cli("cmd", "/rollback")
+        self.assertIn("回滚失败 (7)", reply)
+        self.assertIn("supervisor unavailable", reply)
+
+    def test_protected_module_rejected_before_reserving_quota(self):
+        result = self.proposal(
+            "更新监控", ["patrol.py", "router/protected/policy.json"]
+        )
+        self.assertFalse(result["ok"])
+        self.assertIn("protected", result["error"])
+        self.assertFalse(list((self.evolve / "inbox").glob("*.md")))
+        self.assertTrue(self.proposal("仅巡检")["ok"])
+
+    def test_nightly_limit_survives_inbox_consumption_and_resets_next_day(self):
+        night = datetime.datetime(2026, 12, 11, 20, tzinfo=datetime.timezone.utc)
+        with mock.patch.object(self.client, "_now", return_value=night):
+            seen = set()
+            for number in range(3):
+                item = self.proposal(f"记录 {number}")
+                self.assertTrue(item["ok"], item)
+                self.assertNotIn(item["id"], seen)
+                seen.add(item["id"])
+                path = Path(item["path"])
+                self.assertEqual(path.parent, self.evolve / "inbox")
+                self.assertIn("patrol.py", path.read_text())
+                path.unlink()  # The evolver has consumed this item.
+            fourth = self.proposal("第四条")
+            self.assertFalse(fourth["ok"])
+            self.assertIn("quota", fourth["error"])
+            self.assertFalse(list((self.evolve / "inbox").glob("*.md")))
+        with mock.patch.object(
+            self.client, "_now", return_value=night + datetime.timedelta(days=1)
+        ):
+            self.assertTrue(self.proposal("次日第一条")["ok"])
+
+    def test_skill_writes_only_draft_and_rejects_escaping_names(self):
+        skills = self.router / "skills"
+        active = skills / "brief/SKILL.md"
+        active.parent.mkdir(parents=True)
+        active.write_text("原技能\n")
+        for invalid in ("../escape", "group/nested", "/absolute"):
+            with self.subTest(name=invalid):
+                self.assertFalse(
+                    self.client.write_skill_draft(self.home, invalid, "无效草稿")["ok"]
+                )
+        self.assertEqual(set(skills.rglob("SKILL.md")), {active})
+        result = self.client.write_skill_draft(self.home, "brief", "新技能", "早报")
+        self.assertTrue(result["ok"])
+        draft = skills / "_draft/brief/SKILL.md"
+        self.assertEqual(Path(result["path"]), draft)
+        self.assertEqual(draft.read_text(), "新技能\n")
+        self.assertEqual(
+            json.loads(draft.with_name("_meta.json").read_text())["trigger"], "早报"
+        )
+        self.assertEqual(active.read_text(), "原技能\n")
+        self.assertEqual(set(self.router.rglob("SKILL.md")), {active, draft})
+
+    def test_goal_plan_requires_six_sections_and_owner_approval_creates_one_proposal(
+        self,
+    ):
+        sections = {
+            "goal": "早报列出草稿",
+            "candidates": ["方案 A", "方案 B"],
+            "recommended_arch": {"modules": ["patrol.py"]},
+            "owner_actions": "确认输出",
+            "risks": "漏掉待审项",
+            "effort_and_quota": "一晚一条提案",
+        }
+        self.assertFalse(
+            self.client.save_goal_plan(self.home, **{**sections, "risks": ""})["ok"]
+        )
+        plan = self.client.save_goal_plan(self.home, **sections)
+        self.assertTrue(plan["ok"], plan)
+        path = self.evolve / "plans" / (plan["id"] + ".md")
+        body = path.read_text()
+        self.assertEqual(
+            re.findall(r"^## (.+)$", body, re.MULTILINE),
+            [
+                "目标",
+                "候选项目对比",
+                "推荐架构",
+                "需要主人做的事",
+                "风险",
+                "工作量与额度",
+            ],
+        )
+        for value in (
+            "早报列出草稿",
+            "方案 A",
+            "方案 B",
+            "patrol.py",
+            "确认输出",
+            "漏掉待审项",
+            "一晚一条提案",
+        ):
+            self.assertIn(value, body)
+        inbox = self.evolve / "inbox"
+        self.assertFalse(list(inbox.glob("*.md")))
+        self.assertIn(plan["id"], self.router_cli("cmd", "/evolve"))
+        approve = "/evolve approve-plan " + plan["id"]
+        reply = self.router_cli("cmd", approve)
+        proposals = list(inbox.glob("*.md"))
+        self.assertEqual(len(proposals), 1)
+        self.assertIn(proposals[0].stem, reply)
+        proposal = proposals[0].read_text()
+        self.assertIn(plan["id"], proposal)
+        self.assertIn("## 涉及模块\n\n- patrol.py", proposal)
+        self.assertEqual(self.router_cli("cmd", approve), reply)
+        self.assertEqual(list(inbox.glob("*.md")), proposals)
+        status = self.router_cli("cmd", "/evolve")
+        self.assertIn("待处理提案 1", status)
+        self.assertNotIn("待拍板方案", status)
+
+    def test_morning_briefing_includes_recent_profile_and_skill_diff(self):
+        import patrol
+
+        diffs = self.router / "person/diffs"
+        diffs.mkdir(parents=True)
+        (diffs / "2026-12-11.md").write_text("- 新增 · 早报先写待办\n")
+        old = diffs / "2026-12-09.md"
+        old.write_text("- 过期的摘要\n")
+        previous = time.time() - 2 * 86400
+        os.utime(old, (previous, previous))
+        self.client.write_skill_draft(self.home, "daily-brief", "每日简报")
+        checks = {
+            name: []
+            for name in (
+                "high_issues",
+                "decision_issues",
+                "deadlocks",
+                "stalled_oneshots",
+                "stale_inbox",
+                "service_alerts",
+                "disk_alerts",
+                "mem_sync",
+                "wechat_fail",
+            )
+        }
+        snapshot = {
+            "now_str": "2026-12-11",
+            "workers": [],
+            "checks": checks,
+            "pending_reviews": [],
+            "timers": [],
+            "live_md": "",
+            "open_decisions": "",
+            "recent_patrol": [],
+            "usage_24h": {"claude_cost_usd": 0.0, "gemini_runs": 0, "markdown": ""},
+        }
+        cfg = {"patrol": {"enabled": True}}
+        for slot in ("11:50", "23:00"):
+            with self.subTest(slot=slot):
+                output = io.StringIO()
+                with (
+                    mock.patch.object(
+                        patrol,
+                        "_collect_briefing_snapshot",
+                        return_value={**snapshot, "slot": slot},
+                    ),
+                    contextlib.redirect_stdout(output),
+                ):
+                    code = patrol.run_briefing(
+                        cfg, dry=True, no_llm=True, slot=slot, as_json=True
+                    )
+                self.assertEqual(code, 0)
+                report = json.loads(output.getvalue())
+                self.assertIs(report["wechat_sent"], False)
+                for key in ("wechat_text", "summary_md_preview"):
+                    for change in ("早报先写待办", "daily-brief"):
+                        if slot == "11:50":
+                            self.assertIn(change, report[key])
+                        else:
+                            self.assertNotIn(change, report[key])
+                    self.assertNotIn("过期的摘要", report[key])
+
+
+class AlertTests(IsolatedHome):
+    def setUp(self):
+        super().setUp()
+        self.log = self.router / "evolve/alerts.jsonl"
+        self.log.parent.mkdir(parents=True)
+        self.rows = [
+            {
+                "id": "alert-old",
+                "ts": 10,
+                "kind": "rollback",
+                "level": "critical",
+                "acked": True,
+            },
+            {
+                "id": "alert-one",
+                "ts": 20,
+                "kind": "rollback",
+                "level": "critical",
+                "acked": False,
+            },
+            {
+                "id": "alert-two",
+                "ts": 30,
+                "kind": "circuit_open",
+                "level": "warning",
+                "acked": False,
+            },
+        ]
+        self.log.write_text("".join(json.dumps(r) + "\n" for r in self.rows))
+
+    def paginated_alerts(self):
+        # The timestamp tie crosses the 100-row page boundary. File order breaks ties.
+        rows = [{"id": f"alrt-{i:03}", "ts": i, "acked": False} for i in range(103)]
+        rows[100]["ts"] = rows[99]["ts"]
+        shuffled = rows[75:] + rows[:75]
+        self.log.write_text("".join(json.dumps(row) + "\n" for row in shuffled))
+        return rows
+
+    def agentctl(self, *args):
+        command = [sys.executable, CLUSTER / "control-plane/agentctl", *args]
+        p = subprocess.run(
+            command, capture_output=True, text=True, timeout=15, check=False
+        )
+        self.assertEqual(p.returncode, 0, p.stderr or p.stdout)
+        return json.loads(p.stdout)
+
+    def check_cli_alerts(self):
+        unread = self.rows[1:]
+        overview = self.agentctl("overview", "router")
+        self.assertEqual(overview["evolve_alerts"], unread)
+        self.assertEqual(overview["evolve_alerts_total"], 2)
+        self.assertEqual(self.agentctl("alerts"), unread)
+        self.assertEqual(self.agentctl("alerts", "ack", "alert-one")["acked"], 1)
+        persisted = read_jsonl(self.log)
+        self.assertTrue(persisted[1]["acked"])
+        self.assertTrue(persisted[1]["acked_at"])
+        self.assertEqual(persisted[2], self.rows[2])
+        self.assertEqual(self.agentctl("alerts", "list"), [self.rows[2]])
+        self.assertEqual(self.agentctl("alerts", "ack", "--all")["acked"], 1)
+        overview = self.agentctl("overview", "router")
+        self.assertEqual(overview["evolve_alerts"], [])
+        self.assertEqual(overview["evolve_alerts_total"], 0)
+        self.assertEqual(len(self.agentctl("alerts", "list", "--all")), 3)
+
+    def test_agentctl_with_missing_core(self):
+        self.assertFalse((self.router / "core").exists())
+        self.check_cli_alerts()
+        self.assertFalse((self.router / "core").exists())
+
+    def test_agentctl_with_unimportable_core(self):
+        core = self.router / "core"
+        core.mkdir()
+        (core / "router_core.py").write_text("def broken(:\n")
+        self.check_cli_alerts()
+
+    def test_agentctl_pages_chronologically_past_acknowledged_cursor(self):
+        rows = self.paginated_alerts()
+        overview = self.agentctl("overview", "router")
+        self.assertEqual(overview["evolve_alerts"], rows[:30])
+        self.assertEqual(overview["evolve_alerts_total"], len(rows))
+        first = self.agentctl("alerts", "list", "--limit", "100")
+        self.assertEqual(first, rows[:100])
+        cursor = first[-1]["id"]
+        self.assertEqual(self.agentctl("alerts", "ack", cursor)["acked"], 1)
+        second = self.agentctl("alerts", "list", "--after", cursor, "--limit", "100")
+        self.assertEqual(second, rows[100:])
+        self.assertEqual(
+            self.agentctl("alerts", "list", "--after", second[-1]["id"]), []
+        )
+
+    def workbench_router(self):
+        # Loading just this router avoids the optional multipart upload routes.
+        try:
+            routes = importlib.import_module(
+                "xiaor-cluster.workbench.backend.routers.evolve"
+            )
+        except ModuleNotFoundError as exc:
+            if exc.name not in {"fastapi", "yaml"}:
+                raise
+            self.skipTest(f"Workbench dependency unavailable: {exc.name}")
+        settings = mock.patch.object(
+            routes,
+            "settings",
+            SimpleNamespace(
+                router_dir=self.router,
+                auth_token="",
+                workbench_hosts=("0.0.0.0",),
+            ),
+        )
+        settings.start()
+        self.addCleanup(settings.stop)
+        return routes
+
+    def request(self, routes, method, target, *, peer="127.0.0.1"):
+        # Dispatch through FastAPI so query validation and ACK dependencies both run.
+        import asyncio
+
+        from fastapi import FastAPI
+
+        app = FastAPI()
+        app.include_router(routes.router)
+        path, _, query = target.partition("?")
+        scope = {
+            "type": "http",
+            "http_version": "1.1",
+            "method": method,
+            "scheme": "http",
+            "path": "/api/evolve" + path,
+            "query_string": query.encode(),
+            "headers": [],
+            "client": (peer, 54321),
+            "server": ("workbench", 80),
+        }
+        messages = []
+
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(message):
+            messages.append(message)
+
+        asyncio.run(app(scope, receive, send))
+        body = b"".join(
+            m["body"] for m in messages if m["type"] == "http.response.body"
+        )
+        return messages[0]["status"], json.loads(body)
+
+    def test_workbench_lists_and_acknowledges_persisted_alerts(self):
+        routes = self.workbench_router()
+        limited = routes.get_alerts(unread=True, limit=1)
+        self.assertEqual(limited["alerts"], [self.rows[1]])
+        self.assertEqual(limited["unread_count"], 2)
+        self.assertEqual(routes.ack_alert("alert-two"), {"ok": True, "acked": 1})
+        self.assertEqual(routes.ack_alert("alert-two")["acked"], 0)
+        self.assertEqual(self.agentctl("alerts"), [self.rows[1]])
+        self.assertEqual(routes.ack_all()["acked"], 1)
+        self.assertEqual(routes.get_alerts(unread=True, limit=30)["alerts"], [])
+        everything = routes.get_alerts(unread=False, limit=30)
+        self.assertEqual(everything["alerts"], read_jsonl(self.log))
+        self.assertEqual(everything["unread_count"], 0)
+
+    def test_workbench_remote_tokenless_ack_forbidden_for_one_and_all(self):
+        routes = self.workbench_router()
+        original = self.log.read_bytes()
+        for target in ("/alerts/alert-one/ack", "/alerts/ack-all"):
+            with self.subTest(target=target):
+                code, _ = self.request(routes, "POST", target, peer="192.0.2.19")
+                self.assertEqual(code, 403)
+                self.assertEqual(self.log.read_bytes(), original)
+        code, reply = self.request(routes, "POST", "/alerts/alert-one/ack")
+        self.assertEqual((code, reply), (200, {"ok": True, "acked": 1}))
+        self.assertEqual(self.agentctl("alerts"), [self.rows[2]])
+
+    def test_workbench_cursor_pages_enforce_limit_and_keep_time_order(self):
+        routes = self.workbench_router()
+        rows = self.paginated_alerts()
+        code, first = self.request(routes, "GET", "/alerts?limit=100")
+        self.assertEqual(code, 200)
+        self.assertEqual(first["alerts"], rows[:100])
+        self.assertEqual(first["unread_count"], len(rows))
+        cursor = first["alerts"][-1]["id"]
+        self.agentctl("alerts", "ack", cursor)
+        code, second = self.request(
+            routes, "GET", f"/alerts?limit=100&after_id={cursor}"
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(second["alerts"], rows[100:])
+        self.assertEqual(second["unread_count"], len(rows) - 1)
+        code, _ = self.request(routes, "GET", "/alerts?limit=101")
+        self.assertEqual(code, 422)
+
+    def test_corrupt_alert_lines_do_not_hide_later_alerts_or_prevent_ack(self):
+        routes = self.workbench_router()
+        corrupt = b'{"unfinished":\n\xff\n{}\n'
+        lines = self.log.read_bytes().splitlines(keepends=True)
+        self.log.write_bytes(lines[0] + corrupt + b"".join(lines[1:]))
+        self.assertEqual(self.agentctl("alerts"), self.rows[1:])
+        listing = routes.get_alerts(unread=True, limit=100)
+        self.assertEqual(listing["alerts"], self.rows[1:])
+        self.assertEqual(listing["unread_count"], 2)
+        self.assertEqual(routes.ack_alert("alert-two")["acked"], 1)
+        self.assertEqual(self.agentctl("alerts"), [self.rows[1]])
+
+    def test_workbench_invalid_ack_id_preserves_log(self):
+        routes = self.workbench_router()
+        before = self.log.read_bytes()
+        for invalid in ("../outside", "a/b", "", "x" * 81):
+            with self.subTest(alert_id=invalid):
+                with self.assertRaises(routes.HTTPException) as raised:
+                    routes.ack_alert(invalid)
+                self.assertIn(raised.exception.status_code, (400, 422))
+        self.assertEqual(self.log.read_bytes(), before)
+
+    def test_workbench_status_reads_policy_observation_and_inventory_without_core(self):
+        routes = self.workbench_router()
+        for name, contents in {
+            "protected/policy.json": '{"stage": "P3"}',
+            "evolve/flags.json": '{"frozen": true, "blind": false}',
+            "evolve/observe.json": '{"active": true, "sha": "abc1234"}',
+            "evolve/releases.jsonl": '{"event":"init"}\n{bad-json\n{"event":"deploy"}\n',
+            "evolve/inbox/example.md": "检查早报",
+            "skills/_draft/example/SKILL.md": "草稿",
+            "person/diffs/2026-12-01.md": "旧摘要",
+            "person/diffs/2026-12-02.md": "新摘要",
+        }.items():
+            path = self.router / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(contents)
+        (self.router / "current").symlink_to("releases/abc1234")
+        (self.router / "lkg").symlink_to("releases/7654321")
+        status = routes.get_status()
+        self.assertTrue(status["ok"])
+        self.assertEqual(status["stage"], "P3")
+        self.assertIs(status["frozen"], True)
+        self.assertIs(status["blind"], False)
+        self.assertEqual(
+            (status["current_sha"], status["lkg_sha"]), ("abc1234", "7654321")
+        )
+        self.assertEqual(status["observe"], {"active": True, "sha": "abc1234"})
+        self.assertEqual(
+            status["recent_releases"], [{"event": "deploy"}, {"event": "init"}]
+        )
+        self.assertEqual((status["inbox_count"], status["draft_count"]), (1, 1))
+        self.assertEqual(status["latest_diff"], "新摘要")
+
+    def test_workbench_profile_diff_hides_vetoed_claim_and_replacement_history(self):
+        routes = self.workbench_router()
+        person = self.router / "person"
+        (person / "diffs").mkdir(parents=True)
+        (person / "vetoed.md").write_text("# 已否决条目\n- 2026-12-03 喜欢长回复\n")
+        visible = "- 新增 · 【表达习惯】不喜欢长回复"
+        (person / "diffs/2026-12-03.md").write_text(
+            "# 画像变更\n- 新增 · 【表达习惯】偏好长回复\n"
+            "- 替代 · 【回复长度】希望先看摘要（替代旧项：喜欢长回复）\n"
+            + visible
+            + "\n"
+        )
+        status = routes.get_status()
+        self.assertEqual(status["profile_diff"], "# 画像变更\n" + visible)
+        self.assertEqual(status["latest_diff"], status["profile_diff"])
+
+
+if __name__ == "__main__":
+    unittest.main()

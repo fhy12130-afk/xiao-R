@@ -5,11 +5,13 @@ from pathlib import Path
 from decision_review import verify_choice
 import casebook
 import alwayson
+import evolve_client
 import json
 import time
 import re
 import urllib.error
 from router_core import (
+    CORE,
     ROOT,
     STATE,
     db,
@@ -176,9 +178,10 @@ def deliver(c):
                         and (? = 0 or source like 'monitor:%')
                         order by id""", (int(time.time()) - 300, int(monitor_only))).fetchall()
     prepared = []
+    brief_failed = False
     for r in rows:
         if quiet_hours():
-            return
+            return not brief_failed
         if r["source"].startswith("job:") and r["body"].split("\n", 1)[0].endswith(" 结束。"):
             source = c.execute("""select e.source from jobs j join phone_choices p on j.origin='phone:'||p.id
                                   join events e on e.id=p.event where j.id=?""", (r["source"][4:],)).fetchone()
@@ -199,6 +202,7 @@ def deliver(c):
         try:
             data = brief(c, r)
         except Exception as e:
+            brief_failed = True
             print("brief", r["id"], type(e).__name__, flush=True)
             continue
         if data.get("routine") is True and not data["items"] and not any(
@@ -218,8 +222,8 @@ def deliver(c):
             with c:
                 c.execute("update events set status='closed' where id=?", (r["id"],))
 
-
     send_current(c, prepared)
+    return not brief_failed
 
 
 def send_current(c, prepared):
@@ -336,15 +340,38 @@ def send_verified(c, entries, message, shown, now):
                               select id,event,? from phone_choices where id=?""",
                               [(delivered_at,choice) for choice in shown])
                 remember_view(c, shown)
+    else:
+        raise RuntimeError("微信网关未确认送达")
+
+
+def run_watch(c):
+    from session_history import sync_wechat
+
+    failures = []
+    for name, step, args in (
+        ("sync_wechat", sync_wechat, (c,)),
+        ("collect", collect, (c,)),
+        ("fire_due_timers", alwayson.fire_due_timers, (c, record_event)),
+        ("completions", completions, (c,)),
+        ("run_handoffs", casebook.run_handoffs, (c, dispatch, record_event)),
+        ("deliver", deliver, (c,)),
+    ):
+        try:
+            if step(*args) is False:
+                failures.append(name)
+        except Exception as e:
+            failures.append(name)
+            print(name, type(e).__name__, str(e)[:110], flush=True)
+    if failures:
+        print("watch skipped heartbeat:", ", ".join(failures), flush=True)
+        return
+    try:
+        evolve_client.write_heartbeat(STATE, source="watch", release_dir=CORE)
+    except Exception as e:
+        print("heartbeat", type(e).__name__, str(e)[:110], flush=True)
 
 
 if __name__ == "__main__":
     c = db()
     with lock("watch"):
-        from session_history import sync_wechat
-
-        for fn in (sync_wechat, collect, lambda c: alwayson.fire_due_timers(c, record_event), completions, lambda c: casebook.run_handoffs(c,dispatch,record_event), deliver):
-            try:
-                fn(c)
-            except Exception as e:
-                print(fn.__name__, type(e).__name__, str(e)[:110], flush=True)
+        run_watch(c)

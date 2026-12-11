@@ -1,0 +1,10 @@
+[Unit]
+Description=Restore the last known good Xiaor release
+# In the router service's [Unit] drop-in use OnFailure=fhy-router-rollback.service
+
+[Service]
+Type=oneshot
+Environment=XIAOR_HOME=%h/.xiaor
+ExecStart=/bin/bash ${XIAOR_HOME}/router/protected/rollback.sh --reason "router service failed"
+TimeoutStartSec=2min
+UMask=0077

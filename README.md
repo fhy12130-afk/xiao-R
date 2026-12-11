@@ -68,7 +68,12 @@
 ### 5. 守规矩、防失控
 - **先用脚本看，没事不烧 token**：定时巡检先跑纯 Python 预检，全绿直接跳过；真有异常或到点简报才叫模型。
 - **深夜免打扰**：非紧急提醒默认攒到白天再发。
-- **会话级权限护栏**：[`config-templates/`](xiaor-cluster/config-templates/) 里配了读写白名单和危险命令黑名单（拦 `sudo`、`rm -rf`、`git push`、擅自提交/取消计算作业、读密钥目录），网页和日志里夹带的指令一律当不可信资料处理。
+- **会话级权限护栏**：[`config-templates/`](xiaor-cluster/config-templates/) 里配了读写白名单和危险命令黑名单（拦 `sudo`、`rm -rf`、`git push`、擅自提交/取消计算作业、读密钥目录、写 `protected/` 与 `releases/`），网页和日志里夹带的指令一律当不可信资料处理。
+
+### 6. 受控自迭代、用户画像蒸馏与独立告警（v1.1.0）
+- **四区分离 + 原子回滚**：[`xiaor-cluster/evolve/`](xiaor-cluster/evolve/) 把技能、用户画像（`person/`，永不进公开仓）、版本化代码（`releases/<sha>` + `current`/`lkg` 软链）与只读护栏（`protected/`，支持 Linux `chattr +i` 加固）拆开；发布后按需启用 30 分钟纯脚本测活，连续失败直接自动回滚到 `lkg`，不依赖任何模型或额度。
+- **专职 `evolver` + 三权复核**：小r 自己不碰代码、不放行自己的改动；由独立 `evolver` 在 worktree 写代码并经双模型交叉复核，默认以阶段门控（`P1` 起步）逐步放权；支持 `/ping`、`/freeze`、`/blind`、`/rollback`、`/不对`、`/evolve` 控制命令与 6 段目标调研报告。
+- **夜间画像蒸馏 + 独立桌面告警**：白天记录观察，凌晨 03:00 按 ≥3 次独立证据蒸馏写入稳定画像（支持极性否决永不回流）并随晨报附 diff；回滚与审批告警走独立文件与 API，小r 和微信桥接全挂时新版 macOS `Router.app`（v2.1.0）仍会弹出系统通知（含睡眠唤醒补弹）。升级步骤见 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
 

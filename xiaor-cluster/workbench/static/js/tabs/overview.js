@@ -6,6 +6,7 @@ import { esc, formatRelativeTime, renderMarkdown, showToast, openModal } from '.
 let container = null;
 let loading = false;
 let data = null;
+let loadSequence = 0;
 
 function quotaBarClass(pct) {
   if (pct >= 85) return 'danger';
@@ -232,6 +233,28 @@ function renderAgentsSection(d) {
   return `<div class="grid-cards">${cards.join('')}</div>`;
 }
 
+function renderEvolveAlerts(alerts, count) {
+  if (!alerts.length) return '';
+  return `
+    <section class="card" aria-label="自迭代与回滚告警" style="border-left:4px solid var(--red)">
+      <div class="card-header"><div class="card-title">
+        ${icon('alertTriangle', 16)} 自迭代与回滚告警 <span class="pill red">${esc(count)} 条未读</span>
+      </div></div>
+      <div class="feed-list">
+        ${alerts.map((alert) => `
+          <div class="feed-item">
+            <div class="feed-item-main">
+              <span class="pill ${alert.level === 'critical' ? 'red' : alert.level === 'warning' ? 'amber' : ''}">${esc(alert.level)}</span>
+              <time datetime="${esc(alert.ts)}">${esc(alert.ts)}</time>
+              <div class="feed-item-title">${esc(alert.title)}</div>
+              <div style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(alert.body)}</div>
+            </div>
+            <button type="button" class="btn btn-sm" data-ack-alert="${esc(alert.id)}">知道了</button>
+          </div>`).join('')}
+      </div>
+    </section>`;
+}
+
 function renderDecisionsCard(d) {
   const items = d.open_decisions?.items || [];
   const reviews = [
@@ -372,12 +395,14 @@ function render() {
   const conflicts = mem.open_conflicts || [];
   const skills = d.skills_sync || {};
   const decisionsCount = (d.open_decisions?.items?.length || 0) + (d.live_state?.research?.open_reviews?.length || 0);
+  const alerts = d.evolve?.unread_alerts || [];
+  const alertCount = d.evolve?.unread_count ?? alerts.length;
   const services = d.live_state?.infra?.services || {};
   const beszelHosts = d.live_state?.infra?.beszel_hosts || [];
 
   // Sync sidebar badges
   setBadge('memory', conflicts.length > 0 ? conflicts.length : null, 'warn');
-  setBadge('overview', decisionsCount > 0 ? decisionsCount : null);
+  setBadge('overview', decisionsCount + alertCount, alertCount ? 'warn' : '');
   setBadge('chat', runningCount > 0 ? 1 : null, 'dot');
 
   const memHealthPill = !mem.available
@@ -423,6 +448,7 @@ function render() {
 
     <div class="page-scroll">
       <div class="page-container">
+        ${renderEvolveAlerts(alerts, alertCount)}
         <!-- Top KPI & Health Badges -->
         <div class="grid-kpi">
           <div class="card card-interactive kpi-card" data-jump-chat="router" style="cursor:pointer">
@@ -504,6 +530,19 @@ function render() {
 
 function bindEvents() {
   if (!container) return;
+
+  container.querySelectorAll('[data-ack-alert]').forEach((button) => {
+    button.addEventListener('click', async () => {
+      button.disabled = true;
+      try {
+        await api.ackEvolveAlert(button.dataset.ackAlert);
+        await load(false);
+      } catch (err) {
+        showToast(err.message || '确认告警失败', 'error');
+        button.disabled = false;
+      }
+    });
+  });
 
   container.querySelector('#ov-btn-refresh')?.addEventListener('click', () => load(true));
   container.querySelector('#ov-btn-chat')?.addEventListener('click', () => navigateTo('chat', { chatTarget: 'router' }));
@@ -604,12 +643,16 @@ function bindEvents() {
 }
 
 export async function load(fresh = false) {
+  const sequence = ++loadSequence;
   loading = true;
   if (data) render();
   try {
-    data = fresh ? await api.refreshOverview() : await api.getOverview(false);
+    const next = fresh ? await api.refreshOverview() : await api.getOverview(false);
+    if (sequence !== loadSequence) return;
+    data = next;
     state.overview = data;
   } catch (err) {
+    if (sequence !== loadSequence) return;
     showToast(`总览加载失败：${err.message}`, 'error');
     if (!data) {
       container.innerHTML = `

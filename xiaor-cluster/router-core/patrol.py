@@ -45,6 +45,7 @@ if str(CORE_DIR) not in sys.path:
     sys.path.insert(0, str(CORE_DIR))
 
 import xiaor_config as xc  # noqa: E402
+import evolve_client  # noqa: E402
 
 PATROL_SCHEMA = {
     "type": "object",
@@ -105,13 +106,15 @@ def _tail(path: Path, n=25, max_chars=4500) -> str:
 
 
 def _state_dir(cfg: dict) -> Path:
-    d = CORE_DIR / "state"
+    d = xc.resolve_state_dir(cfg, CORE_DIR)
     d.mkdir(mode=0o700, parents=True, exist_ok=True)
     return d
 
 
 def _load_state(cfg: dict) -> dict:
     p = _state_dir(cfg) / "patrol_state.json"
+    if not p.exists() and not os.environ.get("XIAOR_STATE_DIR"):
+        p = xc.xiaor_home() / "router/core/state/patrol_state.json"
     if p.is_file():
         try:
             data = json.loads(p.read_text(encoding="utf-8"))
@@ -160,16 +163,19 @@ def _append_history(cfg: dict, kind: str, level: str, title: str, summary: str, 
 
 def _recent_history(cfg: dict, limit: int = 20) -> list[dict]:
     hp = _state_dir(cfg) / "patrol_history.jsonl"
-    if not hp.is_file():
-        return []
+    paths = [hp]
+    legacy = xc.xiaor_home() / "router/core/state/patrol_history.jsonl"
+    if not os.environ.get("XIAOR_STATE_DIR") and legacy.resolve() != hp.resolve():
+        paths.insert(0, legacy)
     out = []
-    try:
-        for ln in hp.read_text(encoding="utf-8", errors="replace").splitlines()[-limit:]:
-            if ln.strip():
-                out.append(json.loads(ln))
-    except Exception:
-        pass
-    return out
+    for path in paths:
+        try:
+            for ln in path.read_text(encoding="utf-8", errors="replace").splitlines()[-limit:]:
+                if ln.strip():
+                    out.append(json.loads(ln))
+        except (OSError, ValueError):
+            continue
+    return out[-limit:]
 
 
 def _append_board(cfg: dict, label: str, text: str) -> None:
@@ -567,6 +573,26 @@ def _check_services(cfg: dict) -> list[dict]:
     return alerts
 
 
+def _heartbeat_issue(cfg: dict) -> str:
+    path = xc.resolve_state_dir(cfg, CORE_DIR) / "heartbeat.json"
+    policy = xc.xiaor_home() / "router/protected/policy.json"
+    try:
+        max_age = float(json.loads(policy.read_text(encoding="utf-8")).get("observe", {}).get("heartbeat_max_age_seconds", 180))
+    except FileNotFoundError:
+        max_age = 180
+    except (OSError, ValueError, AttributeError, TypeError):
+        return "心跳策略无法读取"
+    try:
+        age = time.time() - float(json.loads(path.read_text(encoding="utf-8"))["ts"])
+        if not -1 <= age <= max_age:
+            return "心跳超期或时间戳异常"
+    except FileNotFoundError:
+        return "尚无心跳"
+    except (OSError, ValueError, KeyError, TypeError, OverflowError):
+        return "心跳无法读取"
+    return ""
+
+
 def _check_gpu_idle(cfg: dict) -> tuple[list[str], list[str]]:
     checks = (cfg.get("patrol") or {}).get("checks", {})
     if not checks.get("check_gpu_idle", False):
@@ -604,6 +630,14 @@ def _run_zero_token_checks(cfg: dict) -> dict:
     mem_sync = _check_mem_sync(cfg)
     disk_alerts = _check_disks(cfg)
     service_alerts = _check_services(cfg)
+    heartbeat_issue = _heartbeat_issue(cfg)
+    if heartbeat_issue:
+        service_alerts.append({"service": "router-heartbeat", "state": heartbeat_issue})
+    try:
+        unread_alerts = evolve_client.unread_alert_count(xc.xiaor_home())
+    except (OSError, ValueError) as exc:
+        unread_alerts = None
+        service_alerts.append({"service": "evolve-alerts", "state": f"告警文件无法读取：{exc}"})
     usage_1h = collect_usage(cfg, hours=1.0)
     online_autodl, gpu_idle_alerts = _check_gpu_idle(cfg)
     board_dir = xc.resolve_path(cfg, "board_dir", "board")
@@ -615,6 +649,8 @@ def _run_zero_token_checks(cfg: dict) -> dict:
 
     high_issues = []
     decision_issues = []
+    if unread_alerts:
+        decision_issues.append(f"演进告警待查看：{unread_alerts} 条")
     info_notes = []
 
     for x in active_stalled:
@@ -649,6 +685,7 @@ def _run_zero_token_checks(cfg: dict) -> dict:
         "mem_sync": mem_sync,
         "disk_alerts": disk_alerts,
         "service_alerts": service_alerts,
+        "unread_evolve_alerts": unread_alerts,
         "recent_failures": usage_1h["consecutive_failures"],
         "online_autodl": online_autodl,
         "gpu_idle_alerts": gpu_idle_alerts,
@@ -763,6 +800,12 @@ def run_patrol(cfg: dict, *, dry: bool = False, if_due: bool = False, force: boo
             return 0
 
     checks = _run_zero_token_checks(cfg)
+    if not dry:
+        for issue in checks["service_alerts"]:
+            try:
+                evolve_client.record_failure(xc.xiaor_home(), "patrol", f"服务异常 {issue['service']}", issue["state"])
+            except (ValueError, OSError) as exc:
+                print(f"[patrol] 记录服务异常失败：{exc}", file=sys.stderr)
     healed, heal_failed = _auto_heal_deadlocks(cfg, checks["deadlocks"], dry=dry)
     high_issues = list(checks["high_issues"]) + [f"heal_failed:{x}" for x in heal_failed]
     decision_issues = list(checks["decision_issues"])
@@ -775,6 +818,7 @@ def run_patrol(cfg: dict, *, dry: bool = False, if_due: bool = False, force: boo
         f"积压信箱 {len(checks['stale_inbox'])}",
         f"记忆冲突 {len((checks['mem_sync'] or {}).get('conflicts') or [])}",
         f"服务异常 {len(checks['service_alerts'])}",
+        f"未读演进告警 {checks['unread_evolve_alerts'] if checks['unread_evolve_alerts'] is not None else '未知'}",
         f"磁盘告警 {len(checks['disk_alerts'])}",
         f"微信推送 {'异常' if checks['wechat_fail'] else '正常'}",
     ]
@@ -1108,6 +1152,16 @@ def _collect_briefing_snapshot(cfg: dict, slot: str) -> dict:
     }
 
 
+def _include_morning_diff(cfg, data, diff):
+    if diff:
+        max_bytes = int((cfg.get("patrol") or {}).get("max_wechat_bytes", 1500))
+        excerpt = _clip_utf8(_strip_markdown(diff), 2 * max_bytes // 3)
+        body = _clip_utf8(data["wechat_text"], max_bytes - len(excerpt.encode()) - 2)
+        data["wechat_text"] = "\n\n".join(filter(None, (body, excerpt)))
+        data["summary_md"] = data["summary_md"].rstrip() + "\n\n### 昨晚的变化\n" + diff + "\n"
+    return data
+
+
 def _deterministic_briefing(cfg: dict, snap: dict) -> dict:
     slot = snap["slot"]
     now_str = snap["now_str"]
@@ -1212,13 +1266,12 @@ def _deterministic_briefing(cfg: dict, snap: dict) -> dict:
     ])
     for h in snap["recent_patrol"][-5:]:
         md.append(f"- {h.get('ts', '')} [{h.get('kind', '')}/{h.get('level', '')}] {h.get('title', '')}：{h.get('summary', '')[:120]}")
-
-    return {
+    return _include_morning_diff(cfg, {
         "headline": headline,
         "wechat_text": wechat_text,
         "summary_md": "\n".join(md).strip() + "\n",
         "board_line": f"{slot} {slot_label}完成：{headline}",
-    }
+    }, snap.get("morning_diff"))
 
 
 def _match_due_slot(cfg: dict, state: dict, now_dt: datetime.datetime) -> str | None:
@@ -1262,6 +1315,11 @@ def run_briefing(cfg: dict, *, dry: bool = False, if_due: bool = False, force: b
         slot = slot or (times[0] if times else now_dt.strftime("%H:%M"))
 
     snap = _collect_briefing_snapshot(cfg, slot)
+    if slot < "16:00":
+        try:
+            snap["morning_diff"] = evolve_client.format_morning_diff(xc.xiaor_home())
+        except (OSError, ValueError) as exc:
+            print(f"[briefing] 昨晚的变化读取失败：{exc}", file=sys.stderr)
     data = None
     used_llm = False
 
@@ -1280,6 +1338,8 @@ def run_briefing(cfg: dict, *, dry: bool = False, if_due: bool = False, force: b
         ]
         if hpc_block:
             snap_parts.append(hpc_block)
+        if snap.get("morning_diff"):
+            snap_parts.append("=== 昨晚的变化（用于判断待办，完整清单由程序附在简报末尾） ===\n" + snap["morning_diff"])
         snap_parts.extend([
             "=== 主人已确认/已消账事实（confirmed_facts，优先级高于旧看板与旧待决；已结案项严禁再催） ===\n"
             + (json.dumps(snap.get("confirmed_facts") or [], ensure_ascii=False)[:2200] if snap.get("confirmed_facts") else "(无)"),
@@ -1307,12 +1367,12 @@ def run_briefing(cfg: dict, *, dry: bool = False, if_due: bool = False, force: b
         tier_name = (cfg.get("patrol") or {}).get("llm", {}).get("briefing_tier", "fast")
         llm_res = _call_agy(cfg, "xiaor-briefing", tier_name, prompt, BRIEFING_SCHEMA)
         if llm_res and (llm_res.get("wechat_text") or "").strip():
-            data = {
+            data = _include_morning_diff(cfg, {
                 "headline": (llm_res.get("headline") or "").strip(),
                 "wechat_text": _clip_utf8(_strip_markdown(llm_res["wechat_text"]), max_b),
                 "summary_md": (llm_res.get("summary_md") or "").strip() + "\n",
                 "board_line": (llm_res.get("board_line") or "").strip(),
-            }
+            }, snap.get("morning_diff"))
             used_llm = True
 
     if data is None:

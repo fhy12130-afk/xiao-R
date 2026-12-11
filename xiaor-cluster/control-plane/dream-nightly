@@ -6,23 +6,53 @@
   - 确定性安全清理（Python 白名单，绝不碰科研数据/代码/计费实例）：
       1. 超过 2h 且无 agy-task 锁持有的孤儿 agy 进程
       2. /tmp 下超过 24h 的工作流临时目录/文件（agy_p_*/ov-*/dream-*/raudit-*/rinbox-*）
-      3. router/core/state 下超过 24h 且无进程持有的空 .lock
+      3. Router 状态目录下超过 24h 且无进程持有的空 .lock
       4. workers/*/sched/*.lock 超过 4h 且无活 job 进程的真死锁
-      5. 超大看板旧流水移动归档至 /data/agents/board/archive/（保留头部总表 + 最近 80 行）
-      6. /data/agents/jobs/ 下超过 14 天且已结束（含 exit）的旧 job 打包归档至 /data/agents/jobs_archive/
+      5. 超大看板旧流水移动归档至 board/archive/（保留头部总表 + 最近 80 行）
+      6. jobs/ 下超过 14 天且已结束（含 exit）的旧 job 打包归档至 jobs_archive/
       7. ml-train/sched/review/ 下已结案（approved/rejected）超过 7 天的目录移入 sched/review/archive/
   - 只读过时资产巡检 + 记忆归并（Gemini agy-task deep，只写建议不擅删）：
       生成/更新 DAILY-DIGEST.md、OPEN-DECISIONS.md、CLEANUP-SUGGESTIONS.md。
 """
 import argparse, fcntl, glob, json, os, re, shutil, signal, sqlite3, subprocess, sys, tarfile, tempfile, time
+from collections import Counter
+from contextlib import closing
+from datetime import datetime
+import hashlib
+from pathlib import Path
 
-BOARD = "/data/agents/board"
+def deployment_home():
+    configured = os.environ.get("XIAOR_HOME") or os.environ.get("AGENTS")
+    if configured:
+        return Path(configured).expanduser().resolve()
+    for parent in Path(__file__).resolve().parents:
+        if (parent / "router/core/xiaor_config.py").is_file():
+            return parent
+    conventional = Path("/data/agents")
+    if (conventional / "router/core/xiaor_config.py").is_file():
+        return conventional
+    return Path.home() / ".xiaor"
+
+
+ROOT = deployment_home()
+CORE = ROOT / "router/core"
+CORE_LIB = CORE if (CORE / "xiaor_config.py").is_file() else Path(__file__).resolve().parents[1] / "router-core"
+sys.path.insert(0, str(CORE_LIB))
+BOARD = str(ROOT / "board")
 ARCHIVE = f"{BOARD}/archive"
-JOBS_DIR = "/data/agents/jobs"
-JOBS_ARCHIVE = "/data/agents/jobs_archive"
-WORKERS_DIR = "/data/agents/workers"
-ROUTER_STATE = "/data/agents/router/core/state"
-ROUTER_DB = f"{ROUTER_STATE}/router.sqlite"
+JOBS_DIR = str(ROOT / "jobs")
+JOBS_ARCHIVE = str(ROOT / "jobs_archive")
+WORKERS_DIR = str(ROOT / "workers")
+try:
+    from xiaor_config import resolve_state_dir
+    ROUTER_STATE = resolve_state_dir(core_dir=CORE, home=ROOT)
+    ROUTER_DB = ROUTER_STATE / "router.sqlite"
+    STATE_ERROR = ""
+except (ImportError, OSError, RuntimeError) as exc:
+    # Keep independent archive/cleanup steps available without guessing a database.
+    ROUTER_STATE = ROUTER_DB = None
+    STATE_ERROR = str(exc)
+    print(f"[dream-nightly] Router 状态不可用：{STATE_ERROR}", file=sys.stderr)
 REVIEW_DIR = f"{WORKERS_DIR}/ml-train/sched/review"
 AGY_TASK = os.path.expanduser("~/opt/bin/agy-task")
 AGY_LOCK = os.path.expanduser("~/.local/state/agy-task/.lock")
@@ -58,7 +88,8 @@ def find_stream_start(lines):
 
 
 def archive_boards(dry=False):
-    os.makedirs(f"{ARCHIVE}/bak", exist_ok=True)
+    if not dry:
+        os.makedirs(f"{ARCHIVE}/bak", exist_ok=True)
     ym = time.strftime("%Y%m")
     stamp = time.strftime("%Y%m%d-%H%M")
     actions = []
@@ -100,7 +131,7 @@ def clean_stale_locks(dry=False):
     cleaned = 0
     now = time.time()
     # 1) router state 空锁
-    for p in glob.glob(f"{ROUTER_STATE}/*.lock"):
+    for p in (glob.glob(f"{ROUTER_STATE}/*.lock") if ROUTER_STATE else ()):
         try:
             st = os.stat(p)
             if st.st_size > 0 or now - st.st_mtime < 86400:
@@ -134,7 +165,7 @@ def clean_stale_locks(dry=False):
         try:
             if now - os.path.getmtime(p) < 4 * 3600:
                 continue
-            worker = p.split("/")[4]
+            worker = Path(p).parent.parent.name
             if worker in live_targets:
                 continue
             if not dry:
@@ -184,13 +215,13 @@ def clean_tmp_and_orphans(dry=False):
             pass
     if not agy_busy:
         try:
-            out = subprocess.check_output(["ps", "-eo", "pid,etimes,user,args"], text=True)
+            out = subprocess.check_output(["ps", "-eo", "pid,etimes,uid,args"], text=True)
             for line in out.splitlines()[1:]:
                 parts = line.split(None, 3)
                 if len(parts) < 4:
                     continue
-                pid, etimes, user, args = int(parts[0]), int(parts[1]), parts[2], parts[3]
-                if user == "fhy" and etimes > 7200 and "/opt/agy/agy" in args:
+                pid, etimes, proc_uid, args = int(parts[0]), int(parts[1]), int(parts[2]), parts[3]
+                if proc_uid == uid and etimes > 7200 and "/opt/agy/agy" in args:
                     if not dry:
                         try:
                             os.kill(pid, signal.SIGTERM)
@@ -273,14 +304,14 @@ def scan_stale_inventory():
     now = time.time()
     lines = []
     # 1) 各 worker 最近活跃天数
-    for w in sorted(os.listdir(WORKERS_DIR)):
+    for w in sorted(os.listdir(WORKERS_DIR)) if os.path.isdir(WORKERS_DIR) else ():
         b = f"{BOARD}/{w}.md"
         age = round((now - os.path.getmtime(b)) / 86400, 1) if os.path.exists(b) else -1
         lines.append(f"worker {w}: board 距今 {age} 天")
     # 2) ml-train 一次性角色文件数 & 悬挂 .started
     x_mds = glob.glob(f"{WORKERS_DIR}/ml-train/tree/roles/x_*.md")
     started = glob.glob(f"{WORKERS_DIR}/*/sched/oneshot/*.started")
-    baks = glob.glob(f"{WORKERS_DIR}/*/tree/**/*.bak-*", recursive=True) + glob.glob("/data/agents/router/core/*.bak-*")
+    baks = glob.glob(f"{WORKERS_DIR}/*/tree/**/*.bak-*", recursive=True) + glob.glob(f"{CORE}/*.bak-*")
     lines.append(f"ml-train roles/x_*.md 数量: {len(x_mds)}")
     lines.append(f"悬挂的 oneshot/*.started ({len(started)}): {[os.path.basename(x) for x in started[:12]]}")
     lines.append(f"配置/代码历史 .bak-* 备份数: {len(baks)}")
@@ -294,17 +325,18 @@ def scan_stale_inventory():
             lines.append(f"{label}: 距今 {round((now - os.path.getmtime(p)) / 86400, 1)} 天未更新")
     # 4) jobs 总量
     if os.path.isdir(JOBS_DIR):
-        lines.append(f"/data/agents/jobs 当前目录数: {len(os.listdir(JOBS_DIR))}")
+        lines.append(f"jobs/ 当前目录数: {len(os.listdir(JOBS_DIR))}")
     return "\n".join(lines)
 
 
 def collect_snapshot(housekeeping_summary):
     confirmed_lines = []
     try:
-        con = sqlite3.connect(ROUTER_DB)
-        for r in con.execute("SELECT id, subject, quote, recorded FROM confirmed_facts ORDER BY id DESC LIMIT 25").fetchall():
-            confirmed_lines.append(f"- #{r[0]} [{r[3]}] {r[1]}（原话：{(r[2] or '')[:120]}）")
-        con.close()
+        if ROUTER_DB is None:
+            raise RuntimeError(STATE_ERROR)
+        with closing(sqlite3.connect(ROUTER_DB.resolve().as_uri() + "?mode=ro", uri=True)) as con:
+            for r in con.execute("SELECT id, subject, quote, recorded FROM confirmed_facts ORDER BY id DESC LIMIT 25").fetchall():
+                confirmed_lines.append(f"- #{r[0]} [{r[3]}] {r[1]}（原话：{(r[2] or '')[:120]}）")
     except Exception:
         pass
     confirmed_block = "\n".join(confirmed_lines) if confirmed_lines else "（无）"
@@ -341,7 +373,7 @@ def collect_snapshot(housekeeping_summary):
                 pass
     parts.append("=== ml-train 复核闸门 ===\n" + ("\n".join(revs) if revs else "(无)"))
 
-    if os.path.exists(ROUTER_DB):
+    if ROUTER_DB and ROUTER_DB.is_file():
         try:
             c = sqlite3.connect(f"file:{ROUTER_DB}?mode=ro", uri=True)
             ev = c.execute("select id,worker,status,substr(body,1,160) from events where status='open' order by id desc limit 15").fetchall()
@@ -352,10 +384,110 @@ def collect_snapshot(housekeeping_summary):
     return "\n\n".join(parts)
 
 
-def write_outputs(data, housekeeping_summary, dry=False):
+def _recent_failure_counts(path):
+    counts = Counter()
+    if not path.exists():
+        return counts
+    now = time.time()
+    with path.open(encoding="utf-8", errors="replace") as stream:
+        for line in stream:
+            try:
+                event = json.loads(line)
+                if not isinstance(event, dict):
+                    continue
+                stamp = event.get("ts") or event.get("iso")
+                try:
+                    ts = float(stamp)
+                except (TypeError, ValueError):
+                    ts = datetime.fromisoformat(str(stamp).replace("Z", "+00:00")).timestamp()
+                if now - 86400 <= ts <= now and event.get("summary"):
+                    counts[str(event.get("source") or "未知"), str(event["summary"])] += 1
+            except (ValueError, OverflowError, OSError):
+                continue
+    return counts
+
+
+def run_person_distill_and_evolve(dry=False):
+    """Deterministic nightly run, independent of the Gemini digest."""
+    lines = []
+    ok = True
+    try:
+        import person_store
+        if ROUTER_DB is None:
+            raise RuntimeError(STATE_ERROR)
+        if dry:
+            lines.append("预演，跳过偏好迁移及画像写入")
+        else:
+            if ROUTER_DB.is_file():
+                try:
+                    with closing(sqlite3.connect(ROUTER_DB.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+                        migrated = person_store.migrate_from_sqlite(conn, ROOT)
+                    lines.append(f"SQLite 迁移 {migrated.get('migrated', 0)} 条")
+                except Exception as exc:
+                    ok = False
+                    lines.append(f"偏好迁移失败：{exc}")
+            result = person_store.distill_observations(ROOT)
+            lines.append(f"画像新增 {len(result['promoted'])} 条，更新 {len(result['updated'])} 条，"
+                         f"证据不足 {result['skipped_insufficient']} 项，否决过滤 {result['skipped_vetoed']} 条")
+    except Exception as exc:
+        ok = False
+        lines.append(f"画像蒸馏失败：{exc}")
+
+    today = time.strftime("%Y-%m-%d")
+    try:
+        import evolve_client
+        counts = _recent_failure_counts(ROOT / "router/evolve/failures.jsonl")
+        lines.append(f"近 24h 共 {sum(counts.values())} 次失败")
+        for (source, summary), count in counts.most_common():
+            lines.append(f"{source} · {summary}（{count} 次）")
+            if count < 2 or dry:
+                continue
+            group = hashlib.sha256(json.dumps([source, summary], ensure_ascii=False).encode()).hexdigest()[:16]
+            # The inspector is a concrete module for adding diagnostics when the
+            # originating service is external or did not name a core module.
+            module = source.removesuffix(".py") + ".py"
+            known_module = re.fullmatch(r"[a-z][a-z0-9_]*\.py", module) and (CORE_LIB / module).is_file()
+            module = module if known_module else "patrol.py"
+            proposal = evolve_client.submit_proposal(
+                ROOT, title=f"复盘重复失败：{summary}",
+                source=f"dream-nightly/{today}/{group}",
+                expected=f"核查 {source} 的失败记录，定位「{summary}」在近 24h 出现 {count} 次的原因，并在 {module} 核验诊断覆盖。",
+                modules=[module], acceptance=f"在出现「{summary}」的场景下验证诊断和恢复判断，并记录复核结果。",
+            )
+            lines.append(f"提案 {proposal['id']}" if proposal["ok"] else f"未提交：{proposal.get('error', '未知原因')}")
+    except Exception as exc:
+        ok = False
+        lines.append(f"失败复盘异常：{exc}")
+
+    summary = "\n".join(f"- {line}" for line in lines)
+    if not dry:
+        # Persist even in --only-evolve mode or when the later Gemini call fails.
+        try:
+            reports = ROOT / "router/reports"
+            if reports.resolve() != reports:
+                raise OSError("报告目录包含软链")
+            reports.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=reports, delete=False) as out:
+                tmp = Path(out.name)
+                try:
+                    out.write(f"# {today} 夜间画像与失败复盘\n\n{summary}\n")
+                    out.flush()
+                    os.replace(tmp, reports / f"evolve-{today}.md")
+                finally:
+                    tmp.unlink(missing_ok=True)
+        except OSError as exc:
+            ok = False
+            summary += f"\n- 夜间复盘摘要写入失败：{exc}"
+    print(f"[dream-nightly] 画像与失败复盘\n{summary}")
+    return ok, summary
+
+
+def write_outputs(data, housekeeping_summary, dry=False, evolve_summary=""):
     today = data.get("date") or time.strftime("%Y-%m-%d")
     digest_path = f"{BOARD}/DAILY-DIGEST.md"
     entry = f"## {today}\n\n{data['daily_entry_md'].strip()}\n\n**卫生清理**：{housekeeping_summary}\n"
+    if evolve_summary:
+        entry += f"\n**画像与失败复盘**\n{evolve_summary}\n"
     if data.get("stale_alerts"):
         entry += "\n**长期未决/异常提醒**：\n" + "\n".join(f"- {x}" for x in data["stale_alerts"]) + "\n"
 
@@ -396,9 +528,15 @@ def write_outputs(data, housekeeping_summary, dry=False):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry", action="store_true")
-    ap.add_argument("--only-housekeep", action="store_true", help="只执行确定性安全清理，不调 Gemini")
+    modes = ap.add_mutually_exclusive_group()
+    modes.add_argument("--only-housekeep", action="store_true", help="只执行确定性安全清理，不调 Gemini")
+    modes.add_argument("--only-evolve", action="store_true", help="只执行画像蒸馏和失败复盘")
+    modes.add_argument("--skip-evolve", action="store_true", help="跳过画像蒸馏和失败复盘")
     ap.add_argument("--no-archive", action="store_true")
     a = ap.parse_args()
+    if a.only_evolve:
+        ok, _ = run_person_distill_and_evolve(dry=a.dry)
+        return 0 if ok else 1
 
     arch_actions = [] if a.no_archive else archive_boards(dry=a.dry)
     cleaned_locks = clean_stale_locks(dry=a.dry)
@@ -410,6 +548,9 @@ def main():
     if a.only_housekeep:
         return 0
 
+    evolve_summary = ""
+    if not a.skip_evolve:
+        _, evolve_summary = run_person_distill_and_evolve(dry=a.dry)
     snap = collect_snapshot(hk)
     prompt = (
         "你是全集群的夜间记忆归并员 + 过时资产只读巡检员（Gemini，Always-on Dreaming & Housekeeping）。\n"
@@ -434,7 +575,7 @@ def main():
         if not res.get("ok"):
             print("[dream-nightly] agy-task 未成功:", res.get("status"), res.get("error"), file=sys.stderr)
             return 0
-        write_outputs(res["data"], hk, dry=a.dry)
+        write_outputs(res["data"], hk, dry=a.dry, evolve_summary=evolve_summary)
         print(f"[dream-nightly] ok in {res.get('seconds')}s model={res.get('model')}")
     return 0
 

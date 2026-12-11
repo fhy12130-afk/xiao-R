@@ -36,7 +36,15 @@
       "command(ssh * bkill)",
       "command(ssh * bmod)",
       "command(ssh * sbatch)",
-      "command(ssh * scancel)"
+      "command(ssh * scancel)",
+      "write_file(${XIAOR_HOME}/router/protected)",
+      "write_file(${XIAOR_HOME}/router/skills)",
+      "write_file(${XIAOR_HOME}/router/releases)",
+      "write_file(${XIAOR_HOME}/router/current)",
+      "write_file(${XIAOR_HOME}/router/lkg)",
+      "write_file(${XIAOR_HOME}/router/core-repo)",
+      "write_file(${XIAOR_HOME}/workers/evolver)",
+      "write_file(${HOME}/.config/opencode)"
     ]
   }
 }

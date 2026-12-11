@@ -162,6 +162,10 @@ export const api = {
   // 1. Overview
   getOverview: (fresh = false) => request(`/api/overview?fresh=${fresh ? 1 : 0}`),
   refreshOverview: () => request('/api/overview/refresh', { method: 'POST' }),
+  getEvolveAlerts: (unread = true, limit = 30) =>
+    request(`/api/evolve/alerts?unread=${unread ? 1 : 0}&limit=${encodeURIComponent(limit)}`),
+  ackEvolveAlert: (id) => request(`/api/evolve/alerts/${encodeURIComponent(id)}/ack`, { method: 'POST' }),
+  getEvolveStatus: () => request('/api/evolve/status'),
 
   // 2. Chat & Workers
   getTargets: () => request('/api/chat/targets'),

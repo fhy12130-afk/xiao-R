@@ -264,6 +264,22 @@ extension Agentctl {
 
 // MARK: - 后台任务（脱离 ssh）与权限档位
 
+struct EvolveAlert: Codable, Identifiable {
+    var id: String
+    var ts: String?
+    var kind: String?
+    var level: String?
+    var title: String?
+    var body: String?
+    var acked: Bool?
+    var ackedAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, ts, kind, level, title, body, acked
+        case ackedAt = "acked_at"
+    }
+}
+
 /// 切换目标/会话要用的全部数据，一次 ssh 拿齐。
 struct Overview: Codable {
     var target: String
@@ -272,6 +288,12 @@ struct Overview: Codable {
     var todos: TodosPayload?
     var config: WorkerConfig?
     var jobs: [JobRow]?
+    var evolveAlerts: [EvolveAlert]?
+
+    enum CodingKeys: String, CodingKey {
+        case target, sessions, commands, todos, config, jobs
+        case evolveAlerts = "evolve_alerts"
+    }
 }
 
 struct JobStartResult: Codable {

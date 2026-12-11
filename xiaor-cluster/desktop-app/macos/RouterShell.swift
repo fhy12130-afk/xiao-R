@@ -1,13 +1,88 @@
 import AppKit
+import CryptoKit
+import UserNotifications
 import WebKit
 
 private let kPrefServerURL = "XiaorWorkbenchURL"
 private let kDefaultURL = "http://127.0.0.1:8788"
+private let kNotifiedIDs = "XiaorNotifiedAlertIDs"
 
-final class RouterAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate {
+private let workbenchSessionName = "xiaor_workbench_session"
+private let alertPageSize = 50
+
+private struct WorkbenchOrigin: Equatable {
+    let scheme: String
+    let host: String
+    let port: Int
+
+    init?(scheme: String?, host: String?, port: Int?) {
+        guard let scheme = scheme?.lowercased(), ["http", "https"].contains(scheme),
+              let host, !host.isEmpty else { return nil }
+        self.scheme = scheme
+        self.host = host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        self.port = port ?? (scheme == "https" ? 443 : 80)
+    }
+
+    init?(_ url: URL) {
+        self.init(scheme: url.scheme, host: url.host, port: url.port)
+    }
+
+    var bindingKey: String { "XiaorWorkbenchSessionDigest.\(scheme)://[\(host)]:\(port)" }
+
+    func matches(_ cookie: HTTPCookie) -> Bool {
+        cookie.name == workbenchSessionName && cookie.domain.lowercased() == host &&
+        cookie.path == "/" && cookie.isHTTPOnly && cookie.isSecure == (scheme == "https") &&
+        (cookie.portList.map { $0.isEmpty || $0.contains(NSNumber(value: port)) } ?? true) &&
+        (cookie.expiresDate.map { $0 > Date() } ?? true)
+    }
+
+    func sessionHeader(_ cookies: [HTTPCookie]) -> String? {
+        guard let boundDigest = UserDefaults.standard.string(forKey: bindingKey) else { return nil }
+        let matches = cookies.filter { self.matches($0) && sessionDigest($0.value) == boundDigest }
+        guard matches.count == 1 else { return nil }
+        return workbenchSessionName + "=" + matches[0].value
+    }
+}
+
+private func sessionDigest(_ cookieValue: String) -> String {
+    Data(SHA256.hash(data: Data(cookieValue.utf8))).base64EncodedString()
+}
+
+// Mirror workbench/security.py session_cookie(). Persist only a one-way digest
+// of the cookie, so neither the typed token nor a usable credential is stored.
+private func expectedSessionDigest(_ token: String) -> String {
+    let mac = HMAC<SHA256>.authenticationCode(for: Data("xiaor-workbench/session/v1".utf8),
+                                               using: SymmetricKey(data: Data(token.utf8)))
+    return sessionDigest(mac.map { String(format: "%02x", $0) }.joined())
+}
+
+private struct AlertPage: Decodable {
+    struct Alert: Decodable {
+        let id: String
+        let title: String?
+        let body: String?
+        let acked: Bool?
+    }
+    let alerts: [Alert]
+}
+
+// A redirected login page is not an alert endpoint. Never forward its session.
+private final class AlertSessionDelegate: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
+final class RouterAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandlerWithReply, UNUserNotificationCenterDelegate {
     private var window: NSWindow!
     private var webView: WKWebView!
     private var currentURL: URL!
+    private var alertTimer: Timer?
+    private var alertPoll: Task<Void, Never>?
+    private var recentAlertIDs = UserDefaults.standard.stringArray(forKey: kNotifiedIDs) ?? []
+    private var submittingAlertIDs = Set<String>()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         setupMenus()
@@ -15,6 +90,24 @@ final class RouterAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
         let cfg = WKWebViewConfiguration()
         cfg.websiteDataStore = .default()
+        cfg.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "workbenchLogin")
+        // WebKit cookies carry no issuing port. Bind the credential from an
+        // actual login at this origin before the native poller can use it.
+        cfg.userContentController.addUserScript(WKUserScript(source: """
+            (() => {
+              const fetch = window.fetch.bind(window);
+              window.fetch = async (input, init) => {
+                const response = await fetch(input, init);
+                if (input === '/api/auth/login' && init?.method === 'POST' && response.ok &&
+                    !response.redirected && response.url === new URL(input, location.origin).href) {
+                  try {
+                    await window.webkit.messageHandlers.workbenchLogin.postMessage(JSON.parse(init.body).token);
+                  } catch {}
+                }
+                return response;
+              };
+            })();
+            """, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         cfg.preferences.setValue(true, forKey: "developerExtrasEnabled")
         cfg.defaultWebpagePreferences.allowsContentJavaScript = true
 
@@ -34,6 +127,7 @@ final class RouterAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         window.title = "Router · 小r 工作台"
         window.minSize = NSSize(width: 960, height: 640)
         window.contentView = webView
+        window.isReleasedWhenClosed = false
         window.delegate = self
         window.center()
         window.setFrameAutosaveName("XiaorRouterWorkbenchWindow")
@@ -41,6 +135,20 @@ final class RouterAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         NSApp.activate(ignoringOtherApps: true)
 
         loadWorkbench(currentURL)
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+        center.requestAuthorization(options: [.alert, .sound, .badge]) { granted, _ in
+            if granted { DispatchQueue.main.async { self.checkAlerts(nil) } }
+        }
+        alertTimer = Timer.scheduledTimer(timeInterval: 10, target: self, selector: #selector(checkAlerts(_:)), userInfo: nil, repeats: true)
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(didWake(_:)),
+                                                         name: NSWorkspace.didWakeNotification, object: nil)
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        alertTimer?.invalidate()
+        alertPoll?.cancel()
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -81,10 +189,175 @@ final class RouterAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     private func loadWorkbench(_ url: URL, ignoreCache: Bool = false) {
-        currentURL = url
         var req = URLRequest(url: url, cachePolicy: ignoreCache ? .reloadIgnoringLocalAndRemoteCacheData : .useProtocolCachePolicy, timeoutInterval: 20)
         req.setValue("XiaorRouterApp/2.0 (macOS)", forHTTPHeaderField: "X-Client")
         webView.load(req)
+    }
+
+    // MARK: - Evolve alerts
+
+    @objc private func didWake(_ notification: Notification) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+            self.restartAlertPoll()
+        }
+    }
+
+    private func restartAlertPoll() {
+        alertPoll?.cancel()
+        alertPoll = nil
+        checkAlerts(nil)
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage,
+                               replyHandler: @escaping (Any?, String?) -> Void) {
+        let frame = message.frameInfo.securityOrigin
+        guard message.name == "workbenchLogin", message.webView === webView, message.frameInfo.isMainFrame,
+              let token = message.body as? String, !token.isEmpty,
+              let origin = WorkbenchOrigin(currentURL),
+              origin == WorkbenchOrigin(scheme: frame.protocol, host: frame.host, port: frame.port == 0 ? nil : frame.port)
+        else { replyHandler(nil, "Invalid login origin"); return }
+        UserDefaults.standard.set(expectedSessionDigest(token), forKey: origin.bindingKey)
+        replyHandler(nil, nil)
+        restartAlertPoll()
+    }
+
+    // A cookie from an older login has no issuing-port metadata. Only an
+    // explicit menu action may obtain a fresh session from the configured origin.
+    private func renewSession(_ endpoint: URL, session: URLSession, origin: WorkbenchOrigin) async throws -> String? {
+        guard var login = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) else { return nil }
+        login.path = "/api/auth/login"
+        guard let url = login.url, WorkbenchOrigin(url) == origin else { return nil }
+        let prompt = NSAlert()
+        prompt.messageText = "登录工作台以接收告警"
+        prompt.informativeText = "工作台令牌将发送至 \(url.absoluteString)"
+        prompt.addButton(withTitle: "登录")
+        prompt.addButton(withTitle: "取消")
+        let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
+        prompt.accessoryView = field
+        prompt.window.initialFirstResponder = field
+        guard prompt.runModal() == .alertFirstButtonReturn, !field.stringValue.isEmpty else { return nil }
+        try Task.checkCancellation()
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
+        request.httpMethod = "POST"
+        request.httpShouldHandleCookies = false
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(["token": field.stringValue])
+        let (_, response) = try await session.data(for: request)
+        try Task.checkCancellation()
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200, http.url == url,
+              let raw = http.value(forHTTPHeaderField: "Set-Cookie") else { return nil }
+        let cookies = HTTPCookie.cookies(withResponseHeaderFields: ["Set-Cookie": raw], for: url).filter(origin.matches)
+        guard cookies.count == 1, sessionDigest(cookies[0].value) == expectedSessionDigest(field.stringValue) else { return nil }
+        let store = webView.configuration.websiteDataStore.httpCookieStore
+        await store.setCookie(cookies[0])
+        UserDefaults.standard.set(sessionDigest(cookies[0].value), forKey: origin.bindingKey)
+        return origin.sessionHeader(await store.allCookies())
+    }
+
+    @objc private func checkAlerts(_ sender: Any?) {
+        let manuallyRequested = sender is NSMenuItem
+        if manuallyRequested { alertPoll?.cancel(); alertPoll = nil }
+        guard alertPoll == nil, let base = currentURL, let origin = WorkbenchOrigin(base) else { return }
+        alertPoll = Task {
+            defer { if !Task.isCancelled { alertPoll = nil } }
+            let center = UNUserNotificationCenter.current()
+            let authorization = await center.notificationSettings().authorizationStatus
+            guard !Task.isCancelled, authorization == .authorized || authorization == .provisional else { return }
+
+            let endpoint = base.appendingPathComponent("api/evolve/alerts")
+            guard var parts = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) else { return }
+            parts.fragment = nil
+            parts.query = nil
+            parts.user = nil
+            parts.password = nil
+            guard let url = parts.url, WorkbenchOrigin(url) == origin else { return }
+            let checkpointKey = "XiaorAlertCheckpoint." + url.absoluteString
+            var cursor = UserDefaults.standard.string(forKey: checkpointKey) ?? ""
+            let config = URLSessionConfiguration.ephemeral
+            config.httpCookieStorage = nil
+            config.httpShouldSetCookies = false
+            config.urlCredentialStorage = nil
+            let session = URLSession(configuration: config, delegate: AlertSessionDelegate(), delegateQueue: nil)
+            defer { session.invalidateAndCancel() }
+            var canBind = manuallyRequested
+            do {
+                while !Task.isCancelled {
+                    let cookies = await webView.configuration.websiteDataStore.httpCookieStore.allCookies()
+                    try Task.checkCancellation()
+                    var header = origin.sessionHeader(cookies)
+                    let page: AlertPage
+                    do {
+                        page = try await fetchAlerts(url, session: session, after: cursor, cookie: header)
+                    } catch URLError.userAuthenticationRequired where canBind && header == nil {
+                        try Task.checkCancellation()
+                        canBind = false
+                        header = try await renewSession(url, session: session, origin: origin)
+                        guard header != nil else { return }
+                        page = try await fetchAlerts(url, session: session, after: cursor, cookie: header)
+                    }
+                    guard page.alerts.count <= alertPageSize, !page.alerts.contains(where: { $0.id == cursor }) else { return }
+                    for alert in page.alerts {
+                        try Task.checkCancellation()
+                        if alert.acked != true && !recentAlertIDs.contains(alert.id) {
+                            guard submittingAlertIDs.insert(alert.id).inserted else { return }
+                            defer { submittingAlertIDs.remove(alert.id) }
+                            let content = UNMutableNotificationContent()
+                            content.title = alert.title ?? "自迭代告警"
+                            content.body = alert.body ?? ""
+                            content.sound = .default
+                            let request = UNNotificationRequest(identifier: alert.id, content: content, trigger: nil)
+                            try await center.add(request)
+                            recentAlertIDs.append(alert.id)
+                            recentAlertIDs = Array(recentAlertIDs.suffix(200))
+                            UserDefaults.standard.set(recentAlertIDs, forKey: kNotifiedIDs)
+                        }
+                        try Task.checkCancellation()
+                        cursor = alert.id
+                        UserDefaults.standard.set(cursor, forKey: checkpointKey)
+                    }
+                    if page.alerts.count < alertPageSize { break }
+                }
+            } catch {
+                // An offline or logged-out workbench will be retried by the timer.
+            }
+        }
+    }
+
+    private func fetchAlerts(_ endpoint: URL, session: URLSession, after cursor: String, cookie: String?) async throws -> AlertPage {
+        guard var parts = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) else { throw URLError(.badURL) }
+        parts.queryItems = [URLQueryItem(name: "unread", value: "1"), URLQueryItem(name: "after_id", value: cursor),
+                            URLQueryItem(name: "limit", value: String(alertPageSize))]
+        guard let url = parts.url else { throw URLError(.badURL) }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
+        request.httpShouldHandleCookies = false
+        request.setValue(cookie, forHTTPHeaderField: "Cookie")
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        if http.statusCode == 401 { throw URLError(.userAuthenticationRequired) }
+        guard http.statusCode == 200 else { throw URLError(.badServerResponse) }
+        return try JSONDecoder().decode(AlertPage.self, from: data)
+    }
+
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+                                             withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+        completionHandler([.banner, .sound])
+    }
+
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
+                                             withCompletionHandler completionHandler: @escaping () -> Void) {
+        guard response.actionIdentifier == UNNotificationDefaultActionIdentifier else {
+            completionHandler()
+            return
+        }
+        DispatchQueue.main.async {
+            defer { completionHandler() }
+            self.window.deminiaturize(nil)
+            self.window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            var page = URLComponents(url: self.currentURL, resolvingAgainstBaseURL: false)
+            page?.fragment = "overview"
+            if let url = page?.url { self.loadWorkbench(url) }
+        }
     }
 
     // MARK: - Actions
@@ -105,7 +378,9 @@ final class RouterAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         if alert.runModal() == .alertFirstButtonReturn {
             if let u = sanitizeURL(field.stringValue) {
                 UserDefaults.standard.set(u.absoluteString, forKey: kPrefServerURL)
+                currentURL = u
                 loadWorkbench(u, ignoreCache: true)
+                restartAlertPoll()
             } else {
                 let err = NSAlert()
                 err.alertStyle = .warning
@@ -318,6 +593,7 @@ final class RouterAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         viewMenu.addItem(withTitle: "重新加载", action: #selector(reloadPage(_:)), keyEquivalent: "r")
         let hardReload = viewMenu.addItem(withTitle: "强制刷新", action: #selector(hardReloadPage(_:)), keyEquivalent: "r")
         hardReload.keyEquivalentModifierMask = [.command, .shift]
+        viewMenu.addItem(withTitle: "立即检查告警", action: #selector(checkAlerts(_:)), keyEquivalent: "")
         viewMenu.addItem(.separator())
         viewMenu.addItem(withTitle: "放大", action: #selector(zoomIn(_:)), keyEquivalent: "+")
         viewMenu.addItem(withTitle: "缩小", action: #selector(zoomOut(_:)), keyEquivalent: "-")
