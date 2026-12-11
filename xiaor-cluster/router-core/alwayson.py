@@ -668,12 +668,14 @@ def _unwrap_reply_text(reply):
     return s
 
 
-def structured_with_gemini(system, payload, *, title="待决通知整理", model=None, timeout=75, lock_wait=15):
+def structured_with_gemini(system, payload, *, title="待决通知整理", model=None, timeout=None, lock_wait=15):
     """用官方 agy-task (Gemini Ultra) 生成结构化 JSON，替代 mobile.py 的 Claude 网关调用。"""
     import tempfile, uuid
     from session_history import append as hist_append, label_auto, message as hist_msg, now as hist_now
 
     model = model or os.environ.get("ROUTER_BRIEF_GEMINI_MODEL", "gemini-4-carbon-medium")
+    if timeout is None:
+        timeout = int(os.environ.get("ROUTER_BRIEF_TIMEOUT", "150"))
     payload_str = json.dumps(payload, ensure_ascii=False, indent=2)
     prompt = (
         f"{system.strip()}\n\n"
