@@ -424,6 +424,10 @@ def probe_models():
                 "last_24h": f"{d['last_24h']}/{d['max_day']}",
                 "interactive_5h": f"{d.get('interactive_5h', 0)}/{d.get('interactive_max_5h', 60)}",
                 "interactive_24h": f"{d.get('interactive_24h', 0)}/{d.get('interactive_max_day', 240)}",
+                "selftask_5h": f"{d.get('selftask_5h', 0)}/{d.get('selftask_max_5h', 25)}",
+                "selftask_24h": f"{d.get('selftask_24h', 0)}/{d.get('selftask_max_day', 90)}",
+                "xiaor_bg_5h": f"{d.get('xiaor_bg_5h', 0)}/{d.get('xiaor_bg_max_5h', 50)}",
+                "xiaor_bg_24h": f"{d.get('xiaor_bg_24h', 0)}/{d.get('xiaor_bg_max_day', 200)}",
                 "cooldown": d.get("cooldown"),
             }
         else:
@@ -599,7 +603,7 @@ def render_md(state, scope="all"):
         if "error" in ag:
             out.append(f"• Gemini 探针异常：{ag['error']}")
         else:
-            out.append(f"• Gemini(Ultra)：交互 5h {ag.get('interactive_5h','?')}/24h {ag.get('interactive_24h','?')} | 后台 5h {ag.get('last_5h','?')}/24h {ag.get('last_24h','?')}，冷却 {ag.get('cooldown') or '无'}")
+            out.append(f"• Gemini(Ultra)：交互 5h {ag.get('interactive_5h','?')}/24h {ag.get('interactive_24h','?')} | 自办 5h {ag.get('selftask_5h','?')}/24h {ag.get('selftask_24h','?')} | 小r后台 5h {ag.get('xiaor_bg_5h','?')}/24h {ag.get('xiaor_bg_24h','?')} | Worker 5h {ag.get('last_5h','?')}/24h {ag.get('last_24h','?')}，冷却 {ag.get('cooldown') or '无'}")
         out.append(f"• 近 6h 任务：Codex {j6.get('codex_runs',0)} 次 | Claude {j6.get('claude_runs',0)} 次(${j6.get('claude_cost_usd',0)}) | 报错 {j6.get('claude_errors',0)}")
         ga = m.get("gateway_alerts_2h") or []
         out.append(f"• 近 2h 网关异常：{'无' if not ga else str(len(ga)) + '条（最新：' + ga[-1][:70] + '）'}")

@@ -50,7 +50,15 @@ const chatState = {
 const AUTO_INITIATORS = new Set(['router', 'cron', 'weclaw']);
 
 function targetDisplayName(name) {
-  return name === 'router' ? '小r (router)' : name;
+  if (name === 'router') return '小r (router)';
+  if (name === 'xiao3') return '小3 (本地 Qwen4)';
+  return name;
+}
+
+function targetAvatarInner(name) {
+  if (name === 'router') return '<img src="/icons/avatar-64.png?v=20261209" alt="小r" />';
+  if (name === 'xiao3') return '<span style="display:flex;align-items:center;justify-content:center;width:100%;height:100%;background:linear-gradient(135deg,#7c3aed,#db2777);color:#fff;font-weight:700;border-radius:inherit">小3</span>';
+  return esc((name || '?').slice(0, 2).toUpperCase());
 }
 
 function getCurrentTargetObj() {
@@ -295,8 +303,8 @@ function renderTargetsPane() {
   const list = container?.querySelector('#chat-targets-list');
   if (!list) return;
 
-  const routers = chatState.targets.filter((t) => t.name === 'router');
-  const workers = chatState.targets.filter((t) => t.name !== 'router');
+  const routers = chatState.targets.filter((t) => t.name === 'router' || t.name === 'xiao3');
+  const workers = chatState.targets.filter((t) => t.name !== 'router' && t.name !== 'xiao3');
 
   const renderRow = (t) => {
     const active = t.name === chatState.currentTarget;
@@ -313,6 +321,7 @@ function renderTargetsPane() {
           <span class="target-name" title="${esc(t.name)}">${esc(targetDisplayName(t.name))}</span>
           ${t.paused ? '<span class="pill amber" style="font-size:10px;padding:1px 5px">休眠</span>' : ''}
           ${t.kind === 'codex' ? '<span class="pill cyan" style="font-size:10px;padding:1px 5px">codex</span>' : ''}
+          ${t.kind === 'local' ? '<span class="pill accent" style="font-size:10px;padding:1px 5px">本地</span>' : ''}
           ${t.sched ? `
             <label class="switch switch-sm" title="${esc(t.paused ? `自动调度已暂停${t.pause_note ? `（${t.pause_note}）` : ''}，点击恢复` : '自动调度运行中，点击切换 PAUSE')}" data-stop-prop>
               <input type="checkbox" data-toggle-sched="${esc(t.name)}" ${!t.paused ? 'checked' : ''} ${toggling ? 'disabled' : ''} />
@@ -535,7 +544,7 @@ function renderChatHeader() {
         <button type="button" class="btn btn-xs" id="mob-btn-sessions">会话</button>
       </div>
       <div class="agent-avatar" style="width:26px;height:26px;border-radius:7px;font-size:11px">
-        ${chatState.currentTarget === 'router' ? '<img src="/icons/avatar-64.png?v=20261209" alt="小r" />' : esc(chatState.currentTarget.slice(0, 2).toUpperCase())}
+        ${targetAvatarInner(chatState.currentTarget)}
       </div>
       <div style="min-width:0">
         <div style="display:flex;align-items:center;gap:6px">
@@ -612,7 +621,7 @@ function renderStream(autoScroll = true) {
     inner.innerHTML = `
       <div class="empty-state" style="padding:64px 20px">
         <div class="agent-avatar" style="width:52px;height:52px;border-radius:14px;font-size:18px">
-          ${chatState.currentTarget === 'router' ? '<img src="/icons/avatar-64.png?v=20261209" alt="小r" />' : esc(chatState.currentTarget.slice(0, 2).toUpperCase())}
+          ${targetAvatarInner(chatState.currentTarget)}
         </div>
         <div class="empty-state-title">${esc(targetDisplayName(chatState.currentTarget))}</div>
         <div class="empty-state-desc">
@@ -625,7 +634,9 @@ function renderStream(autoScroll = true) {
 
   const avatarHtml = chatState.currentTarget === 'router'
     ? '<img class="msg-assistant-avatar" src="/icons/avatar-64.png?v=20261209" alt="小r" />'
-    : `<span class="msg-assistant-avatar">${esc(chatState.currentTarget.slice(0, 2).toUpperCase())}</span>`;
+    : chatState.currentTarget === 'xiao3'
+      ? '<span class="msg-assistant-avatar" style="background:linear-gradient(135deg,#7c3aed,#db2777);color:#fff;font-weight:700">小3</span>'
+      : `<span class="msg-assistant-avatar">${esc(chatState.currentTarget.slice(0, 2).toUpperCase())}</span>`;
 
   const renderRow = (m, finished = true) => {
     if (m.role === 'user') {

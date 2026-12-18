@@ -1,25 +1,49 @@
 #!/usr/bin/env python3
 """agy-task：全集群统一的非交互 Gemini（agy CLI，Google Ultra 订阅）工作流模块底座。
 
-2026-12-02 建立。所有后台定时/只读分析模块（overseer、inbox_review、dream-nightly、
-research-audit、audit-gemini、router 502 兜底）统一走本入口调用官方 agy CLI。
+2026-12-02 建立。所有后台定时/只读分析模块（patrol、briefing、inbox_review、dream-nightly、
+research-audit、audit-gemini、router 主对话与兜底）统一走本入口调用官方 agy CLI。
 
 合规与稳定性护栏：
   1. 始终通过 ~/opt/bin/agy 调用未修改官方 CLI（固定 7890 代理 + codexnet 防火墙）。
-  2. 强制 --mode plan --sandbox 只读运行（叠加 settings.json deny write_file/mcp/url）。
-  3. 全局 flock 串行队列，整机同一时刻只运行 1 个非交互 agy 任务，绝不并发刷接口。
-  4. 防死循环本地硬上限（默认 5h≤40、24h≤150）+ 遇到 429 自动解析冷却时间并静默退让。
-  5. 每次调用记入 ~/.local/state/agy-task/usage.jsonl，供 --status 和 overseer usage.py 审计。
+  2. 只读模式强制 --mode plan --sandbox（叠加 agy-plan-settings.json，固定 useG1Credits=false）。
+  3. 四条独立 flock 串行锁道（batch / interactive / selftask / xiaor-bg），互不阻塞且道内单并发。
+  4. 周额度 ≤1% 主动守卫（0-token `agy usage --json`，绝不碰 agy 内置 Claude 组）+ 本地硬上限 +
+     429 自动解析冷却 + batch 连续 3 错自动熔断；被拦截时自动转交 Tier 2 OpenCode V2（`google-ai-plan`
+     独立月度池），冷却或禁用时交由上层退回 Tier 3 Claude API。
+  5. 支持微信思考期安全插话（--interrupt-file，写/命令工具保护）与 /打断 强制中止（--force-interrupt-file）。
+  6. 每次调用记入 ~/.local/state/agy-task/usage.jsonl 与 runs/YYYYMMDD/ 原始日志供审计。
 """
 import argparse, collections, fcntl, json, os, re, select, signal, subprocess, sys, time
+from datetime import datetime
 
-AGENTS = os.path.expanduser(os.environ.get("XIAOR_HOME") or os.environ.get("AGENTS") or "~/.xiaor")
+
+def _default_agents_home():
+    env = os.environ.get("XIAOR_HOME") or os.environ.get("AGENTS")
+    if env:
+        return os.path.expanduser(env)
+    fallback = os.path.expanduser("~/.xiaor")
+    if not os.path.isfile(os.path.join(fallback, "agy-plan-settings.json")) and os.path.isfile("/data/agents/agy-plan-settings.json"):
+        return "/data/agents"
+    return fallback
+
+
+AGENTS = _default_agents_home()
 AGY = os.path.expanduser("~/opt/bin/agy")
 STATE = os.path.expanduser("~/.local/state/agy-task")
-LOCK_FILE = f"{STATE}/.lock"  # 后台道（与 agentctl 共用）
+LOCK_FILE = f"{STATE}/.lock"  # Worker 后台道（与 agentctl 共用，仅给重型 worker 与科研审计）
 LOCK_FILE_INTERACTIVE = f"{STATE}/.lock-interactive"  # 2026-12-08 交互道：小r 聊天专用，不被后台长任务堵住
+LOCK_FILE_SELFTASK = f"{STATE}/.lock-selftask"  # 2026-12-12 自办道：小r 后台任务与自唤醒专用，不堵聊天也不被重型 worker 长期占锁饿死
+LOCK_FILE_XIAOR_BG = f"{STATE}/.lock-xiaor-bg"  # 2026-12-13 小r 后台维护道：记忆整理/夜间做梦/画像蒸馏/巡检/简报专用，与 worker 彻底隔离
 USAGE_LOG = f"{STATE}/usage.jsonl"
 COOLDOWN_FILE = f"{STATE}/cooldown.json"
+QUOTA_FILE = f"{STATE}/quota.json"
+WEEKLY_MIN_FRAC = float(os.environ.get("AGY_WEEKLY_MIN_FRAC", "0.01"))
+QUOTA_TTL_SEC = int(os.environ.get("AGY_QUOTA_TTL_SEC", "600"))
+QUOTA_LOW_RECHECK_SEC = int(os.environ.get("AGY_QUOTA_LOW_RECHECK_SEC", "3600"))
+SKIP_STATUSES = ("cooldown", "rate_limited", "busy", "quota_low")
+OPENCODE_BIN = os.path.expanduser("~/opt/bin/opencode")
+OPENCODE_COOLDOWN_FILE = f"{STATE}/opencode-cooldown.json"
 
 TIERS = {
     "fast": ("gemini-4-carbon-medium", 420),
@@ -29,16 +53,32 @@ MAX_5H = int(os.environ.get("AGY_TASK_MAX_5H", "35"))
 MAX_DAY = int(os.environ.get("AGY_TASK_MAX_DAY", "120"))
 MAX_5H_INTERACTIVE = int(os.environ.get("AGY_TASK_MAX_5H_INTERACTIVE", "60"))
 MAX_DAY_INTERACTIVE = int(os.environ.get("AGY_TASK_MAX_DAY_INTERACTIVE", "240"))
+MAX_5H_SELFTASK = int(os.environ.get("AGY_TASK_MAX_5H_SELFTASK", "25"))
+MAX_DAY_SELFTASK = int(os.environ.get("AGY_TASK_MAX_DAY_SELFTASK", "90"))
+MAX_5H_XIAOR_BG = int(os.environ.get("AGY_TASK_MAX_5H_XIAOR_BG", "50"))
+MAX_DAY_XIAOR_BG = int(os.environ.get("AGY_TASK_MAX_DAY_XIAOR_BG", "200"))
 BATCH_PACING_SEC = float(os.environ.get("AGY_BATCH_PACING_SEC", "3"))
 LAST_BATCH_TS = f"{STATE}/.last-batch-ts"
 
+READONLY_AGY_TOOLS = frozenset({
+    "read_file", "view_file", "grep_search", "find_by_name", "list_dir",
+    "search_web", "read_url_content", "view_file_outline", "view_code_item",
+    "update_steps", "update_focus",
+})
+READONLY_OPENCODE_TOOLS = frozenset({
+    "read", "glob", "grep", "list", "webfetch", "websearch",
+    "todoread", "todowrite",
+    "read_file", "view_file", "grep_search", "find_by_name", "list_dir",
+})
+
 
 def lane_of(rec):
-    return "interactive" if rec.get("lane") == "interactive" else "batch"
+    lane = rec.get("lane")
+    return lane if lane in ("interactive", "selftask", "xiaor-bg") else "batch"
 
 
 def atomic_json(path, obj):
-    tmp = path + ".tmp"
+    tmp = f"{path}.{os.getpid()}.tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(obj, f, ensure_ascii=False, indent=2)
     os.replace(tmp, path)
@@ -135,8 +175,10 @@ def recent_batch_errors(since):
     for rec in reversed(read_usage_records()):
         if rec.get("ts", 0) <= since or lane_of(rec) != "batch":
             continue
+        if rec.get("engine") == "opencode":
+            continue
         status = rec.get("status")
-        if status in ("cooldown", "rate_limited", "busy"):
+        if status in SKIP_STATUSES or status in ("interrupted", "force_interrupted"):
             continue
         if status != "error":
             break
@@ -160,6 +202,7 @@ def set_cooldown(model, err_text):
     sec = parse_reset_seconds(err_text)
     d = {"until": time.time() + sec, "until_str": time.strftime("%F %T", time.localtime(time.time() + sec)),
          "model": model, "reason": (err_text or "")[:240]}
+    os.makedirs(STATE, exist_ok=True)
     with open(COOLDOWN_FILE + ".lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         old = cooldown_record()
@@ -169,15 +212,568 @@ def set_cooldown(model, err_text):
     return d
 
 
+def _parse_iso_ts(iso_str):
+    if not iso_str:
+        return 0.0
+    try:
+        s = iso_str.strip()
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        return datetime.fromisoformat(s).timestamp()
+    except Exception:
+        return 0.0
+
+
+def _fmt_local_ts(ts):
+    if not ts:
+        return ""
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
+
+
+def fetch_quota():
+    """调用 0-token `agy usage --json` 采集真实订阅剩余周额度，仅对 Gemini 组触发保护，绝不碰 agy Claude 组。"""
+    p = subprocess.run([AGY, "usage", "--json"], capture_output=True, text=True, timeout=20)
+    if p.returncode != 0:
+        raise RuntimeError(f"agy usage rc={p.returncode}: {(p.stderr or p.stdout)[-200:]}")
+    raw = None
+    for line in reversed(p.stdout.strip().splitlines()):
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                raw = json.loads(line)
+                break
+            except ValueError:
+                continue
+    if not isinstance(raw, dict):
+        raise RuntimeError("agy usage json parse failed")
+    groups = ((raw.get("command") or {}).get("data") or {}).get("groups") or []
+    buckets = {}
+    for g in groups:
+        for b in (g.get("buckets") or []):
+            bid = b.get("id")
+            if bid:
+                buckets[bid] = b
+    gw = buckets.get("gemini-weekly")
+    if not gw or "remaining_fraction" not in gw:
+        raise RuntimeError("gemini-weekly bucket missing in agy usage output")
+    g5 = buckets.get("gemini-5h") or {}
+    tpw = buckets.get("3p-weekly") or {}
+    tp5 = buckets.get("3p-5h") or {}
+    gw_frac = float(gw["remaining_fraction"])
+    gw_reset_iso = gw.get("reset_time") or ""
+    gw_reset_ts = _parse_iso_ts(gw_reset_iso)
+    now = time.time()
+    q = {
+        "checked_ts": now,
+        "checked_str": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)),
+        "min_frac": WEEKLY_MIN_FRAC,
+        "gemini_weekly_fraction": gw_frac,
+        "gemini_weekly_pct": round(gw_frac * 100.0, 2),
+        "gemini_weekly_reset_iso": gw_reset_iso,
+        "gemini_weekly_reset_ts": gw_reset_ts,
+        "gemini_weekly_reset_str": _fmt_local_ts(gw_reset_ts),
+        "gemini_5h_fraction": float(g5.get("remaining_fraction", 1.0)),
+        "gemini_5h_pct": round(float(g5.get("remaining_fraction", 1.0)) * 100.0, 1),
+        "gemini_5h_reset_str": _fmt_local_ts(_parse_iso_ts(g5.get("reset_time") or "")),
+        "claude_3p_weekly_pct": round(float(tpw.get("remaining_fraction", 0.0)) * 100.0, 1) if tpw else None,
+        "claude_3p_5h_pct": round(float(tp5.get("remaining_fraction", 0.0)) * 100.0, 1) if tp5 else None,
+        "quota_guard_active": gw_frac <= WEEKLY_MIN_FRAC,
+    }
+    os.makedirs(STATE, exist_ok=True)
+    atomic_json(QUOTA_FILE, q)
+    return q
+
+
+def get_quota(force=False):
+    """读取缓存的周额度；正常态按 TTL 刷新，触发 <=1% 保护后静默复用直至 reset_time 过后自动复检恢复。"""
+    if not force and os.environ.get("AGY_QUOTA_GUARD_DISABLE", "").strip().lower() in ("1", "true", "yes"):
+        return {"disabled": True, "quota_guard_active": False, "min_frac": WEEKLY_MIN_FRAC}
+    cached = None
+    try:
+        with open(QUOTA_FILE, encoding="utf-8") as f:
+            cached = json.load(f)
+    except (OSError, ValueError):
+        cached = None
+    now = time.time()
+    need_fetch = force or not isinstance(cached, dict) or "gemini_weekly_fraction" not in cached
+    if not need_fetch:
+        checked_ts = float(cached.get("checked_ts") or 0)
+        reset_ts = float(cached.get("gemini_weekly_reset_ts") or 0)
+        gw_frac = float(cached.get("gemini_weekly_fraction", 1.0))
+        cached["min_frac"] = WEEKLY_MIN_FRAC
+        cached["quota_guard_active"] = gw_frac <= WEEKLY_MIN_FRAC
+        if cached["quota_guard_active"]:
+            if (reset_ts and now >= reset_ts + 30) or (now - checked_ts >= QUOTA_LOW_RECHECK_SEC):
+                need_fetch = True
+        else:
+            if now - checked_ts >= QUOTA_TTL_SEC:
+                need_fetch = True
+    if not need_fetch:
+        return cached
+    try:
+        return fetch_quota()
+    except Exception as exc:
+        if isinstance(cached, dict) and "gemini_weekly_fraction" in cached:
+            checked_ts = float(cached.get("checked_ts") or 0)
+            reset_ts = float(cached.get("gemini_weekly_reset_ts") or 0)
+            if (cached.get("quota_guard_active") and reset_ts and now < reset_ts) or (now - checked_ts < 3600):
+                cached["stale_error"] = str(exc)[:120]
+                return cached
+        return {"error": str(exc)[:160], "quota_guard_active": False, "min_frac": WEEKLY_MIN_FRAC}
+
+
+def quota_guard_message(q):
+    if not isinstance(q, dict) or not q.get("quota_guard_active"):
+        return ""
+    pct = q.get("gemini_weekly_pct", 0)
+    thr = round(float(q.get("min_frac", WEEKLY_MIN_FRAC)) * 100.0, 2)
+    rst = q.get("gemini_weekly_reset_str") or "未知"
+    return f"Gemini 周额度剩余 {pct:g}%（≤{thr:g}% 阈值，预计 {rst} 重置），全集群主动切换至备用通道"
+
+
+def map_gemini_to_opencode_model(model):
+    """把 agy Gemini 模型名映射到 OpenCode V2 `google-ai-plan` 模型 + 档位。"""
+    m = (model or "").strip().lower()
+    if m.startswith("google-ai-plan/"):
+        return model
+    family = "gemini-4-neon"
+    if "carbon" in m:
+        family = "gemini-4-carbon"
+    elif "hydrogen" in m:
+        family = "gemini-4-hydrogen"
+    elif "flash-lite" in m:
+        return "google-ai-plan/gemini-flash-lite-latest"
+    variant = "medium"
+    if m.endswith("-xhigh") or m.endswith("-high") or m.endswith("#high"):
+        variant = "high"
+    elif m.endswith("-low") or m.endswith("#low"):
+        variant = "low"
+    elif m.endswith("-medium") or m.endswith("#medium"):
+        variant = "medium"
+    return f"google-ai-plan/{family}#{variant}"
+
+
+def opencode_cooldown_record():
+    try:
+        with open(OPENCODE_COOLDOWN_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def get_opencode_cooldown():
+    d = opencode_cooldown_record()
+    return d if d.get("until", 0) > time.time() else None
+
+
+def set_opencode_cooldown(model, err_text):
+    sec = parse_reset_seconds(err_text)
+    d = {"until": time.time() + sec, "until_str": time.strftime("%F %T", time.localtime(time.time() + sec)),
+         "model": model, "reason": (err_text or "")[:240]}
+    os.makedirs(STATE, exist_ok=True)
+    with open(OPENCODE_COOLDOWN_FILE + ".lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        old = opencode_cooldown_record()
+        if old.get("until", 0) >= d["until"]:
+            return old
+        atomic_json(OPENCODE_COOLDOWN_FILE, d)
+    return d
+
+
+def opencode_available():
+    if os.environ.get("OPENCODE_DISABLE", "").strip().lower() in ("1", "true", "yes"):
+        return False
+    if not (os.path.isfile(OPENCODE_BIN) and os.access(OPENCODE_BIN, os.X_OK)):
+        return False
+    if get_opencode_cooldown():
+        return False
+    return True
+
+
+def _extract_json_dict(text):
+    s = (text or "").strip()
+    if not s:
+        return None
+    # Strip markdown code fences if present
+    m = re.search(r"```(?:json)?\s*(\{.*\})\s*```", s, re.S)
+    if m:
+        try:
+            obj = json.loads(m.group(1))
+            if isinstance(obj, dict):
+                return obj
+        except ValueError:
+            pass
+    if "{" in s and "}" in s:
+        cand = s[s.index("{"):s.rindex("}") + 1]
+        try:
+            obj = json.loads(cand)
+            if isinstance(obj, dict):
+                return obj
+        except ValueError:
+            pass
+    return None
+
+
+def _kill_proc(proc):
+    if proc and proc.poll() is None:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        except OSError:
+            pass
+        for _ in range(15):
+            if proc.poll() is not None:
+                return
+            time.sleep(0.1)
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except OSError:
+            pass
+
+
+def _has_text_loop(buf: str) -> bool:
+    if len(buf) < 400:
+        return False
+    # 检测 >=40 字符片段连续重复 >=8 次
+    return bool(re.search(r"(.{40,120}?)\1{7,}", buf[-1600:], re.S))
+
+
+def _read_signal(path):
+    if not path:
+        return ""
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def run_via_opencode(a, prompt, orig_model, timeout, cwd, fallback_reason=""):
+    """Tier 2：通过 OpenCode V2 CLI (`google-ai-plan` 独立月度配额) 执行非交互任务，返回与 agy-task 兼容的结果字典。"""
+    oc_model = map_gemini_to_opencode_model(orig_model)
+    agent = "xiaor-notools" if a.no_tools else ("xiaor-router" if a.exec_settings else "xiaor-plan")
+    eff_prompt = prompt
+    if a.schema:
+        try:
+            with open(os.path.abspath(a.schema), encoding="utf-8") as sf:
+                schema_txt = sf.read().strip()
+        except OSError:
+            schema_txt = ""
+        if schema_txt:
+            eff_prompt = (
+                eff_prompt
+                + "\n\n【严格输出格式要求】最终答复必须且只能输出一个严格符合下方 JSON Schema 的合法 JSON 对象，"
+                  "不要加 Markdown 代码块，不要附加任何解释性前后文字：\n"
+                + schema_txt
+            )
+    if a.add_dir:
+        dirs = [os.path.abspath(d) for d in a.add_dir if d and os.path.isdir(d)]
+        if dirs and not a.no_tools:
+            eff_prompt = f"【可访问目录提示】{', '.join(dirs)}\n\n" + eff_prompt
+
+    cmd = [OPENCODE_BIN, "run", "--format", "json", "--archived", "--auto",
+           "--agent", agent, "--model", oc_model]
+
+    prune_run_logs()
+    run_base = open_run_log(f"oc-{a.name}")
+    try:
+        with open(run_base + ".prompt.txt", "w", encoding="utf-8") as f:
+            f.write(eff_prompt)
+        os.chmod(run_base + ".prompt.txt", 0o600)
+        nd = open(run_base + ".ndjson", "w", encoding="utf-8", buffering=1)
+        os.chmod(run_base + ".ndjson", 0o600)
+    except OSError:
+        nd = None
+
+    def ndlog(obj_or_line):
+        if nd is None:
+            return
+        try:
+            nd.write((obj_or_line if isinstance(obj_or_line, str) else json.dumps(obj_or_line, ensure_ascii=False)) + "\n")
+        except (OSError, ValueError):
+            pass
+
+    ndlog({"event": "opencode_task_start", "ts": time.time(), "time": time.strftime("%F %T"),
+           "name": a.name, "lane": a.lane, "tier": a.tier, "model": oc_model, "agent": agent,
+           "cwd": cwd, "fallback_reason": fallback_reason, "cmd": cmd})
+
+    t0 = time.time()
+    last_activity = t0
+    idle_limit = max(0, int(a.idle_timeout))
+    tool_stall = max(0, int(a.tool_stall))
+    max_repeat = max(0, int(a.max_repeat))
+    raw_lines = []
+    stderr_chunks = []
+    text_parts = []
+    text_acc = ""
+    abort_status = ""
+    abort_reason = ""
+    recent_tools = collections.deque(maxlen=max(8, max_repeat + 2))
+    tool_total = 0
+    consec_tool_err = 0
+    has_side_effect_tool = False
+    in_tok = out_tok = reas_tok = cache_tok = 0
+    last_err = ""
+    sid = ""
+    watch_poll = 0.5 if (a.interrupt_file or a.force_interrupt_file) else 1.0
+
+    proc = None
+    try:
+        proc = subprocess.Popen(
+            cmd, cwd=cwd, stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, bufsize=1, start_new_session=True,
+        )
+        try:
+            proc.stdin.write(eff_prompt)
+            proc.stdin.close()
+        except Exception:
+            pass
+        os.set_blocking(proc.stdout.fileno(), False)
+        os.set_blocking(proc.stderr.fileno(), False)
+        out_buf = ""
+        out_eof = False
+        err_eof = False
+
+        while not (out_eof and err_eof and proc.poll() is not None):
+            rlist = []
+            if not out_eof:
+                rlist.append(proc.stdout)
+            if not err_eof:
+                rlist.append(proc.stderr)
+            if rlist:
+                ready, _, _ = select.select(rlist, [], [], watch_poll)
+            else:
+                ready = []
+                time.sleep(0.1)
+            now = time.time()
+            for stream in ready:
+                try:
+                    chunk = stream.read(65536)
+                except BlockingIOError:
+                    chunk = ""
+                if stream is proc.stdout:
+                    if chunk == "":
+                        out_eof = True
+                    else:
+                        last_activity = now
+                        out_buf += chunk
+                        while "\n" in out_buf:
+                            line, out_buf = out_buf.split("\n", 1)
+                            s = line.strip()
+                            if not s:
+                                continue
+                            raw_lines.append(s)
+                            ndlog(s)
+                            try:
+                                ev = json.loads(s)
+                            except ValueError:
+                                continue
+                            if not isinstance(ev, dict):
+                                continue
+                            if ev.get("sessionID") and not sid:
+                                sid = str(ev["sessionID"])
+                            etype = ev.get("type")
+                            part = ev.get("part") or {}
+                            if etype == "text":
+                                txt = part.get("text") or ""
+                                if txt:
+                                    text_parts.append(txt)
+                                    text_acc = (text_acc + txt)[-4000:]
+                                    if _has_text_loop(text_acc):
+                                        abort_status = "loop"
+                                        abort_reason = "检测到输出陷入重复文本死循环，自动中止"
+                                        break
+                            elif etype == "tool_use":
+                                tool_total += 1
+                                tname = str(part.get("tool") or "?")
+                                if tname.lower() not in READONLY_OPENCODE_TOOLS:
+                                    has_side_effect_tool = True
+                                st = part.get("state") or {}
+                                sig = json.dumps([tname, st.get("input") or {}], ensure_ascii=False, sort_keys=True)
+                                recent_tools.append(sig)
+                                if st.get("status") == "error":
+                                    consec_tool_err += 1
+                                    if consec_tool_err >= 6:
+                                        abort_status = "loop"
+                                        abort_reason = f"工具连续报错 {consec_tool_err} 次，自动中止"
+                                        break
+                                else:
+                                    consec_tool_err = 0
+                                if max_repeat and len(recent_tools) >= max_repeat and len(set(list(recent_tools)[-max_repeat:])) == 1:
+                                    abort_status = "loop"
+                                    abort_reason = f"检测到连续 {max_repeat} 次相同工具调用死循环（{tname}）"
+                                    break
+                                if tool_total > 60:
+                                    abort_status = "loop"
+                                    abort_reason = f"单回合工具调用超限（{tool_total} 次），疑似死循环"
+                                    break
+                            elif etype == "step_finish":
+                                tk = part.get("tokens") or {}
+                                in_tok += int(tk.get("input") or 0)
+                                out_tok += int(tk.get("output") or 0)
+                                reas_tok += int(tk.get("reasoning") or 0)
+                                cache_tok += int((tk.get("cache") or {}).get("read") or 0)
+                            elif etype == "error":
+                                eobj = ev.get("error")
+                                last_err = json.dumps(eobj, ensure_ascii=False) if isinstance(eobj, dict) else str(eobj or ev)
+                else:
+                    if chunk == "":
+                        err_eof = True
+                    else:
+                        stderr_chunks.append(chunk)
+            if abort_status:
+                _kill_proc(proc)
+                break
+            if a.force_interrupt_file and _read_signal(a.force_interrupt_file) != a.force_interrupt_baseline:
+                abort_status = "force_interrupted"
+                abort_reason = "主人主动打断本轮执行"
+                _kill_proc(proc)
+                break
+            if a.interrupt_file and not has_side_effect_tool and _read_signal(a.interrupt_file) != a.interrupt_baseline:
+                abort_status = "interrupted"
+                abort_reason = "主人思考期间插话补充，无副作用中止并交上层合并重思"
+                _kill_proc(proc)
+                break
+            if idle_limit and (now - last_activity) > idle_limit:
+                abort_status = "timeout"
+                abort_reason = f"静默超过 {idle_limit}s（总耗时 {round(now - t0, 1)}s）"
+                _kill_proc(proc)
+                break
+            if timeout and (now - t0) > timeout:
+                abort_status = "timeout"
+                abort_reason = f"超过总时长上限 {timeout}s"
+                _kill_proc(proc)
+                break
+            if tool_stall and (now - last_activity) > tool_stall:
+                abort_status = "stalled"
+                abort_reason = f"OpenCode 超过 {tool_stall}s 没有任何新事件，判定卡死"
+                _kill_proc(proc)
+                break
+        if out_buf.strip():
+            raw_lines.append(out_buf.strip())
+            try:
+                ev = json.loads(out_buf.strip())
+                if isinstance(ev, dict):
+                    if ev.get("type") == "text" and (ev.get("part") or {}).get("text"):
+                        text_parts.append(ev["part"]["text"])
+                    elif ev.get("type") == "error":
+                        last_err = str(ev.get("error") or ev)
+            except ValueError:
+                pass
+        if proc.poll() is None:
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                _kill_proc(proc)
+    finally:
+        pass
+
+    sec = round(time.time() - t0, 1)
+    stdout = "\n".join(raw_lines)
+    stderr = "".join(stderr_chunks)
+    if stderr.strip():
+        try:
+            with open(run_base + ".stderr.txt", "w", encoding="utf-8") as f:
+                f.write(stderr[-200000:])
+            os.chmod(run_base + ".stderr.txt", 0o600)
+        except OSError:
+            pass
+    ndlog({"event": "opencode_task_end", "time": time.strftime("%F %T"), "seconds": sec,
+           "abort_status": abort_status, "abort_reason": abort_reason,
+           "exit_code": proc.returncode if proc else None, "sessionID": sid})
+    if nd is not None:
+        try:
+            nd.close()
+        except OSError:
+            pass
+    if a.raw_log:
+        try:
+            with open(a.raw_log, "w", encoding="utf-8") as f:
+                f.write(stdout[-200000:] + "\n--- stderr ---\n" + stderr[-20000:])
+        except OSError:
+            pass
+
+    if abort_status:
+        res = {
+            "ok": False, "status": abort_status, "engine": "opencode", "model": oc_model,
+            "seconds": sec, "error": abort_reason, "had_side_effect_tool": has_side_effect_tool,
+        }
+        append_usage({"ts": time.time(), "name": a.name, "lane": a.lane, "tier": a.tier,
+                      "engine": "opencode", "model": oc_model, "status": abort_status,
+                      "seconds": sec, "error": abort_reason})
+        return res
+
+    full_text = "\n".join(p.strip() for p in text_parts if p.strip()).strip()
+    err_msg = last_err or stderr.strip()[-400:]
+    if (proc and proc.returncode != 0) or last_err or not full_text:
+        low_all = (err_msg + "\n" + stdout[-4000:]).lower()
+        is_quota = any(k in low_all for k in (
+            "resource_exhausted", "429", "quota", "rate limit", "too many requests",
+            "allowance", "eligible google ai ultra", "unauthorized", "401", "403", "token",
+        ))
+        if is_quota:
+            cd = set_opencode_cooldown(oc_model, err_msg or "OpenCode Ultra 配额/认证受限")
+            st = "cooldown"
+            err_msg = f"OpenCode Ultra 配额/认证受限，已冷却至 {cd['until_str']}：{err_msg[:200]}"
+        else:
+            st = "error"
+            if not err_msg:
+                err_msg = f"opencode 退出码 {proc.returncode if proc else '?'} 且无正文输出"
+        res = {"ok": False, "status": st, "engine": "opencode", "model": oc_model,
+               "seconds": sec, "error": err_msg[:400]}
+        append_usage({"ts": time.time(), "name": a.name, "lane": a.lane, "tier": a.tier,
+                      "engine": "opencode", "model": oc_model, "status": st,
+                      "seconds": sec, "error": res["error"]})
+        return res
+
+    data = _extract_json_dict(full_text) if a.schema else None
+    if a.schema and not isinstance(data, dict):
+        res = {"ok": False, "status": "error", "engine": "opencode", "model": oc_model,
+               "seconds": sec, "error": "OpenCode 未返回合法 JSON 对象", "text": full_text[:500]}
+        append_usage({"ts": time.time(), "name": a.name, "lane": a.lane, "tier": a.tier,
+                      "engine": "opencode", "model": oc_model, "status": "error",
+                      "seconds": sec, "error": res["error"]})
+        return res
+
+    usage = {
+        "input_tokens": in_tok,
+        "output_tokens": out_tok,
+        "thinking_tokens": reas_tok,
+        "cache_read_tokens": cache_tok,
+        "total_tokens": in_tok + out_tok,
+    }
+    res = {
+        "ok": True,
+        "status": "ok",
+        "engine": "opencode",
+        "model": oc_model,
+        "seconds": sec,
+        "text": full_text,
+        "data": data,
+        "usage": usage,
+        "conversation_id": sid,
+        "error": "",
+    }
+    append_usage({"ts": time.time(), "name": a.name, "lane": a.lane, "tier": a.tier,
+                  "engine": "opencode", "model": oc_model, "status": "ok",
+                  "seconds": sec, "usage": usage})
+    return res
+
+
 def cmd_status():
-    r5_all = [r for r in read_usage_records(18000) if r.get("status") not in ("cooldown", "rate_limited", "busy")]
-    r24 = [r for r in read_usage_records(86400) if r.get("status") not in ("cooldown", "rate_limited", "busy")]
+    r5_all = [r for r in read_usage_records(18000) if r.get("status") not in SKIP_STATUSES and r.get("engine") != "opencode"]
+    r24_all = [r for r in read_usage_records(86400) if r.get("status") not in SKIP_STATUSES]
+    r24_agy = [r for r in r24_all if r.get("engine") != "opencode"]
     r5 = [r for r in r5_all if lane_of(r) == "batch"]
-    r24_batch = [r for r in r24 if lane_of(r) == "batch"]
+    r24_batch = [r for r in r24_agy if lane_of(r) == "batch"]
     i5 = [r for r in r5_all if lane_of(r) == "interactive"]
-    i24 = [r for r in r24 if lane_of(r) == "interactive"]
+    i24 = [r for r in r24_agy if lane_of(r) == "interactive"]
+    s5 = [r for r in r5_all if lane_of(r) == "selftask"]
+    s24 = [r for r in r24_agy if lane_of(r) == "selftask"]
+    b5 = [r for r in r5_all if lane_of(r) == "xiaor-bg"]
+    b24 = [r for r in r24_agy if lane_of(r) == "xiaor-bg"]
     by_name = {}
-    for r in r24:
+    for r in r24_all:
         k = f"{r.get('name','?')}({r.get('model','?')})"
         c = by_name.setdefault(k, {"ok": 0, "err": 0, "tokens": 0})
         if r.get("status") == "ok":
@@ -186,12 +782,26 @@ def cmd_status():
             c["err"] += 1
         c["tokens"] += (r.get("usage") or {}).get("total_tokens", 0)
     cd = get_cooldown()
+    q = get_quota(force=False)
+    oc_cd = get_opencode_cooldown()
+    oc_24 = [r for r in r24_all if r.get("engine") == "opencode"]
     print(json.dumps({
         "last_5h": len(r5), "max_5h": MAX_5H,
         "last_24h": len(r24_batch), "max_day": MAX_DAY,
         "interactive_5h": len(i5), "interactive_max_5h": MAX_5H_INTERACTIVE,
         "interactive_24h": len(i24), "interactive_max_day": MAX_DAY_INTERACTIVE,
+        "selftask_5h": len(s5), "selftask_max_5h": MAX_5H_SELFTASK,
+        "selftask_24h": len(s24), "selftask_max_day": MAX_DAY_SELFTASK,
+        "xiaor_bg_5h": len(b5), "xiaor_bg_max_5h": MAX_5H_XIAOR_BG,
+        "xiaor_bg_24h": len(b24), "xiaor_bg_max_day": MAX_DAY_XIAOR_BG,
         "cooldown": cd,
+        "quota": q,
+        "opencode": {
+            "installed": os.path.isfile(OPENCODE_BIN),
+            "available": opencode_available(),
+            "cooldown": oc_cd,
+            "runs_24h": len(oc_24),
+        },
         "by_module_24h": by_name,
     }, ensure_ascii=False, indent=2))
     return 0
@@ -200,8 +810,9 @@ def cmd_status():
 def main():
     os.makedirs(STATE, exist_ok=True)
     ap = argparse.ArgumentParser(description="统一的非交互 Gemini (agy -p) 只读工作流模块")
-    ap.add_argument("--status", action="store_true", help="查看近 5h/24h 用量与冷却状态")
-    ap.add_argument("--clear-cooldown", action="store_true", help="手动清除冷却")
+    ap.add_argument("--status", action="store_true", help="查看近 5h/24h 四锁道用量、周额度、OpenCode 与冷却状态")
+    ap.add_argument("--quota", action="store_true", help="强制刷新并输出 agy 订阅周额度状态")
+    ap.add_argument("--clear-cooldown", action="store_true", help="手动清除 agy 与 OpenCode 冷却")
     ap.add_argument("--name", default="adhoc", help="调用模块名（用于审计统计）")
     ap.add_argument("--tier", choices=list(TIERS), default="fast", help="fast=carbon-medium, deep=neon-high")
     ap.add_argument("--model", default="", help="显式覆盖模型名")
@@ -216,16 +827,29 @@ def main():
     ap.add_argument("--out", default="", help="将结果 JSON 写入文件")
     ap.add_argument("--raw-log", default="", help="保存 agy 原始 stdout/stderr")
     ap.add_argument("--no-tools", action="store_true", help="提示模型所有数据已给出，禁止调用任何工具/bash")
-    ap.add_argument("--lane", choices=["batch", "interactive"], default="batch", help="锁道：batch=后台（与 agentctl 共用），interactive=小r 聊天专用")
+    ap.add_argument("--lane", choices=["batch", "interactive", "selftask", "xiaor-bg"], default="batch", help="锁道：batch=后台worker，interactive=小r 聊天，selftask=小r 后台自办/自唤醒，xiaor-bg=小r 后台维护(记忆/做梦/巡检/简报)")
     ap.add_argument("--exec-settings", default="", help="可执行模式：不进只读沙箱，改用该会话级 settings 文件里的 allow/deny 规则")
     ap.add_argument("--lock-wait", type=int, default=0, help="等待全局串行锁的最长秒数（0 表示一直等到拿到锁；>0 超时返回 busy 供交互调用快速回退）")
+    ap.add_argument("--interrupt-file", default="", help="监听插话信号文件：仅在未触发写/命令工具前安全中止并交上层合并重思")
+    ap.add_argument("--interrupt-baseline", default="", help="插话信号文件初始内容，与当前值不同时触发安全中止")
+    ap.add_argument("--force-interrupt-file", default="", help="监听强制打断信号文件：立即中止本轮执行（含运行中命令）")
+    ap.add_argument("--force-interrupt-baseline", default="", help="强制打断信号文件初始内容")
     a = ap.parse_args()
 
     if a.clear_cooldown:
         with open(COOLDOWN_FILE + ".lock", "a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             atomic_json(COOLDOWN_FILE, {"until": time.time()})
+        with open(OPENCODE_COOLDOWN_FILE + ".lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                os.remove(OPENCODE_COOLDOWN_FILE)
+            except OSError:
+                pass
         print("cooldown cleared")
+        return 0
+    if a.quota:
+        print(json.dumps(get_quota(force=True), ensure_ascii=False, indent=2))
         return 0
     if a.status:
         return cmd_status()
@@ -255,44 +879,77 @@ def main():
         print(json.dumps(res, ensure_ascii=False))
         return 0 if res.get("ok") else 1
 
-    lk = open(LOCK_FILE_INTERACTIVE if a.lane == "interactive" else LOCK_FILE, "w")
+    lock_map = {
+        "interactive": LOCK_FILE_INTERACTIVE,
+        "selftask": LOCK_FILE_SELFTASK,
+        "xiaor-bg": LOCK_FILE_XIAOR_BG,
+    }
+    lk = open(lock_map.get(a.lane, LOCK_FILE), "w")
     if a.lock_wait > 0:
         deadline = time.time() + a.lock_wait
         while True:
+            if a.force_interrupt_file and _read_signal(a.force_interrupt_file) != a.force_interrupt_baseline:
+                return finish({"ok": False, "preflight": True, "status": "force_interrupted", "model": model,
+                               "seconds": 0, "error": "主人主动打断本轮执行", "had_side_effect_tool": False})
+            if a.interrupt_file and _read_signal(a.interrupt_file) != a.interrupt_baseline:
+                return finish({"ok": False, "preflight": True, "status": "interrupted", "model": model,
+                               "seconds": 0, "error": "主人等待期间插话补充", "had_side_effect_tool": False})
             try:
                 fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except BlockingIOError:
                 if time.time() >= deadline:
-                    res = {"ok": False, "status": "busy", "model": model,
-                           "error": f"全局 agy 锁等待超过 {a.lock_wait}s"}
+                    res = {"ok": False, "preflight": True, "status": "busy", "model": model,
+                           "error": f"agy 锁({a.lane})等待超过 {a.lock_wait}s"}
                     return finish(res)
                 time.sleep(0.3)
     else:
         fcntl.flock(lk, fcntl.LOCK_EX)
 
-    cd = get_cooldown()
-    if not cd and a.lane == "batch" and recent_batch_errors(cooldown_record().get("until", 0)) >= 3:
-        cd = set_cooldown(model, "连续 3 次异常，自动熔断冷却 30 分钟")
-    if cd:
-        res = {"ok": False, "status": "cooldown", "model": model,
-               "error": f"冷却至 {cd['until_str']}：{cd.get('reason','')[:120]}"}
+    agy_block_status = ""
+    agy_block_msg = ""
+    agy_quota_obj = None
+    if model.startswith("gemini-"):
+        agy_quota_obj = get_quota(force=False)
+        qmsg = quota_guard_message(agy_quota_obj)
+        if qmsg:
+            agy_block_status, agy_block_msg = "quota_low", qmsg
+
+    if not agy_block_status:
+        cd = get_cooldown()
+        if not cd and a.lane == "batch" and recent_batch_errors(cooldown_record().get("until", 0)) >= 3:
+            cd = set_cooldown(model, "连续 3 次异常，自动熔断冷却 30 分钟")
+        if cd:
+            agy_block_status = "cooldown"
+            agy_block_msg = f"冷却至 {cd['until_str']}：{cd.get('reason','')[:120]}"
+
+    if not agy_block_status:
+        ok_rec = lambda r: r.get("status") not in SKIP_STATUSES and r.get("engine") != "opencode" and lane_of(r) == a.lane
+        c5 = len([r for r in read_usage_records(18000) if ok_rec(r)])
+        c24 = len([r for r in read_usage_records(86400) if ok_rec(r)])
+        cap_map = {
+            "interactive": (MAX_5H_INTERACTIVE, MAX_DAY_INTERACTIVE),
+            "selftask": (MAX_5H_SELFTASK, MAX_DAY_SELFTASK),
+            "xiaor-bg": (MAX_5H_XIAOR_BG, MAX_DAY_XIAOR_BG),
+        }
+        cap5, capd = cap_map.get(a.lane, (MAX_5H, MAX_DAY))
+        if c5 >= cap5 or c24 >= capd:
+            agy_block_status = "rate_limited"
+            agy_block_msg = f"本地配额上限（{a.lane}）：5h {c5}/{cap5}，24h {c24}/{capd}"
+
+    if agy_block_status:
+        if model.startswith("gemini-") and opencode_available():
+            cwd_oc = os.path.abspath(a.cwd) if os.path.isdir(a.cwd) else "/tmp"
+            oc_res = run_via_opencode(a, prompt, model, timeout, cwd_oc, fallback_reason=agy_block_msg)
+            return finish(oc_res)
+        res = {"ok": False, "preflight": True, "status": agy_block_status, "model": model, "error": agy_block_msg}
+        if agy_quota_obj is not None:
+            res["quota"] = agy_quota_obj
         append_usage({"ts": time.time(), "name": a.name, "lane": a.lane, "tier": a.tier, "model": model,
-                      "status": "cooldown", "seconds": 0, "error": res["error"]})
+                      "status": agy_block_status, "seconds": 0, "error": agy_block_msg})
         return finish(res)
 
-    ok_rec = lambda r: r.get("status") not in ("cooldown", "rate_limited", "busy") and lane_of(r) == a.lane
-    c5 = len([r for r in read_usage_records(18000) if ok_rec(r)])
-    c24 = len([r for r in read_usage_records(86400) if ok_rec(r)])
-    cap5, capd = (MAX_5H_INTERACTIVE, MAX_DAY_INTERACTIVE) if a.lane == "interactive" else (MAX_5H, MAX_DAY)
-    if c5 >= cap5 or c24 >= capd:
-        res = {"ok": False, "status": "rate_limited", "model": model,
-               "error": f"本地配额上限（{a.lane}）：5h {c5}/{cap5}，24h {c24}/{capd}"}
-        append_usage({"ts": time.time(), "name": a.name, "lane": a.lane, "tier": a.tier, "model": model,
-                      "status": "rate_limited", "seconds": 0, "error": res["error"]})
-        return finish(res)
-
-    # 后台批量道：两次连续调用之间保持最小礼貌间隔（默认 10s），避免 cron 齐发紧贴刷请求
+    # 后台批量道：两次连续调用之间保持最小礼貌间隔（默认 3s），避免 cron 齐发紧贴刷请求
     if a.lane == "batch" and BATCH_PACING_SEC > 0:
         try:
             prev_ts = float(open(LAST_BATCH_TS, encoding="utf-8").read().strip())
@@ -328,25 +985,6 @@ def main():
     for d in a.add_dir:
         if d and os.path.isdir(d):
             cmd += ["--add-dir", os.path.abspath(d)]
-
-    def _kill_proc(proc):
-        if proc and proc.poll() is None:
-            try:
-                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-            except OSError:
-                pass
-            time.sleep(1.5)
-            try:
-                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-            except OSError:
-                pass
-
-    def _has_text_loop(buf: str) -> bool:
-        if len(buf) < 400:
-            return False
-        tail = buf[-1600:]
-        # 检测 >=40 字符片段连续重复 >=8 次
-        return bool(re.search(r"(.{40,120}?)\1{7,}", tail, re.S))
 
     cwd = os.path.abspath(a.cwd) if os.path.isdir(a.cwd) else "/tmp"
     prune_run_logs()
@@ -385,7 +1023,9 @@ def main():
     recent_tools = collections.deque(maxlen=max(8, max_repeat + 2))
     consec_tool_err = 0
     tool_total = 0
+    has_side_effect_tool = False
     text_acc = ""
+    watch_poll = 0.5 if (a.interrupt_file or a.force_interrupt_file) else 1.0
 
     proc = None
     try:
@@ -408,7 +1048,7 @@ def main():
             if not err_eof:
                 rlist.append(proc.stderr)
             if rlist:
-                ready, _, _ = select.select(rlist, [], [], 1.0)
+                ready, _, _ = select.select(rlist, [], [], watch_poll)
             else:
                 ready = []
                 time.sleep(0.1)
@@ -449,6 +1089,8 @@ def main():
                                             tool_total += 1
                                             tinfo = su.get("tool_info") or {}
                                             tool_active = su.get("tool_name") or tinfo.get("name") or "?"
+                                            if tool_active not in READONLY_AGY_TOOLS:
+                                                has_side_effect_tool = True
                                             sig = json.dumps(
                                                 [su.get("tool_name") or tinfo.get("name") or "", tinfo.get("parameters") or {}],
                                                 ensure_ascii=False, sort_keys=True,
@@ -488,6 +1130,16 @@ def main():
                         stderr_chunks.append(chunk)
 
             if abort_status:
+                _kill_proc(proc)
+                break
+            if a.force_interrupt_file and _read_signal(a.force_interrupt_file) != a.force_interrupt_baseline:
+                abort_status = "force_interrupted"
+                abort_reason = "主人主动打断本轮执行"
+                _kill_proc(proc)
+                break
+            if a.interrupt_file and not has_side_effect_tool and _read_signal(a.interrupt_file) != a.interrupt_baseline:
+                abort_status = "interrupted"
+                abort_reason = "主人思考期间插话补充，无副作用中止并交上层合并重思"
                 _kill_proc(proc)
                 break
             if tool_stall and tool_active and (now - last_activity) > tool_stall:
@@ -549,7 +1201,10 @@ def main():
                     f.write(stdout[-200000:] + "\n--- stderr ---\n" + stderr[-20000:])
             except OSError:
                 pass
-        res = {"ok": False, "status": abort_status, "model": model, "seconds": sec, "error": abort_reason}
+        res = {
+            "ok": False, "status": abort_status, "model": model, "seconds": sec,
+            "error": abort_reason, "had_side_effect_tool": has_side_effect_tool,
+        }
         append_usage({"ts": time.time(), "name": a.name, "lane": a.lane, "tier": a.tier, "model": model,
                       "status": abort_status, "seconds": sec, "error": abort_reason})
         return finish(res)

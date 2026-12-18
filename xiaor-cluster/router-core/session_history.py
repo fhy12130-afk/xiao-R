@@ -119,8 +119,16 @@ def recent_wechat():
                     continue
                 if not isinstance(record, dict):
                     continue
+                stamp = record.get("ts")
+                stamp = stamp.strip() if isinstance(stamp, str) and stamp.strip() else ""
+                is_proactive = record.get("direction") == "proactive"
                 for role, content in reversed(owner_messages(record, owner)):
-                    recent.append({"role": role, "content": content[:min(remaining, 9000)]})
+                    item = {"role": role, "content": content[:min(remaining, 9000)]}
+                    if stamp:
+                        item["_ts"] = stamp
+                    if is_proactive and role == "assistant":
+                        item["_proactive"] = True
+                    recent.append(item)
                     remaining -= len(recent[-1]["content"])
                     if len(recent) >= 32 or not remaining:
                         return recent[::-1]

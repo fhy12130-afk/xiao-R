@@ -1,0 +1,17 @@
+[Unit]
+Description=Xiaor local Chinese embedding and vector search (bge-small-zh ONNX, loopback only)
+After=network.target
+
+[Service]
+Type=simple
+Environment=XIAOR_HOME=%h/.xiaor
+Environment=MEMVEC_HOME=%h/.xiaor/memvec
+ExecStart=%h/.xiaor/memvec/venv/bin/python %h/opt/bin/memvec-server --core-dir ${XIAOR_HOME}/router/core --model-dir ${MEMVEC_HOME}/model --host 127.0.0.1 --port 8791 --threads 2
+Restart=always
+RestartSec=10
+Nice=10
+MemoryMax=1500M
+UMask=0077
+
+[Install]
+WantedBy=default.target

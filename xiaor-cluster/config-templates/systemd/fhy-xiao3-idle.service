@@ -1,0 +1,8 @@
+[Unit]
+Description=Xiao3 idle shutdown and GPU-yield reaper
+
+[Service]
+Type=oneshot
+Environment=AGENTS=/data/agents
+Environment=XIAOR_HOME=/data/agents
+ExecStart=/usr/bin/python3 /data/agents/xiao3/xiao3_core.py idle-reap

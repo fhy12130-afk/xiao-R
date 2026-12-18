@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 import fcntl
 import hashlib
 import json
@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from zoneinfo import ZoneInfo
 
 import xiaor_config as xc
@@ -57,18 +58,22 @@ def _rows(path):
         return
 
 
-def _atomic(path, content):
+def _atomic_bytes(path, content: bytes):
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as output:
         tmp = Path(output.name)
         try:
-            output.write(content.encode("utf-8"))
+            output.write(content)
             output.flush()
             os.fsync(output.fileno())
             output.close()
             os.replace(tmp, path)
         finally:
             tmp.unlink(missing_ok=True)
+
+
+def _atomic(path, content):
+    _atomic_bytes(path, content.encode("utf-8"))
 
 
 def _dump(path, data):
@@ -418,15 +423,109 @@ def _header(path):
     return meta
 
 
-def unread_alert_count(home):
+def unread_alert_count(home, *, exclude_kinds=()):
     with _lock(home, shared=True):
-        return _unread_alert_count_unlocked(home)
+        return _unread_alert_count_unlocked(home, exclude_kinds=exclude_kinds)
 
 
-def _unread_alert_count_unlocked(home):
-    return sum(1 for row in _rows(_data(home, "evolve", "alerts.jsonl"))
-               if not any(row.get(k) for k in ("read", "read_at", "acked", "acknowledged_at"))
-               and row.get("status") not in ("read", "acked", "resolved"))
+def _is_unread_alert(row, excluded):
+    if not isinstance(row, dict):
+        return False
+    if any(row.get(k) for k in ("read", "read_at", "acked", "acknowledged_at")):
+        return False
+    if row.get("status") in ("read", "acked", "resolved"):
+        return False
+    if excluded:
+        kind = row.get("kind")
+        if isinstance(kind, str) and kind in excluded:
+            return False
+    return True
+
+
+def _unread_alert_count_unlocked(home, *, exclude_kinds=()):
+    excluded = {str(k) for k in (exclude_kinds or ()) if isinstance(k, str)}
+    return sum(1 for row in _rows(_data(home, "evolve", "alerts.jsonl")) if _is_unread_alert(row, excluded))
+
+
+def new_alert_id():
+    return f"alrt-{time.time_ns()}-{uuid.uuid4().hex[:6]}"
+
+
+def emit_alert(home, level, kind, title, body, *, alert_id=None):
+    """Append an alert to evolve/alerts.jsonl under the shared evolve lock, preserving existing raw bytes."""
+    if level not in ("critical", "warning", "info"):
+        raise ValueError(f"invalid alert level: {level}")
+    kind_s = str(kind or "").strip()
+    if not kind_s or not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", kind_s):
+        raise ValueError(f"invalid alert kind: {kind}")
+    alert = {
+        "id": alert_id or new_alert_id(),
+        "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "level": level,
+        "kind": kind_s,
+        "title": str(title or "").strip()[:160],
+        "body": str(body or "").strip()[:1000],
+        "acked": False,
+        "acked_at": "",
+    }
+    encoded = (json.dumps(alert, ensure_ascii=False) + "\n").encode("utf-8")
+    with _lock(home):
+        path = _data(home, "evolve", "alerts.jsonl")
+        existing = path.read_bytes() if path.exists() else b""
+        sep = b"\n" if existing and not existing.endswith(b"\n") else b""
+        _atomic_bytes(path, existing + sep + encoded)
+    return alert
+
+
+def ack_alerts_by_kind(home, kind, *, alert_ids=None):
+    """Acknowledge a kind, optionally limited to explicit IDs. An empty filter matches nothing."""
+    kind_s = str(kind or "").strip()
+    if not kind_s:
+        return 0
+    if alert_ids is not None:
+        if isinstance(alert_ids, str):
+            alert_ids = (alert_ids,)
+        alert_ids = {value for value in alert_ids if isinstance(value, str) and value}
+        if not alert_ids:
+            return 0
+    with _lock(home):
+        path = _data(home, "evolve", "alerts.jsonl")
+        if not path.exists():
+            return 0
+        raw_bytes = path.read_bytes()
+        if not raw_bytes:
+            return 0
+        stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        # Split strictly on LF (0x0A) so Unicode line separators (U+2028/U+2029) and raw bytes stay intact.
+        parts = raw_bytes.split(b"\n")
+        trailing_lf = raw_bytes.endswith(b"\n")
+        if trailing_lf:
+            parts = parts[:-1]
+        out_chunks = []
+        count = 0
+        for idx, line_bytes in enumerate(parts):
+            row = None
+            if line_bytes.strip():
+                try:
+                    decoded = line_bytes.decode("utf-8")
+                    parsed = json.loads(decoded)
+                    if isinstance(parsed, dict):
+                        row = parsed
+                except (UnicodeDecodeError, ValueError):
+                    row = None
+            if (row is not None and row.get("kind") == kind_s
+                    and (alert_ids is None or (isinstance(row.get("id"), str) and row["id"] in alert_ids))
+                    and _is_unread_alert(row, set())):
+                row["acked"] = True
+                row["acked_at"] = stamp
+                out_chunks.append((json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8"))
+                count += 1
+            else:
+                has_lf = trailing_lf or idx < len(parts) - 1
+                out_chunks.append(line_bytes + (b"\n" if has_lf else b""))
+        if count:
+            _atomic_bytes(path, b"".join(out_chunks))
+        return count
 
 
 def _release_line(row):

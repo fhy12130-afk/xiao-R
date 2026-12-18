@@ -294,21 +294,28 @@ def send_current(c, prepared):
 def send_verified(c, entries, message, shown, now):
     weclaw_dir = xc.resolve_path(None, "weclaw_dir", "~/.weclaw")
     owner = json.loads((weclaw_dir / "router-owner.json").read_text())
-    if quiet_hours():
+    if quiet_hours() or alwayson._wechat_window_blocked(c):
         return
     if any(event is None for event,_,_ in entries):
         save(c,"phone-reminder-retry-after",str(int(now.timestamp())+300))
+    pre_mtime, pre_age = alwayson._wechat_context_token_info()
     try:
         result = read_json(xc.get_wechat_api(), {"Content-Type": "application/json"},
                            {"to": owner["User"], "text": message}, timeout=18)
     except urllib.error.HTTPError as err:
-        detail = err.read(2048).decode("utf-8","replace")
+        detail = alwayson._read_http_error_detail(err)
         codes = re.findall(r"(?:errcode|code|ret)[^a-zA-Z0-9-]{1,8}(-?\d+)",detail,re.I)
         hints = [word for word in ("expired", "quota", "limit", "context_token", "too long", "rate",
                                   "过期", "条数", "频率", "限额", "长度") if word in detail.lower()]
         print("wechat delivery failed",err.code,"gateway codes",codes,"hints",hints,flush=True)
+        if alwayson._is_wechat_window_error(err.code, detail, is_media=False, token_age_seconds=pre_age):
+            alwayson._record_wechat_window_block(
+                c, detail, expected_mtime=pre_mtime, touch_blocked_at=True
+            )
+            return
         raise
     if result.get("status") == "ok":
+        alwayson._clear_wechat_window_block(c, ack_alert=True, expected_mtime=pre_mtime)
         with c:
             if any(event is None for event, _, _ in entries):
                 c.execute("insert or replace into settings values('phone-last-reminder-digest',?)",

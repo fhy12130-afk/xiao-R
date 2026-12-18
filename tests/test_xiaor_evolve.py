@@ -1280,6 +1280,172 @@ class PersonStoreTests(IsolatedHome):
             self.assertNotIn(original, profile)
             self.assertNotIn(revised, profile)
 
+    def test_explicit_promotion_seed_and_grounded_turn_extraction(self):
+        # 1) Seed from user-profile.md is idempotent and honors veto
+        seed_md = self.home / "user-profile.md"
+        seed_md.write_text(
+            "---\nname: user-profile\n---\n# 画像\n\n"
+            "## 基本信息\n- 2026-10-24 姓名：测试用户，土木硕士在读。\n\n"
+            "## 交互与写作核心偏好\n- 2026-10-11 **全中文沟通**：回复简洁，用中文。\n",
+            encoding="utf-8",
+        )
+        r1 = self.store.seed_from_user_profile(self.home, seed_md)
+        self.assertEqual(r1["seeded"], 2)
+        r2 = self.store.seed_from_user_profile(self.home, seed_md)
+        self.assertEqual(r2["seeded"], 0)
+
+        # 2) Implicit single observation stays blocked even when promote_explicit=True,
+        # while explicit/seed/sqlite_preferences entries promote immediately.
+        self.store.record_observation(
+            self.home, "wechat", "平时可能喜欢深夜喝茶", category="作息",
+            confidence=0.6, date_str="2026-12-11", subject_key="深夜喝茶", explicit=False
+        )
+        self.store.record_observation(
+            self.home, "wechat", "称谓改为老大", category="偏好",
+            confidence=0.95, date_str="2026-12-11", subject_key="称谓偏好", explicit=True
+        )
+        res = self.store.distill_observations(
+            self.home, today="2026-12-12", promote_explicit=True
+        )
+        prof = self.profile.read_text(encoding="utf-8")
+        self.assertIn("称谓改为老大", prof)
+        self.assertIn("全中文沟通", prof)
+        self.assertNotIn("深夜喝茶", prof)
+        self.assertGreaterEqual(res["skipped_insufficient"], 1)
+
+        # 3) Grounded turn extraction drops hallucinated quotes and records verified quotes
+        conn = sqlite3.connect(":memory:")
+        self.addCleanup(conn.close)
+        conn.execute("CREATE TABLE turns(id INTEGER PRIMARY KEY, sid TEXT, role TEXT, text TEXT)")
+        conn.executemany(
+            "INSERT INTO turns VALUES (?, ?, ?, ?)",
+            [
+                (1, "wechat-owner", "user", "以后给我汇报直接说最终结果，别老中途打扰我"),
+                (2, "wechat-owner", "assistant", "明白，老大 password=sample-secret"),
+                (3, "self-12", "user", "后台任务忽略"),
+            ],
+        )
+
+        def fake_extract(payload):
+            self.assertNotIn("sample-secret", str(payload))
+            return {
+                "observations": [
+                    {
+                        "category": "决策方式",
+                        "subject": "结果导向",
+                        "observation": "希望小r直接交付最终结果，不中途打扰",
+                        "quote": "直接说最终结果，别老中途打扰我",
+                        "confidence": 0.92,
+                        "explicit": True,
+                    },
+                    {
+                        "category": "偏好",
+                        "subject": "编造项",
+                        "observation": "喜欢吃榴莲",
+                        "quote": "我最爱吃榴莲了",
+                        "confidence": 0.99,
+                        "explicit": True,
+                    },
+                ]
+            }
+
+        ext = self.store.extract_observations_from_turns(
+            conn, self.home, extract_fn=fake_extract, today="2026-12-12"
+        )
+        self.assertTrue(ext["ok"])
+        self.assertEqual(ext["recorded"], 1)
+        self.assertEqual(ext["rejected_ungrounded"], 1)
+        self.assertEqual(ext["last_turn_id"], 2)
+        # Cursor does not re-read old turns
+        ext2 = self.store.extract_observations_from_turns(
+            conn, self.home, extract_fn=lambda p: {"observations": []}, today="2026-12-12"
+        )
+        self.assertEqual(ext2["turns"], 0)
+
+    def test_truncated_long_subjects_are_idempotent_and_handle_prefix_collisions(self):
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.execute(
+            "CREATE TABLE memory_notes(id INTEGER PRIMARY KEY, rule TEXT, updated TEXT)"
+        )
+        rule_a = "ml-train 科研实验严防测试集泄漏红线：所有超参调整必须先在独立验证集完成并通过前置审查。"
+        rule_b = "ml-train 科研实验严防测试集泄密规约：禁止在公开仓库日志里暴露未脱敏路径与密钥。"
+        rule_c = "简称：回复尽量控制在三行以内。"
+        db.executemany(
+            "INSERT INTO memory_notes VALUES (?, ?, '2026-12-12')",
+            [(1, rule_a), (2, rule_b), (3, rule_c)],
+        )
+        self.assertEqual(self.store.migrate_from_sqlite(db, self.home)["migrated"], 3)
+
+        # Also test an explicit >24-char subject distinct from its observation.
+        long_explicit_subj = "关于微信端每日简报推送格式与篇幅长度的长期规范要求（务必遵守）"
+        self.store.record_observation(
+            self.home,
+            "wechat",
+            "早报控制在200字以内",
+            category="偏好",
+            confidence=0.95,
+            date_str="2026-12-12",
+            subject_key=long_explicit_subj,
+            explicit=True,
+        )
+
+        r1 = self.store.distill_observations(
+            self.home, today="2026-12-14", promote_explicit=True
+        )
+        self.assertEqual(len(r1["promoted"]), 4)
+        profile_v1 = self.profile.read_text(encoding="utf-8")
+        self.assertIn(rule_a, profile_v1)
+        self.assertIn(rule_b, profile_v1)
+        self.assertIn(rule_c, profile_v1)
+        self.assertIn("早报控制在200字以内", profile_v1)
+
+        # Re-running distillation on the next day must be a strict no-op (no fake delete/re-add).
+        r2 = self.store.distill_observations(
+            self.home, today="2026-12-15", promote_explicit=True
+        )
+        self.assertEqual(r2["promoted"], [])
+        self.assertEqual(r2["updated"], [])
+        self.assertEqual(self.profile.read_text(encoding="utf-8"), profile_v1)
+        self.assertFalse((self.person / "diffs/2026-12-15.md").exists())
+
+        # Retracting rule_a (which shares an 18-char truncated prefix with rule_b) must delete
+        # ONLY rule_a with an identifiable label in the diff, while keeping rule_b untouched.
+        db.execute("DELETE FROM memory_notes WHERE id = 1")
+        self.assertEqual(self.store.migrate_from_sqlite(db, self.home)["retracted"], 1)
+        r3 = self.store.distill_observations(
+            self.home, today="2026-12-16", promote_explicit=True
+        )
+        self.assertEqual(r3["promoted"], [])
+        self.assertEqual(r3["updated"], [])
+        profile_v3 = self.profile.read_text(encoding="utf-8")
+        self.assertNotIn(rule_a, profile_v3)
+        self.assertIn(rule_b, profile_v3)
+        diff_16 = (self.person / "diffs/2026-12-16.md").read_text(encoding="utf-8")
+        self.assertIn("删除 · 【ml-train科研实验严防测试集泄】当前独立证据不足", diff_16)
+        self.assertNotIn("新增 ·", diff_16)
+
+        # Replacing the claim under long_explicit_subj updates in place instead of delete+add.
+        self.store.record_observation(
+            self.home,
+            "wechat",
+            "早报控制在120字以内",
+            category="偏好",
+            confidence=0.95,
+            date_str="2026-12-17",
+            subject_key=long_explicit_subj,
+            explicit=True,
+        )
+        r4 = self.store.distill_observations(
+            self.home, today="2026-12-17", promote_explicit=True
+        )
+        self.assertEqual(r4["promoted"], [])
+        self.assertEqual(r4["updated"], ["早报控制在120字以内"])
+        diff_17 = (self.person / "diffs/2026-12-17.md").read_text(encoding="utf-8")
+        self.assertIn("替代 · 【关于微信端每日简报推送格式与篇幅长度】早报控制在120字以内", diff_17)
+        self.assertNotIn("当前独立证据不足", diff_17)
+
+
 
 class EvolveClientTests(IsolatedHome):
     def setUp(self):

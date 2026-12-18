@@ -200,20 +200,14 @@ def clean_tmp_and_orphans(dry=False):
 
     killed_orphans = 0
     # 仅在 agy-task 锁空闲时检查运行超 2h 的孤儿 agy 进程
-    agy_busy = False
-    if os.path.exists(AGY_LOCK):
-        try:
-            fd = os.open(AGY_LOCK, os.O_RDWR)
+    from contextlib import ExitStack
+    with ExitStack() as locks:
+        for suffix in ("", "-selftask", "-interactive", "-xiaor-bg"):
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                fcntl.flock(fd, fcntl.LOCK_UN)
+                guard = locks.enter_context(open(AGY_LOCK + suffix, "a"))
+                fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError:
-                agy_busy = True
-            finally:
-                os.close(fd)
-        except OSError:
-            pass
-    if not agy_busy:
+                return removed_tmp, killed_orphans
         try:
             out = subprocess.check_output(["ps", "-eo", "pid,etimes,uid,args"], text=True)
             for line in out.splitlines()[1:]:
@@ -305,7 +299,14 @@ def scan_stale_inventory():
     lines = []
     # 1) 各 worker 最近活跃天数
     for w in sorted(os.listdir(WORKERS_DIR)) if os.path.isdir(WORKERS_DIR) else ():
+        if not os.path.isfile(f"{WORKERS_DIR}/{w}/worker.env"):
+            continue
         b = f"{BOARD}/{w}.md"
+        if w == "evolver" and not os.path.exists(b):
+            rel = ROOT / "router/evolve/releases.jsonl"
+            age = round((now - os.path.getmtime(rel)) / 86400, 1) if rel.is_file() else 0.0
+            lines.append(f"worker evolver: 发布窗口按需运行（releases.jsonl 距今 {age} 天，不写 board/evolver.md 属正常）")
+            continue
         age = round((now - os.path.getmtime(b)) / 86400, 1) if os.path.exists(b) else -1
         lines.append(f"worker {w}: board 距今 {age} 天")
     # 2) ml-train 一次性角色文件数 & 悬挂 .started
@@ -407,8 +408,115 @@ def _recent_failure_counts(path):
     return counts
 
 
-def run_person_distill_and_evolve(dry=False):
-    """Deterministic nightly run, independent of the Gemini digest."""
+PERSON_EXTRACT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "observations": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "category": {"type": "string", "enum": ["身份", "作息", "工作习惯", "决策方式", "表达习惯", "偏好", "情绪信号", "雷区"]},
+                    "subject": {"type": "string"},
+                    "observation": {"type": "string"},
+                    "quote": {"type": "string"},
+                    "confidence": {"type": "number"},
+                    "explicit": {"type": "boolean"},
+                },
+                "required": ["category", "subject", "observation", "quote", "confidence", "explicit"],
+            },
+        }
+    },
+    "required": ["observations"],
+}
+
+PERSON_MERGE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "merges": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "category": {"type": "string"},
+                    "from_subject": {"type": "string"},
+                    "to_subject": {"type": "string"},
+                },
+                "required": ["category", "from_subject", "to_subject"],
+            },
+        }
+    },
+    "required": ["merges"],
+}
+
+
+def _call_agy_json(name, prompt, schema, *, tier="fast", timeout=180, lane="xiaor-bg", lock_wait=600):
+    if not os.path.isfile(AGY_TASK) or not os.access(AGY_TASK, os.X_OK):
+        return None
+    with tempfile.TemporaryDirectory(prefix=f"{name}-") as td:
+        sp = f"{td}/schema.json"
+        json.dump(schema, open(sp, "w", encoding="utf-8"), ensure_ascii=False)
+        p = subprocess.run(
+            [AGY_TASK, "--name", name, "--lane", lane, "--tier", tier, "--no-tools",
+             "--cwd", td, "--schema", sp, "--lock-wait", str(lock_wait), "--timeout", str(timeout)],
+            input=prompt, capture_output=True, text=True,
+        )
+        try:
+            res = json.loads((p.stdout or "").strip().splitlines()[-1])
+        except Exception:
+            return None
+        if res.get("ok"):
+            return res.get("data")
+    return None
+
+
+def _llm_extract_turns(payload):
+    prompt = (
+        "你是个人助手的夜间用户画像提炼员。请阅读下面用户（role=user）与小r 的近期对话，提炼关于用户本人的稳定特征、明确偏好、称谓要求、工作习惯、决策方式、作息或雷区。\n"
+        "严格要求：\n"
+        "1. 严禁编造或过度脑补！每条观察必须提供 `quote`，且 `quote` 必须是某条 `role=user` 消息中的连续原话片段（≥6 字，原样摘录，不要改写）。\n"
+        "2. `subject` 用 2–12 字的简短规范标签，优先复用 `existing_subjects` 中已有的标签避免碎片化。\n"
+        "3. 只有用户明确口头确立的长期规矩/自述事实（如改称谓、立红线、明确偏好）才标 `explicit=true` 且 `confidence>=0.9`；侧面观察/一次性任务细节标 `explicit=false`（纯一次性任务事务不要提取）。\n"
+        "4. 无值得沉淀的长期特征时返回 `{\"observations\": []}`，最多返回 8 条。\n\n"
+        + json.dumps(payload, ensure_ascii=False)
+    )
+    return _call_agy_json("dream-person-extract", prompt, PERSON_EXTRACT_SCHEMA, tier="fast", timeout=180)
+
+
+def _llm_merge_subjects(payload):
+    prompt = (
+        "下面是用户画像观察库里现有的 (category, subject, observation) 主题清单。"
+        "请找出其中语义完全指向同一习惯或偏好、但 subject 写法不一致的条目（例如「称谓偏好」与整句「对用户的称谓从主人改为老大」），"
+        "将其归并到一个简短规范的 `to_subject`（2–12 字）。\n"
+        "规则：同 category 下才可合并；不确定的宁可不合并；返回 JSON `{merges: [{category, from_subject, to_subject}]}`。\n\n"
+        + json.dumps(payload, ensure_ascii=False)
+    )
+    return _call_agy_json("dream-person-merge", prompt, PERSON_MERGE_SCHEMA, tier="fast", timeout=120)
+
+
+def run_memory_dream(dry=False, use_llm=True):
+    """Long-term memory dreaming (Light/REM/Deep + weekly eval); independent of the person profile."""
+    if dry:
+        return True, "- 长期记忆做梦：预演跳过"
+    try:
+        import memory_dream
+        s = memory_dream.run(use_llm=use_llm)
+        d, lt = s["deep"], s["light"]
+        line = (f"- 长期记忆做梦（{d['mode']}）：笔记要点 {lt['bullets']}，新候选 {lt['new']}，"
+                f"过闸门 {d['passed']}，{'拟写入' if '影子' in d['mode'] else '写入'} {len(d['applied'])}，替代 {len(d['replaced'])}"
+                + (f"；{d['error']}" if d.get("error") else ""))
+        ev = s.get("eval") or {}
+        if ev.get("ran"):
+            line += f"\n- 记忆周评估：当前 {ev['current']}，最佳 {ev['best']}"
+        print(f"[dream-nightly] {line}")
+        return True, line
+    except Exception as exc:
+        print(f"[dream-nightly] 长期记忆做梦失败：{exc}", file=sys.stderr)
+        return False, f"- 长期记忆做梦失败：{type(exc).__name__}: {str(exc)[:160]}"
+
+
+def run_person_distill_and_evolve(dry=False, use_llm=True):
+    """Nightly person distillation (SQLite + baseline seed + chat mining) & failure review."""
     lines = []
     ok = True
     try:
@@ -426,7 +534,36 @@ def run_person_distill_and_evolve(dry=False):
                 except Exception as exc:
                     ok = False
                     lines.append(f"偏好迁移失败：{exc}")
-            result = person_store.distill_observations(ROOT)
+            # Idempotent baseline seed from synced user-profile.md if present
+            for cand in (
+                ROOT / "router/memory/user-profile.md",
+                ROOT / "router/ctx/claude/projects/-data-agents-router/memory/user-profile.md",
+                Path.home() / ".ai-memory/user-profile.md",
+            ):
+                if cand.is_file():
+                    try:
+                        seeded = person_store.seed_from_user_profile(ROOT, cand)
+                        if seeded.get("seeded"):
+                            lines.append(f"基础画像导入 {seeded['seeded']} 条")
+                    except Exception as exc:
+                        lines.append(f"基础画像导入异常：{exc}")
+                    break
+            # Mine newly added owner conversations into grounded observations
+            if use_llm and ROUTER_DB.is_file() and os.path.isfile(AGY_TASK):
+                try:
+                    with closing(sqlite3.connect(ROUTER_DB.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+                        mined = person_store.extract_observations_from_turns(
+                            conn, ROOT, extract_fn=_llm_extract_turns
+                        )
+                    if mined.get("turns"):
+                        lines.append(
+                            f"对话回看 {mined['turns']} 轮，新记观察 {mined.get('recorded', 0)} 条"
+                            + (f"（丢弃无出处 {mined['rejected_ungrounded']} 条）" if mined.get("rejected_ungrounded") else "")
+                        )
+                except Exception as exc:
+                    lines.append(f"对话回看降级跳过：{exc}")
+            merge_cb = _llm_merge_subjects if (use_llm and os.path.isfile(AGY_TASK)) else None
+            result = person_store.distill_observations(ROOT, promote_explicit=True, merge_fn=merge_cb)
             lines.append(f"画像新增 {len(result['promoted'])} 条，更新 {len(result['updated'])} 条，"
                          f"证据不足 {result['skipped_insufficient']} 项，否决过滤 {result['skipped_vetoed']} 条")
     except Exception as exc:
@@ -532,10 +669,15 @@ def main():
     modes.add_argument("--only-housekeep", action="store_true", help="只执行确定性安全清理，不调 Gemini")
     modes.add_argument("--only-evolve", action="store_true", help="只执行画像蒸馏和失败复盘")
     modes.add_argument("--skip-evolve", action="store_true", help="跳过画像蒸馏和失败复盘")
+    modes.add_argument("--only-memory", action="store_true", help="只执行长期记忆做梦（Light/REM/Deep + 周评估）")
     ap.add_argument("--no-archive", action="store_true")
+    ap.add_argument("--no-llm", action="store_true", help="跳过画像对话回看与主题归并的模型调用")
     a = ap.parse_args()
+    if a.only_memory:
+        ok, _ = run_memory_dream(dry=a.dry, use_llm=not a.no_llm)
+        return 0 if ok else 1
     if a.only_evolve:
-        ok, _ = run_person_distill_and_evolve(dry=a.dry)
+        ok, _ = run_person_distill_and_evolve(dry=a.dry, use_llm=not a.no_llm)
         return 0 if ok else 1
 
     arch_actions = [] if a.no_archive else archive_boards(dry=a.dry)
@@ -550,7 +692,9 @@ def main():
 
     evolve_summary = ""
     if not a.skip_evolve:
-        _, evolve_summary = run_person_distill_and_evolve(dry=a.dry)
+        _, memory_summary = run_memory_dream(dry=a.dry, use_llm=not a.no_llm)
+        _, evolve_summary = run_person_distill_and_evolve(dry=a.dry, use_llm=not a.no_llm)
+        evolve_summary = (memory_summary + "\n" + evolve_summary).strip()
     snap = collect_snapshot(hk)
     prompt = (
         "你是全集群的夜间记忆归并员 + 过时资产只读巡检员（Gemini，Always-on Dreaming & Housekeeping）。\n"
@@ -564,8 +708,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="dream-") as td:
         sp = f"{td}/schema.json"
         json.dump(SCHEMA, open(sp, "w"), ensure_ascii=False)
-        p = subprocess.run([AGY_TASK, "--name", "dream-nightly", "--tier", "deep", "--no-tools",
-                            "--cwd", td, "--schema", sp, "--timeout", "600"],
+        p = subprocess.run([AGY_TASK, "--name", "dream-nightly", "--lane", "xiaor-bg", "--tier", "deep", "--no-tools",
+                            "--cwd", td, "--schema", sp, "--lock-wait", "600", "--timeout", "600"],
                            input=prompt, capture_output=True, text=True)
         try:
             res = json.loads(p.stdout.strip().splitlines()[-1])

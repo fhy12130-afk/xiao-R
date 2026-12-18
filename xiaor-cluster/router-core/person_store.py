@@ -18,7 +18,8 @@ import xiaor_config as xc
 
 DIMENSIONS = ["身份", "作息", "工作习惯", "决策方式", "表达习惯", "偏好", "情绪信号", "雷区"]
 _SENSOR = ("sensor", "device", "activitywatch", "health", "camera", "audio", "screen")
-_OWNER_SOURCES = {"wechat", "terminal", "mac", "workbench", "interview", "mail", "sqlite_preferences"}
+_OWNER_SOURCES = {"wechat", "terminal", "mac", "workbench", "interview", "mail", "sqlite_preferences", "seed_profile"}
+_EXPLICIT_SOURCES = {"sqlite_preferences", "seed_profile"}
 _DEGREE = r"(?:非常|十分|特别|比较|相当|尤其|更加|有些|有点|更|很|最|太|怎么|大)"
 _PREFERENCE = re.compile(
     rf"(?:我)?{_DEGREE}{{0,2}}(?:(?P<neg>并不|并非|不是|从不|不再|不){_DEGREE}{{0,2}})?"
@@ -197,7 +198,8 @@ def _append(directory, row):
 
 
 def record_observation(home, source, observation, *, category="偏好", confidence=0.7,
-                       date_str=None, subject_key="", respect_blind=True, event_id="", source_text="") -> dict:
+                       date_str=None, subject_key="", respect_blind=True, event_id="", source_text="",
+                       explicit=False) -> dict:
     source = _source(source)
     if not source:
         return {"ok": False, "skipped": "unknown_source"}
@@ -208,6 +210,8 @@ def record_observation(home, source, observation, *, category="偏好", confiden
                            event_id.strip())
     except (ValueError, TypeError) as exc:
         return {"ok": False, "error": str(exc)}
+    if explicit:
+        row["explicit"] = True
     if source_text:
         # Keep a fingerprint of the actual message, not another copy of its private text.
         row["input_hash"] = hashlib.sha256(_line(source_text).encode("utf-8")).hexdigest()
@@ -317,16 +321,69 @@ def _rows(directory):
             continue
 
 
-def _eligible(home, directory, minimum):
+def _is_explicit_row(row):
+    source = _source(row.get("source", ""))
+    if source in _EXPLICIT_SOURCES:
+        return True
+    try:
+        conf = float(row.get("confidence", 0))
+    except (TypeError, ValueError):
+        conf = 0.0
+    return bool(row.get("explicit")) and conf >= 0.85
+
+
+def _merge_map(merge_fn, rows, vetoes):
+    """Optional LLM subject consolidation over existing on-disk observations only."""
+    if not merge_fn:
+        return {}
+    samples = {}
+    for row in rows:
+        source = _source(row["source"])
+        if not source:
+            continue
+        subj_key = _subject(row["subject"])
+        if _matches(vetoes, row["observation"]) or _matches(vetoes, subj_key):
+            continue
+        topic = (row["category"], subj_key)
+        if topic not in samples:
+            samples[topic] = {"category": row["category"], "subject": row["subject"], "observation": row["observation"]}
+    if len(samples) < 2:
+        return {}
+    from memory_index import redact
+    payload = {
+        "topics": [{k: redact(v) for k, v in sample.items()} for sample in samples.values()],
+        "instruction": "将表达完全同一习惯/偏好的同义 subject 归并到同一个简短规范 subject，返回 merges 数组 [{category, from_subject, to_subject}]；不确定的不要合并。",
+    }
+    try:
+        res = merge_fn(payload)
+    except Exception:
+        return {}
+    if not isinstance(res, dict) or not isinstance(res.get("merges"), list):
+        return {}
+    mapping = {}
+    for item in res["merges"]:
+        if not isinstance(item, dict):
+            continue
+        cat = item.get("category")
+        src = _line(item.get("from_subject", ""))
+        dst = _line(item.get("to_subject", "")).replace("【", "(").replace("】", ")")
+        if cat in DIMENSIONS and _key(src) and _key(dst) and len(dst) <= 48:
+            mapping[(cat, _subject(src))] = dst
+    return mapping
+
+
+def _eligible(home, directory, minimum, *, promote_explicit=False, subject_merges=None):
     groups = defaultdict(lambda: defaultdict(list))
     vetoes = _veto_keys(home)
     rejected = 0
     seen = set()
+    merges = subject_merges or {}
     for row in _rows(directory):
         source = _source(row["source"])
         if not source:
             continue
-        subject = _subject(row["subject"])
+        raw_subject = row["subject"]
+        subject = _subject(raw_subject)
         if _matches(vetoes, row["observation"]) or _matches(vetoes, subject):
             rejected += 1
             continue
@@ -334,10 +391,20 @@ def _eligible(home, directory, minimum):
         if not seen.isdisjoint(keys):
             continue
         seen.update(keys)
+        canonical_display = merges.get((row["category"], subject), raw_subject)
+        merged_subject = _subject(canonical_display)
+        if _matches(vetoes, merged_subject):
+            rejected += 1
+            continue
         # A shared subject may have contradictory observations. Each distinct claim
         # has to qualify on its own before it can replace the previous one.
-        topic = row["category"], subject
-        groups[topic][_claim_key(row["observation"])].append(dict(row, subject=subject, source=source))
+        topic = row["category"], merged_subject
+        claim_bucket = _claim_key(row["observation"])
+        # When subject_merges collapsed explicit/implicit phrasing on the same topic,
+        # group identical polarity/explicit statements by merged topic unless contradictory.
+        groups[topic][claim_bucket].append(
+            dict(row, subject=canonical_display, subject_key=merged_subject, source=source)
+        )
     eligible = {}
     insufficient = 0
     for topic, variants in groups.items():
@@ -345,7 +412,8 @@ def _eligible(home, directory, minimum):
         supported_claims = set()
         for claim, rows in variants.items():
             independent = {(r["date"], _line(r["source"]).casefold()) for r in rows}
-            if len(independent) < minimum:
+            required = 1 if (promote_explicit and any(_is_explicit_row(r) for r in rows)) else minimum
+            if len(independent) < required:
                 insufficient += 1
                 continue
             supported_claims.add(claim)
@@ -354,7 +422,7 @@ def _eligible(home, directory, minimum):
                          for r in ordered}
             # A single recurrence of a superseded claim cannot outweigh a newer
             # pattern supported by a full fresh set of independent observations.
-            rank = sorted(last_seen.values())[-minimum]
+            rank = sorted(last_seen.values())[-required]
             candidates.append((rank, ordered, len(independent)))
         if candidates:
             _, rows, count = max(candidates, key=lambda item: item[0])
@@ -378,11 +446,68 @@ def _refinements(llm_fn, eligible):
             for entry in result["entries"] if isinstance(entry, dict) and isinstance(entry.get("category"), str)}
 
 
+def _short_subject(subject, text=""):
+    short_subj = _line(subject)
+    if len(short_subj) > 24 or (text and _key(short_subj) == _key(text)):
+        m_colon = re.match(r"^([^：:；;，,。]{2,20})[：:；;，,。]", short_subj)
+        short_subj = m_colon.group(1).strip() if m_colon else short_subj[:18].rstrip("，,、：:；; ")
+    return short_subj
+
+
 def _apply_profile(home, directory, eligible, choices, day):
     path = directory / "profile.md"
     original = _read(path)
     lines = (original or "# 主人稳定画像\n").splitlines()
     vetoes = _veto_keys(home)
+    topic_entries = []
+    short_key_counts = defaultdict(int)
+    for topic, (rows, count, supported_claims) in eligible.items():
+        category, subject_key = topic
+        row = rows[-1]
+        subject = _line(row["subject"])
+        choice = choices.get(topic)
+        text = choice if choice in {r["observation"] for r in rows} else _line(row["observation"])
+        if _matches(vetoes, text):
+            continue
+        short_subj = _short_subject(subject, text)
+        short_key = _subject(short_subj) if short_subj else ""
+        all_claims = supported_claims | {_claim_key(r["observation"]) for r in rows}
+        topic_entries.append({
+            "category": category,
+            "subject_key": subject_key,
+            "short_subj": short_subj,
+            "short_key": short_key,
+            "row": row,
+            "count": count,
+            "supported_claims": supported_claims,
+            "all_claims": all_claims,
+            "text": text,
+        })
+        if short_key:
+            short_key_counts[(category, short_key)] += 1
+
+    def _matches_topic(section_name, line_text, entry):
+        if section_name != entry["category"] or not _BULLET.match(line_text):
+            return False
+        item = _PROFILE_ITEM.match(line_text)
+        claim_text = _claim(line_text)
+        claim_subj = _subject(claim_text)
+        subject_key = entry["subject_key"]
+        if item:
+            item_key = _subject(item[1])
+            if item_key == subject_key:
+                return True
+            short_key = entry["short_key"]
+            if short_key and short_key != subject_key and item_key == short_key:
+                if claim_subj == subject_key or _claim_key(claim_text) in entry["all_claims"]:
+                    return True
+                if short_key_counts[(section_name, short_key)] == 1:
+                    # Do not absorb a retracted self-subject sentence that only shared a truncated prefix.
+                    if not (claim_subj.startswith(short_key) and claim_subj != subject_key):
+                        return True
+            return False
+        return claim_subj == subject_key
+
     kept, changes = [], []
     section = ""
     for line in lines:
@@ -396,35 +521,28 @@ def _apply_profile(home, directory, eligible, choices, day):
             if clean != line:
                 changes.append("修改 · 清理已否决的历史标注")
                 line = clean
-            item = _PROFILE_ITEM.match(line)
-            subject = _subject(item[1] if item else _claim(line))
-            if _EVIDENCE.search(line) and (section, subject) not in eligible:
-                changes.append("删除 · 当前独立证据不足")
+            if _EVIDENCE.search(line) and not any(_matches_topic(section, line, entry) for entry in topic_entries):
+                item = _PROFILE_ITEM.match(line)
+                label = _line(item[1]) if item else _short_subject(_claim(line))
+                changes.append(f"删除 · 【{label}】当前独立证据不足" if label else "删除 · 当前独立证据不足")
                 continue
         kept.append(line)
     lines = kept
     promoted, updated = [], []
-    for topic, (rows, count, supported_claims) in eligible.items():
-        category, subject_key = topic
-        row = rows[-1]
-        subject = _line(row["subject"])
-        choice = choices.get(topic)
-        text = choice if choice in {r["observation"] for r in rows} else _line(row["observation"])
-        if _matches(vetoes, text):
-            continue
+    for entry in topic_entries:
+        category = entry["category"]
+        row = entry["row"]
+        count = entry["count"]
+        supported_claims = entry["supported_claims"]
+        text = entry["text"]
+        short_subj = entry["short_subj"]
         heading = "## " + category
         if heading not in lines:
             lines.extend(["", heading])
         start = lines.index(heading) + 1
         end = next((i for i in range(start, len(lines)) if lines[i].startswith("#")), len(lines))
-        matches = []
-        for i in range(start, end):
-            item = _PROFILE_ITEM.match(lines[i])
-            legacy_subject = _subject(_claim(lines[i]))
-            if ((item and _subject(item[1]) == subject_key) or
-                    (not item and _BULLET.match(lines[i]) and legacy_subject == subject_key)):
-                matches.append(i)
-        prefix = f"- 【{subject}】{text}"
+        matches = [i for i in range(start, end) if _matches_topic(category, lines[i], entry)]
+        prefix = f"- 【{short_subj}】{text}" if short_subj and _key(short_subj) != _key(text) else f"- {text}"
         evidence = f" [证据{count}次 · 最近{row['date']}]"
         if matches:
             index = matches[0]
@@ -451,21 +569,186 @@ def _apply_profile(home, directory, eligible, choices, day):
     return promoted, updated, _write_diff(directory, day, changes)
 
 
-def distill_observations(home, *, llm_fn=None, min_evidence=3, today=None) -> dict:
+def distill_observations(home, *, llm_fn=None, min_evidence=3, today=None,
+                         promote_explicit=False, merge_fn=None) -> dict:
     directory = _person(home)
     day = _day(today or _now())
     minimum = max(3, int(min_evidence))
+    subject_merges = {}
+    if merge_fn:
+        with _locked(directory):
+            vetoes = _veto_keys(home)
+            snapshot = list(_rows(directory))
+        subject_merges = _merge_map(merge_fn, snapshot, vetoes)
     choices = {}
     if llm_fn:
         with _locked(directory):
-            eligible, _, _ = _eligible(home, directory, minimum)
+            eligible, _, _ = _eligible(home, directory, minimum,
+                                       promote_explicit=promote_explicit,
+                                       subject_merges=subject_merges)
         choices = _refinements(llm_fn, eligible)
     # Vetoes and observations may have changed while the optional model was running.
     with _locked(directory):
-        eligible, insufficient, rejected = _eligible(home, directory, minimum)
+        if merge_fn and (snapshot != list(_rows(directory)) or vetoes != _veto_keys(home)):
+            subject_merges = {}
+        eligible, insufficient, rejected = _eligible(home, directory, minimum,
+                                                     promote_explicit=promote_explicit,
+                                                     subject_merges=subject_merges)
         promoted, updated, diff = _apply_profile(home, directory, eligible, choices, day)
     return {"ok": True, "promoted": promoted, "updated": updated, "skipped_insufficient": insufficient,
             "skipped_vetoed": rejected, "diff_path": diff}
+
+
+_SECTION_TO_DIM = (
+    (("基本", "身份"), "身份"),
+    (("作息", "时间"), "作息"),
+    (("科研", "工作", "工程", "背景", "笔记", "主线", "副线"), "工作习惯"),
+    (("决策",), "决策方式"),
+    (("表达", "沟通", "写作"), "表达习惯"),
+    (("雷区", "红线", "底线", "严谨"), "雷区"),
+    (("情绪",), "情绪信号"),
+)
+
+
+def _infer_seed_dim(heading, text):
+    for keys, dim in _SECTION_TO_DIM:
+        if any(k in text for k in keys) and dim == "雷区":
+            return dim
+    for keys, dim in _SECTION_TO_DIM:
+        if any(k in heading for k in keys):
+            return dim
+    return "偏好"
+
+
+def seed_from_user_profile(home, profile_md_path, *, default_date=None) -> dict:
+    """Idempotently seed baseline observations from an owner-maintained user-profile.md."""
+    src = Path(profile_md_path)
+    if not src.is_file():
+        return {"ok": True, "seeded": 0, "skipped": 0}
+    text = src.read_text(encoding="utf-8", errors="replace")
+    # Strip optional YAML frontmatter
+    lines = text.splitlines()
+    if lines and lines[0].strip() == "---":
+        try:
+            end = next(i for i in range(1, len(lines)) if lines[i].strip() == "---")
+            lines = lines[end + 1:]
+        except StopIteration:
+            pass
+    heading = ""
+    fallback_day = _day(default_date or _now())
+    seeded = skipped = 0
+    for raw in lines:
+        s = raw.strip()
+        if s.startswith("## "):
+            heading = s[3:].strip()
+            continue
+        if not _BULLET.match(s):
+            continue
+        body = _BULLET.sub("", s).strip()
+        m_date = re.match(r"^(\d{4}-\d{2}-\d{2})\s+(.+)$", body)
+        entry_day = m_date.group(1) if m_date else fallback_day
+        entry = (m_date.group(2) if m_date else body).strip()
+        entry = entry.replace("**", "")
+        if not _key(entry):
+            continue
+        # Extract concise subject before first Chinese/English colon when present
+        m_subj = re.match(r"^([^：:]{2,26})[：:]\s*(.+)$", entry)
+        subj = m_subj.group(1).strip() if m_subj else entry[:24]
+        dim = _infer_seed_dim(heading, entry)
+        digest = hashlib.sha256(f"{dim}|{entry}".encode("utf-8")).hexdigest()[:16]
+        res = record_observation(
+            home, "seed_profile", entry,
+            category=dim, confidence=0.95, date_str=entry_day,
+            subject_key=subj, respect_blind=False,
+            event_id=f"seed:{digest}", explicit=True,
+        )
+        if res.get("ok") and not res.get("skipped"):
+            seeded += 1
+        else:
+            skipped += 1
+    return {"ok": True, "seeded": seeded, "skipped": skipped}
+
+
+def _norm_quote(text):
+    return "".join(ch for ch in unicodedata.normalize("NFKC", text or "").casefold() if ch.isalnum())
+
+
+def extract_observations_from_turns(conn, home, *, extract_fn, max_turns=80, today=None) -> dict:
+    """Mine new owner chat turns for grounded observations, advancing cursor only on success."""
+    directory = _person(home)
+    cursor_path = directory / ".distill_cursor.json"
+    saved = json.loads(_read(cursor_path) or "{}")
+    last_id = int(saved.get("last_turn_id", 0) or 0)
+    if last_id == 0:
+        rows = list(reversed(conn.execute(
+            "select id, sid, role, text from turns where sid not like 'self-%' order by id desc limit ?",
+            (int(max_turns),),
+        ).fetchall()))
+    else:
+        rows = conn.execute(
+            "select id, sid, role, text from turns where id > ? and sid not like 'self-%' order by id asc limit ?",
+            (last_id, int(max_turns)),
+        ).fetchall()
+    if not rows:
+        return {"ok": True, "turns": 0, "recorded": 0, "rejected_ungrounded": 0, "last_turn_id": last_id}
+
+    max_id = rows[-1][0]
+    user_texts = [str(r[3] or "") for r in rows if r[2] == "user" and not str(r[3] or "").strip().startswith("/")]
+    if not user_texts:
+        _replace(cursor_path, json.dumps({"last_turn_id": max_id, "updated": _now().isoformat()}, ensure_ascii=False) + "\n")
+        return {"ok": True, "turns": len(rows), "recorded": 0, "rejected_ungrounded": 0, "last_turn_id": max_id}
+
+    from memory_index import redact
+    norm_corpus = "\n".join(_norm_quote(redact(t)) for t in user_texts)
+    existing_subjects = sorted({r["subject"] for r in _rows(directory)})[:80]
+    transcript = [
+        {"id": r[0], "role": r[2], "text": redact(str(r[3] or ""))[:1200]}
+        for r in rows
+        if not (r[2] == "user" and str(r[3] or "").strip().startswith("/"))
+    ]
+    payload = {
+        "existing_profile": redact(read_profile_for_prompt(home, max_chars=1800)),
+        "existing_subjects": [redact(s) for s in existing_subjects],
+        "turns": transcript,
+    }
+    res = extract_fn(payload)
+    if not isinstance(res, dict) or not isinstance(res.get("observations"), list):
+        return {"ok": False, "error": "extract_fn returned invalid payload", "turns": len(rows),
+                "recorded": 0, "rejected_ungrounded": 0, "last_turn_id": last_id}
+
+    day = _day(today or _now())
+    recorded = rejected_ungrounded = skipped = 0
+    for idx, item in enumerate(res["observations"][:12]):
+        if not isinstance(item, dict):
+            continue
+        cat = item.get("category")
+        subj = _line(item.get("subject", ""))[:40]
+        obs = _line(item.get("observation", ""))
+        quote = _line(item.get("quote", ""))
+        explicit = bool(item.get("explicit", False))
+        try:
+            conf = float(item.get("confidence", 0.8))
+        except (TypeError, ValueError):
+            conf = 0.8
+        nq = _norm_quote(quote)
+        if cat not in DIMENSIONS or not subj or not obs or len(nq) < 4 or nq not in norm_corpus:
+            rejected_ungrounded += 1
+            continue
+        out = record_observation(
+            home, "wechat", obs,
+            category=cat, confidence=min(1.0, max(0.0, conf)), date_str=day,
+            subject_key=subj, respect_blind=False,
+            event_id=f"dream-turn:{max_id}:{idx}", source_text=quote,
+            explicit=explicit,
+        )
+        if out.get("ok") and not out.get("skipped"):
+            recorded += 1
+        else:
+            skipped += 1
+
+    _replace(cursor_path, json.dumps({"last_turn_id": max_id, "updated": _now().isoformat()}, ensure_ascii=False) + "\n")
+    return {"ok": True, "turns": len(rows), "recorded": recorded, "skipped": skipped,
+            "rejected_ungrounded": rejected_ungrounded, "last_turn_id": max_id}
 
 
 def _sqlite_day(stamp):

@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""Run Mac local Codex CLI (via codex-delegate) over SSH when the owner's Mac is online.
+
+Usage:
+  mac-codex status
+  mac-codex doctor
+  mac-codex write -C /path/on/mac --label <tag> --prompt "..." [--worktree] [--stream]
+  mac-codex review -C /path/on/mac --uncommitted [--prompt "..."]
+  mac-codex ask -C /path/on/mac --label <tag> --prompt "..."
+  mac-codex resume --from-run /path/to/run --prompt "..."
+
+Prompt text may also be piped via stdin when `--prompt` / `--brief` is omitted.
+Exits with code 75 (EX_TEMPFAIL) when the Mac host is offline/asleep.
+"""
+
+from __future__ import annotations
+
+import inspect
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+
+MAC_HOST = os.environ.get("XIAOR_MAC_HOST", "fhy-mac")
+MAC_DELEGATE = os.environ.get(
+    "XIAOR_MAC_CODEX_DELEGATE",
+    "$HOME/.gemini/config/skills/codex-delegate/scripts/codex_delegate.py",
+)
+SSH_TIMEOUT = os.environ.get("XIAOR_MAC_SSH_TIMEOUT", "6")
+FORBIDDEN_WRITE_SUBSTRS = (
+    "Obsidian Vault",
+    "/.ssh",
+    "/.gemini/antigravity-cli",
+    "/.ai-memory",
+)
+
+
+def _ssh_base() -> list[str]:
+    return [
+        "ssh",
+        "-o", "BatchMode=yes",
+        "-o", f"ConnectTimeout={SSH_TIMEOUT}",
+        "-o", "ServerAliveInterval=30",
+        "-o", "ServerAliveCountMax=4",
+        MAC_HOST,
+    ]
+
+
+def check_online() -> tuple[bool, str]:
+    try:
+        p = subprocess.run(
+            [*_ssh_base(), "true"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=int(SSH_TIMEOUT) + 4,
+        )
+        if p.returncode == 0:
+            return True, ""
+        return False, (p.stderr or p.stdout or f"ssh exit {p.returncode}").strip()
+    except subprocess.TimeoutExpired:
+        return False, "SSH probe timed out"
+    except OSError as exc:
+        return False, str(exc)
+
+
+def remote_main():
+    """Runs on the Mac, using the installed delegate's own parser and path semantics."""
+    import runpy
+
+    script = os.path.expanduser(os.path.expandvars(sys.argv[1]))
+    delegate = runpy.run_path(script)
+    args = delegate["build_parser"]().parse_args(json.load(sys.stdin))
+    if args.subcommand in {"write", "resume"}:
+        home = Path.home()
+        protected = [home / "Documents/Obsidian Vault", home / ".ssh",
+                     home / ".gemini/antigravity-cli", home / ".ai-memory"]
+        meta = {}
+        if getattr(args, "from_run", None):
+            meta = json.loads((Path(args.from_run).expanduser().resolve() / "meta.json").read_text())
+        args.cwd = str(Path(args.cwd or meta.get("cwd") or ".").expanduser().resolve())
+        args.sandbox = args.sandbox or meta.get("sandbox") or ("read-only" if meta and meta.get("mode") != "write" else "workspace-write")
+        if args.codex_bin or args.sandbox not in ("workspace-write", "read-only"):
+            raise SystemExit("不支持自定义执行器或无沙箱写入")
+        if getattr(args, "add_dir", None):
+            args.add_dir = [str(Path(d).expanduser().resolve()) for d in args.add_dir]
+        roots = [args.cwd, *(getattr(args, "add_dir", None) or [])]
+        if args.out_dir:
+            roots.append(args.out_dir)
+        protected = [Path(str(p.resolve()).casefold()) for p in protected]
+        for root in roots:
+            actual = Path(str(Path(root).expanduser().resolve()).casefold())
+            if ("obsidian vault" in {part.casefold() for part in actual.parts} or
+                    any(actual == p or actual in p.parents or p in actual.parents for p in protected)):
+                raise SystemExit("写目录覆盖受保护路径")
+    os.environ["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + str(Path.home() / ".local/bin") + ":" + os.environ["PATH"]
+    return args.func(args)
+
+
+def main(argv: list[str]) -> int:
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+
+    cmd = argv[0]
+    online, err = check_online()
+    if not online:
+        msg = {
+            "ok": False,
+            "offline": True,
+            "host": MAC_HOST,
+            "reason": f"{MAC_HOST} 当前关机或离线（{err}），请改在本机处理或待 Mac 开机后再试。",
+        }
+        print(json.dumps(msg, ensure_ascii=False), file=sys.stderr)
+        return 75
+
+    if cmd == "status":
+        argv = ["doctor"]
+
+    # Early feedback for explicit protected paths; remote_main checks the effective roots.
+    if cmd in ("write", "resume"):
+        for flag, value in zip(argv, argv[1:]):
+            if flag in ("-C", "--cwd", "--add-dir", "--out-dir", "-o") and any(
+                    bad in value for bad in FORBIDDEN_WRITE_SUBSTRS):
+                print(f"Refusing protected write path: {value}", file=sys.stderr)
+                return 2
+
+    # Support local --brief <file> on fhy-center by reading it locally and sending as --prompt
+    forwarded: list[str] = []
+    i = 0
+    has_prompt_or_brief = False
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--brief" and i + 1 < len(argv):
+            local_path = Path(argv[i + 1])
+            if local_path.is_file():
+                forwarded.extend(["--prompt", local_path.read_text(encoding="utf-8", errors="replace")])
+                has_prompt_or_brief = True
+            else:
+                forwarded.extend([tok, argv[i + 1]])
+                has_prompt_or_brief = True
+            i += 2
+            continue
+        if tok in ("--prompt", "-p") or tok.startswith("--prompt="):
+            has_prompt_or_brief = True
+        forwarded.append(tok)
+        i += 1
+
+    # If stdin is piped and no explicit --prompt/--brief was passed, pass stdin text as --prompt
+    if (
+        forwarded
+        and forwarded[0] in ("write", "review", "ask", "resume")
+        and not has_prompt_or_brief
+        and not sys.stdin.isatty()
+    ):
+        piped = sys.stdin.read()
+        if piped.strip():
+            forwarded.extend(["--prompt", piped])
+
+    bootstrap = ("import json,os,sys\nfrom pathlib import Path\n" + inspect.getsource(remote_main)
+                 + "\nsys.exit(remote_main())")
+    remote_cmd = f"python3 -c {shlex.quote(bootstrap)} {shlex.quote(MAC_DELEGATE)}"
+    proc = subprocess.run([*_ssh_base(), remote_cmd], input=json.dumps(forwarded), text=True)
+    return proc.returncode
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

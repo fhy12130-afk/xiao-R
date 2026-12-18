@@ -1,0 +1,10 @@
+[Unit]
+Description=Check Xiao3 idle timeout and GPU yield every 3 minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=3min
+Unit=fhy-xiao3-idle.service
+
+[Install]
+WantedBy=timers.target

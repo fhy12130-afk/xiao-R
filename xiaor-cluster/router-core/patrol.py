@@ -282,12 +282,32 @@ def collect_usage(cfg: dict, hours: float = 24.0) -> dict:
             codex_done = False
             codex_err = ""
             codex_tok = 0
+            agy_done = False
+            agy_err = ""
+            agy_tok = 0
+            saw_agy_event = False
+            saw_opencode_event = False
             ev_path = entry / "events.jsonl"
             if ev_path.is_file():
                 try:
                     for line in ev_path.open(encoding="utf-8", errors="replace"):
                         if '"type": "result"' in line or '"type":"result"' in line:
                             res = json.loads(line)
+                        elif '"event": "result"' in line or '"event":"result"' in line:
+                            obj = json.loads(line)
+                            saw_agy_event = True
+                            r = obj.get("result") or {}
+                            if isinstance(r, dict):
+                                agy_done = True
+                                u = r.get("usage") or {}
+                                agy_tok += (u.get("input_tokens") or 0) + (u.get("output_tokens") or 0)
+                                st = str(r.get("status") or "").upper()
+                                if st and st not in ("SUCCESS", "OK"):
+                                    agy_err = str(r.get("error") or r.get("response") or st)[:120]
+                        elif '"event":"step_update"' in line or '"event": "step_update"' in line:
+                            saw_agy_event = True
+                        elif '"type":"step_finish"' in line or '"type": "step_finish"' in line:
+                            saw_opencode_event = True
                         elif '"type":"turn.completed"' in line or '"type": "turn.completed"' in line:
                             obj = json.loads(line)
                             codex_done = True
@@ -301,6 +321,10 @@ def collect_usage(cfg: dict, hours: float = 24.0) -> dict:
                                 pass
                 except Exception:
                     pass
+            is_gemini = str(model).startswith("gemini-") or saw_agy_event
+            is_opencode = str(model).startswith("google-ai-plan/") or saw_opencode_event
+            if (entry / "cancelled").is_file():
+                continue
             if res:
                 cost[k] += res.get("total_cost_usd") or 0
                 u = res.get("usage") or {}
@@ -308,13 +332,20 @@ def collect_usage(cfg: dict, hours: float = 24.0) -> dict:
                 if res.get("is_error") or res.get("subtype") not in (None, "success"):
                     fail[k] += 1
                     err[k] = str(res.get("result"))[:120]
+            elif agy_done:
+                toks[k] += agy_tok
+                if agy_err:
+                    fail[k] += 1
+                    err[k] = agy_err
             elif codex_done:
                 toks[k] += codex_tok
             elif (entry / "exit").is_file():
                 code = (entry / "exit").read_text(errors="replace").strip()
-                if not (is_codex and code == "0" and not codex_err):
+                if code == "0" and (is_codex or is_gemini or is_opencode) and not codex_err and not agy_err:
+                    toks[k] += agy_tok or codex_tok
+                else:
                     fail[k] += 1
-                    err[k] = codex_err or (f"exit={code}" if is_codex else "进程中途退出")
+                    err[k] = agy_err or codex_err or (f"exit={code}" if code != "0" else "进程中途退出")
 
     agy_log = Path.home() / ".local/state/agy-task/usage.jsonl"
     gn = collections.Counter()
@@ -597,8 +628,10 @@ def _check_disks(cfg: dict) -> list[dict]:
 
 
 def _check_services(cfg: dict) -> list[dict]:
-    services = (cfg.get("patrol") or {}).get("checks", {}).get("services") or []
-    if not services or not shutil.which("systemctl"):
+    checks = (cfg.get("patrol") or {}).get("checks", {})
+    services = checks.get("services") or []
+    system_services = checks.get("system_services") or []
+    if (not services and not system_services) or not shutil.which("systemctl"):
         return []
     alerts = []
     for svc in services:
@@ -606,10 +639,71 @@ def _check_services(cfg: dict) -> list[dict]:
             p = subprocess.run(["systemctl", "--user", "is-active", str(svc)], capture_output=True, text=True, timeout=8)
             st = (p.stdout or p.stderr or "").strip() or f"rc={p.returncode}"
             if p.returncode != 0 or st != "active":
-                alerts.append({"service": str(svc), "state": st})
+                alerts.append({"service": str(svc), "state": st, "scope": "user"})
         except Exception as exc:
-            alerts.append({"service": str(svc), "state": f"err:{exc}"})
+            alerts.append({"service": str(svc), "state": f"err:{exc}", "scope": "user"})
+    for svc in system_services:
+        try:
+            p = subprocess.run(["systemctl", "is-active", str(svc)], capture_output=True, text=True, timeout=8)
+            st = (p.stdout or p.stderr or "").strip() or f"rc={p.returncode}"
+            if p.returncode != 0 or st != "active":
+                alerts.append({"service": f"sys:{svc}", "state": st, "scope": "system"})
+        except Exception as exc:
+            alerts.append({"service": f"sys:{svc}", "state": f"err:{exc}", "scope": "system"})
     return alerts
+
+
+def _check_backups(cfg: dict) -> list[dict]:
+    checks = (cfg.get("patrol") or {}).get("checks", {})
+    if checks.get("check_backups", True) is False:
+        return []
+    raw_path = str(checks.get("backup_status_path") or "/data/backups/status.json").strip()
+    if not raw_path:
+        return []
+    status_path = Path(os.path.expanduser(raw_path))
+    if not status_path.exists():
+        return []
+    try:
+        data = json.loads(status_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return [{"name": "status.json", "state": "corrupt", "age_h": 0.0, "msg": "非 JSON 对象"}]
+    except Exception as exc:
+        return [{"name": "status.json", "state": "corrupt", "age_h": 0.0, "msg": str(exc)[:120]}]
+
+    keys = checks.get("backup_keys") or ("ecs_pull", "bwg_pull", "snap_ssd", "snap_nas", "nas_mirror")
+    max_age_h = float(checks.get("backup_max_age_hours", 30))
+    now = time.time()
+    alerts: list[dict] = []
+    for key in keys:
+        item = data.get(key)
+        if not isinstance(item, dict):
+            continue
+        ts = float(item.get("ts") or 0)
+        age_h = round(max(0.0, (now - ts) / 3600.0), 1) if ts > 0 else 999.0
+        msg = str(item.get("msg") or "").strip()[:140]
+        if not item.get("ok"):
+            alerts.append({"name": str(key), "state": "failed", "age_h": age_h, "msg": msg or "failed"})
+        elif age_h > max_age_h:
+            alerts.append({"name": str(key), "state": "stale", "age_h": age_h, "msg": msg or f"超过 {max_age_h:g}h 未更新"})
+    return alerts
+
+
+def _check_world_state_freshness(cfg: dict) -> dict | None:
+    checks = (cfg.get("patrol") or {}).get("checks", {})
+    if checks.get("check_world_state", True) is False:
+        return None
+    board_dir = xc.resolve_path(cfg, "board_dir", "board")
+    ls_json = board_dir / "LIVE-STATE.json"
+    if not ls_json.is_file():
+        return None
+    max_age_min = float(checks.get("world_state_max_age_minutes", 15))
+    try:
+        age_min = (time.time() - ls_json.stat().st_mtime) / 60.0
+    except OSError as exc:
+        return {"service": "world-state-snapshot", "state": f"unreadable:{exc}", "scope": "user"}
+    if age_min > max_age_min:
+        return {"service": "world-state-snapshot", "state": f"stale({round(age_min)}m)", "scope": "user"}
+    return None
 
 
 def _heartbeat_issue(cfg: dict) -> str:
@@ -962,13 +1056,17 @@ def _run_zero_token_checks(cfg: dict) -> dict:
     stale_inbox = _find_stale_inbox(cfg)
     wechat_fail = _check_wechat_delivery(cfg)
     mem_sync = _check_mem_sync(cfg)
+    backup_alerts = _check_backups(cfg)
     disk_alerts = _check_disks(cfg)
     service_alerts = _check_services(cfg)
+    ws_issue = _check_world_state_freshness(cfg)
+    if ws_issue:
+        service_alerts.append(ws_issue)
     heartbeat_issue = _heartbeat_issue(cfg)
     if heartbeat_issue:
         service_alerts.append({"service": "router-heartbeat", "state": heartbeat_issue})
     try:
-        unread_alerts = evolve_client.unread_alert_count(xc.xiaor_home())
+        unread_alerts = evolve_client.unread_alert_count(xc.xiaor_home(), exclude_kinds=("wechat_window",))
     except (OSError, ValueError) as exc:
         unread_alerts = None
         service_alerts.append({"service": "evolve-alerts", "state": f"告警文件无法读取：{exc}"})
@@ -1002,6 +1100,9 @@ def _run_zero_token_checks(cfg: dict) -> dict:
         high_issues.append(f"oneshot:{x['worker']}:{x['role']}:{x['age_min']}m")
     for x in active_stale_inbox:
         high_issues.append(f"inbox:{x['worker']}:{x['file']}:{x['age_min']}m")
+    for x in backup_alerts:
+        detail = x.get("msg") if x.get("state") == "failed" else f"{x.get('age_h', 0)}h"
+        high_issues.append(f"backup:{x['name']}:{x['state']}:{detail}")
     for x in disk_alerts:
         high_issues.append(f"disk:{x['mount']}:{x['used_pct']}%")
     for x in service_alerts:
@@ -1031,6 +1132,7 @@ def _run_zero_token_checks(cfg: dict) -> dict:
         "stale_inbox": stale_inbox,
         "wechat_fail": wechat_fail,
         "mem_sync": mem_sync,
+        "backup_alerts": backup_alerts,
         "disk_alerts": disk_alerts,
         "service_alerts": service_alerts,
         "unread_evolve_alerts": unread_alerts,
@@ -1076,12 +1178,16 @@ def _auto_heal_deadlocks(cfg: dict, deadlocks: list[dict], dry: bool) -> tuple[l
 
 
 def _alert_signature(high_issues: list[str], decision_issues: list[str]) -> str:
-    norm = sorted(re.sub(r"\d+m$", "", s) for s in (high_issues + decision_issues))
+    def _norm(s: str) -> str:
+        s = re.sub(r"\(\d+(?:\.\d+)?[mh]\)", "", s)
+        s = re.sub(r":?\d+(?:\.\d+)?[mh%]$", "", s)
+        return s
+    norm = sorted(_norm(s) for s in (high_issues + decision_issues))
     return hashlib.sha256("|".join(norm).encode("utf-8")).hexdigest()[:16]
 
 
 def _call_agy(cfg: dict, name: str, tier: str, prompt: str, schema: dict, *,
-              lane: str = "batch", lock_wait: int = 120, fallback_interactive: bool = False) -> dict | None:
+              lane: str = "xiaor-bg", lock_wait: int = 300, fallback_interactive: bool = False) -> dict | None:
     bin_dir = xc.resolve_path(cfg, "bin_dir", "~/opt/bin")
     agy_task = bin_dir / "agy-task"
     if not agy_task.is_file():
@@ -1103,53 +1209,67 @@ def _call_agy(cfg: dict, name: str, tier: str, prompt: str, schema: dict, *,
             except Exception:
                 return None, "parse_error"
             if not res.get("ok") or not isinstance(res.get("data"), dict):
-                return None, str(res.get("status") or "error")
+                st = str(res.get("status") or "error")
+                err = str(res.get("error") or "")[:160]
+                print(f"[patrol-selfheal] lane={use_lane} status={st} err={err}", file=sys.stderr)
+                return None, st
             return res["data"], "ok"
 
     data, status = _run_once(lane, lock_wait)
-    if data is None and fallback_interactive and lane == "batch" and status == "busy":
+    if data is None and fallback_interactive and lane in ("batch", "xiaor-bg") and status == "busy":
         data, _ = _run_once("interactive", 30)
     return data
 
 
 def _call_agy_remediate(cfg: dict, prompt: str, schema: dict) -> dict | None:
-    """Invoke executable LLM on the interactive lane so it can diagnose and remediate even when batch .lock is jammed."""
+    """Invoke executable LLM (xiaor-bg primary, interactive fallback) so it can diagnose and remediate even when batch .lock is jammed."""
     bin_dir = xc.resolve_path(cfg, "bin_dir", "~/opt/bin")
     agy_task = bin_dir / "agy-task"
     if not agy_task.is_file():
         return None
     rem_cfg = (cfg.get("patrol") or {}).get("auto_remediate") or {}
     model = str(rem_cfg.get("model") or "gemini-4-neon-medium")
+    primary_lane = str(rem_cfg.get("lane") or "xiaor-bg").strip() or "xiaor-bg"
     timeout_s = int(rem_cfg.get("timeout_seconds", 300))
     tool_stall_s = int(rem_cfg.get("tool_stall_seconds", 120))
     exec_settings = xc.resolve_path(cfg, "exec_settings", "router/agy-router-settings.json")
     workspace = xc.resolve_path(cfg, "workspace", "router/workspace")
     workspace.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="xiaor-selfheal-") as td:
-        sp = Path(td) / "schema.json"
-        sp.write_text(json.dumps(schema, ensure_ascii=False), encoding="utf-8")
-        cmd = [
-            str(agy_task),
-            "--name", "xiaor-selfheal",
-            "--lane", "interactive",
-            "--model", model,
-            "--schema", str(sp),
-            "--lock-wait", "45",
-            "--timeout", str(timeout_s),
-            "--tool-stall", str(tool_stall_s),
-            "--cwd", str(workspace),
-            "--add-dir", str(xc.xiaor_home()),
-        ]
-        if exec_settings.is_file():
-            cmd += ["--exec-settings", str(exec_settings)]
-        p = subprocess.run(cmd, input=prompt, capture_output=True, text=True)
-        try:
-            res = json.loads(p.stdout.strip().splitlines()[-1])
-        except Exception:
-            return None
-        if not res.get("ok") or not isinstance(res.get("data"), dict):
-            return None
-        return res["data"]
+
+    def _run_lane(use_lane: str, lock_wait: int) -> tuple[dict | None, str]:
+        with tempfile.TemporaryDirectory(prefix="xiaor-selfheal-") as td:
+            sp = Path(td) / "schema.json"
+            sp.write_text(json.dumps(schema, ensure_ascii=False), encoding="utf-8")
+            cmd = [
+                str(agy_task),
+                "--name", "xiaor-selfheal",
+                "--lane", use_lane,
+                "--model", model,
+                "--schema", str(sp),
+                "--lock-wait", str(lock_wait),
+                "--timeout", str(timeout_s),
+                "--tool-stall", str(tool_stall_s),
+                "--cwd", str(workspace),
+                "--add-dir", str(xc.xiaor_home()),
+            ]
+            if exec_settings.is_file():
+                cmd += ["--exec-settings", str(exec_settings)]
+            p = subprocess.run(cmd, input=prompt, capture_output=True, text=True)
+            try:
+                res = json.loads(p.stdout.strip().splitlines()[-1])
+            except Exception:
+                return None, f"parse_error(rc={p.returncode})"
+            if not res.get("ok") or not isinstance(res.get("data"), dict):
+                st = str(res.get("status") or "error")
+                err = str(res.get("error") or "")[:160]
+                print(f"[patrol-selfheal] lane={use_lane} status={st} err={err}", file=sys.stderr)
+                return None, st
+            return res["data"], "ok"
+
+    data, status = _run_lane(primary_lane, 60 if primary_lane == "xiaor-bg" else 45)
+    if data is None and primary_lane == "xiaor-bg" and status == "busy":
+        data, _ = _run_lane("interactive", 45)
+    return data
 
 
 def _remediable_issues(checks: dict, heal_failed: list[str]) -> list[str]:
@@ -1165,9 +1285,22 @@ def _remediable_issues(checks: dict, heal_failed: list[str]) -> list[str]:
     for x in checks.get("stalled_oneshots") or ():
         if not x.get("paused"):
             items.append(f"oneshot:{x['worker']}:{x['role']}")
+    for x in checks.get("stale_inbox") or ():
+        if not x.get("paused"):
+            items.append(f"inbox:{x['worker']}:{x['file']}")
+    for x in checks.get("backup_alerts") or ():
+        items.append(f"backup:{x['name']}:{x['state']}")
+    for x in checks.get("disk_alerts") or ():
+        items.append(f"disk:{x['mount']}")
     for x in checks.get("service_alerts") or ():
         if x.get("service") not in ("evolve-alerts",):
-            items.append(f"service:{x['service']}:{x['state']}")
+            state_tag = re.sub(r"\(\d+(?:\.\d+)?[mh]\)", "", str(x.get("state") or ""))
+            items.append(f"service:{x['service']}:{state_tag}")
+    ms = checks.get("mem_sync") or {}
+    if not ms.get("conflicts") and ms.get("state") not in (None, "", "synced", "up_to_date", "skipped", "unknown"):
+        items.append(f"mem_sync:{ms.get('state')}")
+    for line in checks.get("recent_failures") or ():
+        items.append(f"failures:{str(line)[:60]}")
     if checks.get("heartbeat_stuck"):
         items.append("heartbeat:可能卡住")
     for x in heal_failed:
@@ -1177,7 +1310,7 @@ def _remediable_issues(checks: dict, heal_failed: list[str]) -> list[str]:
 
 def _run_auto_remediation(cfg: dict, state: dict, checks: dict, heal_failed: list[str],
                           now_ts: float, *, dry: bool, no_llm: bool, force: bool) -> dict | None:
-    """When operational stalls/deadlocks occur, invoke an executable LLM on the interactive lane to clean up and verify."""
+    """When operational anomalies occur, invoke an executable LLM (agy) to diagnose, repair safely, and verify."""
     rem_cfg = (cfg.get("patrol") or {}).get("auto_remediate") or {}
     if rem_cfg.get("enabled", True) is False or dry or no_llm:
         return None
@@ -1200,25 +1333,33 @@ def _run_auto_remediation(cfg: dict, state: dict, checks: dict, heal_failed: lis
     board_dir = xc.resolve_path(cfg, "board_dir", "board")
     logs_dir = xc.resolve_path(cfg, "logs_dir", "router/logs")
     bin_dir = xc.resolve_path(cfg, "bin_dir", "~/opt/bin")
+    ms = checks.get("mem_sync") or {}
+    ms_err = ms if (not ms.get("conflicts") and ms.get("state") not in (None, "", "synced", "up_to_date", "skipped", "unknown")) else None
     snapshot = {
         "agy_lock_jam": checks.get("agy_lock_jam"),
         "stalled_live_jobs": checks.get("stalled_live_jobs"),
         "failed_selftasks": checks.get("failed_selftasks"),
         "stalled_oneshots": [x for x in (checks.get("stalled_oneshots") or []) if not x.get("paused")],
-        "service_alerts": checks.get("service_alerts"),
+        "stale_inbox": [x for x in (checks.get("stale_inbox") or []) if not x.get("paused")],
+        "backup_alerts": checks.get("backup_alerts") or [],
+        "disk_alerts": checks.get("disk_alerts") or [],
+        "service_alerts": checks.get("service_alerts") or [],
+        "mem_sync_error": ms_err,
+        "recent_failures": checks.get("recent_failures") or [],
         "heartbeat_stuck": checks.get("heartbeat_stuck"),
         "heal_failed": heal_failed,
     }
     prompt = (
         f"{persona.strip()}\n\n"
-        "你是小r 的【后台自维护收拾 Agent】（可执行模式，独立运行在 interactive 通道，不会被堵死的 batch 锁阻塞）。\n"
-        "0-token 巡检刚才抓到以下运行异常，请你按规矩自主排查、安全收拾并复测验证：\n\n"
+        "你是小r 的【后台自维护收拾 Agent】（可执行模式，走独立锁道运行，不会被堵死的 batch 锁阻塞）。\n"
+        "0-token 巡检刚才抓到以下运行异常，请你按规矩自主排查、安全修复并复测验证：\n\n"
         "=== 允许自主执行的操作 ===\n"
-        f"1. 查进程与日志：检查卡死任务的 `{xc.resolve_path(cfg, 'jobs_dir', 'jobs')}/<job_id>/events.jsonl`、子进程命令行、`~/.local/state/agy-task/runs/` 和 `{logs_dir}/selfrun.log`，先确认是真的卡死而不是正常推理/正常算卡。\n"
-        f"2. 解除死锁/卡死任务：若某 `agentctl` 任务确认长期无输出或阻塞在无响应子进程（如网络/API 挂死）且堵住 `.lock`，执行 `{bin_dir}/agentctl cancel <job_id>`；若 cancel 后仍有同任务残留子进程，仅终止已核实属于该卡死任务的进程，随后清理对应 worker 已被证实无活进程占用的过期 `sched/*.lock`，再检查 `.lock` 是否恢复流转。\n"
-        "3. 重启挂掉的本机白名单 user systemd 服务（仅限 `xiaor.yaml` `patrol.checks.services` 列表内服务），并验证 `is-active` 恢复 `active`。\n"
-        "4. 记录根因与提案：若发现脚本/代码级缺陷导致重复卡死，在个人工作区 `notes/` 写简短诊断，并可在需要时记录修复建议（注意不要直接改系统核心目录）。\n"
-        "5. 收拾完必须跑一次复检命令确认问题已解除，诚实填写 JSON 结果（没修好必须 `resolved=false`）。\n\n"
+        f"1. 查进程与卡死任务：检查卡死任务的 `{xc.resolve_path(cfg, 'jobs_dir', 'jobs')}/<job_id>/events.jsonl`、子进程命令行、`~/.local/state/agy-task/runs/` 和 `{logs_dir}/selfrun.log`，先确认是真的卡死而不是正常推理/正常算卡。\n"
+        f"2. 解除死锁/卡死任务：若某 `agentctl` 任务确认长期无输出或阻塞在无响应子进程且堵住 `.lock`，执行 `{bin_dir}/agentctl cancel <job_id>`；清理对应 worker 已被证实无活进程占用的过期 `sched/*.lock`，再检查 `.lock` 是否恢复流转。\n"
+        f"3. 服务与状态总线修复：重启挂掉的本机白名单 user systemd 服务/timer（仅限 `xiaor.yaml` `patrol.checks.services` 列表内服务），并验证 `is-active` 恢复 `active`；若 `world-state-snapshot` 过期则执行 `{bin_dir}/world-state --fresh all` 并复验；若异常属于需 root 权限的系统级服务（`sys:*`），请查清根因并给出明确一键修复命令，设 `resolved=false`、`notify_owner=true`。\n"
+        f"4. 自动备份故障自愈：检查 `/data/backups/status.json`、`/data/backups/logs/*.log` 及相关自有主机备份日志（如 `ssh ecs` 查 `/var/log/ecs-local-backup.log`），安全修复目录权限/失败残留 `.tmp`/停用容器导致的报错，并补跑对应备份脚本（如 `{bin_dir}/pull-cloud-backups.sh`、`{bin_dir}/fhy-center-backup.sh`），复验 `/data/backups/status.json` 恢复 `ok=true`。\n"
+        f"5. 同步、信箱与磁盘自愈：对非冲突 `mem_sync` 异常跑 `{bin_dir}/mem-sync status` / `sync` 修复；对活跃 worker 积压信箱核实调度与锁状态；对磁盘告警先 `du` 定位空间大户，仅安全清理 `/tmp` 或已证实可删的临时缓存，绝不删科研/备份/模型/用户数据。\n"
+        "6. 记录根因与收尾复检：若需要改受保护核心目录（如 `~/opt/bin/`、`router/core`）才能根治，不要越权强改，如实记录根因与建议方案在工作区 `notes/`，设 `resolved=false`、`notify_owner=true`。每次收拾完必须跑一次复检命令确认问题已解除，诚实填写 JSON 结果（没修好必须 `resolved=false`）。\n\n"
         "=== 严禁触碰的红线 ===\n"
         "- 绝不修改 `router/protected/`、`router/releases/`、`router/current`、`router/lkg`、`router/core`、`router/agy-router-settings.json`、`~/opt/bin/`；\n"
         "- 绝不提交/取消超算作业（`bsub`/`bkill`/`sbatch`/`scancel`），绝不删不可逆数据或读密钥目录；\n"
@@ -1329,6 +1470,7 @@ def run_patrol(cfg: dict, *, dry: bool = False, if_due: bool = False, force: boo
         f"断档 {len(checks['stalled_oneshots'])}",
         f"积压信箱 {len(checks['stale_inbox'])}",
         f"记忆冲突 {len((checks['mem_sync'] or {}).get('conflicts') or [])}",
+        f"备份异常 {len(checks.get('backup_alerts') or [])}",
         f"服务异常 {len(checks['service_alerts'])}",
         f"未读演进告警 {checks['unread_evolve_alerts'] if checks['unread_evolve_alerts'] is not None else '未知'}",
         f"磁盘告警 {len(checks['disk_alerts'])}",
@@ -1400,7 +1542,7 @@ def run_patrol(cfg: dict, *, dry: bool = False, if_due: bool = False, force: boo
             high_issues = list(checks["high_issues"]) + [f"heal_failed:{x}" for x in heal_failed]
             decision_issues = list(checks["decision_issues"])
             info_notes = list(checks["info_notes"])
-        if remediation.get("resolved") and not high_issues and not decision_issues:
+        if remediation.get("resolved"):
             board_line = remediation.get("board_line") or f"自维护已自主收拾：{rc_str}（动作：{actions_str}）"
             wants_rem_push = (
                 (remediation.get("notify_owner") or alert_levels.get("auto_heal") == "wechat")
@@ -1414,17 +1556,28 @@ def run_patrol(cfg: dict, *, dry: bool = False, if_due: bool = False, force: boo
                     pushed = _push_via_alwayson(cfg, wtxt, urgent=bool(remediation.get("urgent")))
                 except Exception as exc:
                     pushed = f"error:{exc}"
-            state["last_patrol_ts"] = now_ts
-            _save_state(cfg, state, merge_keys=("last_patrol_ts", "last_remediations", "remediate_runs"))
             _append_history(cfg, "patrol", "info", "自主自维护已恢复", f"{board_line} | push={pushed or 'silent'}")
             _append_board(cfg, "patrol-selfheal", board_line)
-            res_obj = {
-                "ok": True, "enabled": True, "dry_run": False, "tier": "auto_remediated",
-                "resolved": True, "root_cause": rc_str, "actions_taken": remediation.get("actions_taken") or [],
-                "push": pushed, "board_line": board_line,
-            }
-            print(json.dumps(res_obj, ensure_ascii=False) if as_json else f"[patrol] tier=auto_remediated push={pushed or 'silent'} | {board_line}")
-            return 0
+
+            # Do not let already-deduped unrelated decision items swallow a clean remediation outcome.
+            rem_sig = _alert_signature(high_issues, decision_issues) if (high_issues or decision_issues) else ""
+            last_alerts_now = state.get("last_alerts") or {}
+            remaining_decision_deduped = (
+                bool(decision_issues)
+                and not high_issues
+                and (not force)
+                and (now_ts - float(last_alerts_now.get(rem_sig) or 0) < ALERT_DEDUPE_SECONDS)
+            )
+            if (not high_issues and not decision_issues) or remaining_decision_deduped:
+                state["last_patrol_ts"] = now_ts
+                _save_state(cfg, state, merge_keys=("last_patrol_ts", "last_remediations", "remediate_runs"))
+                res_obj = {
+                    "ok": True, "enabled": True, "dry_run": False, "tier": "auto_remediated",
+                    "resolved": True, "root_cause": rc_str, "actions_taken": remediation.get("actions_taken") or [],
+                    "push": pushed, "board_line": board_line,
+                }
+                print(json.dumps(res_obj, ensure_ascii=False) if as_json else f"[patrol] tier=auto_remediated push={pushed or 'silent'} | {board_line}")
+                return 0
 
     # Tier 3: High-severity or Owner-Decision issues
     sig = _alert_signature(high_issues, decision_issues)
@@ -1439,10 +1592,12 @@ def run_patrol(cfg: dict, *, dry: bool = False, if_due: bool = False, force: boo
     )
 
     if dry:
+        rem_preview = _remediable_issues(checks, heal_failed)
         res_obj = {
             "ok": True, "enabled": True, "dry_run": True, "tier": notify_tier,
             "deduped": deduped, "would_notify_wechat": wants_wechat,
-            "healed": healed, "high_issues": high_issues, "decision_issues": decision_issues,
+            "healed": healed, "remediable_issues": rem_preview,
+            "high_issues": high_issues, "decision_issues": decision_issues,
             "info_notes": info_notes, "summary": compact_summary, "wechat_sent": False,
         }
         if as_json:
@@ -1450,6 +1605,8 @@ def run_patrol(cfg: dict, *, dry: bool = False, if_due: bool = False, force: boo
         else:
             print(f"[dry-run] [patrol] tier={notify_tier} deduped={deduped} would_notify_wechat={wants_wechat}")
             print(f"[dry-run] summary: {compact_summary}")
+            if rem_preview:
+                print(f"[dry-run] remediable_issues (would invoke agy): {rem_preview}")
             if high_issues:
                 print(f"[dry-run] high_issues: {high_issues}")
             if decision_issues:
@@ -1824,7 +1981,7 @@ def _deterministic_briefing(cfg: dict, snap: dict) -> dict:
         usage["markdown"],
         "",
         "## 5. 巡检健康项（0-token）",
-        f"- 死锁：{len(checks['deadlocks'])} | 断档任务：{len(checks['stalled_oneshots'])} | 积压信箱：{len(checks['stale_inbox'])} | 服务异常：{len(checks['service_alerts'])} | 磁盘告警：{len(checks['disk_alerts'])}",
+        f"- 死锁：{len(checks['deadlocks'])} | 断档任务：{len(checks['stalled_oneshots'])} | 积压信箱：{len(checks['stale_inbox'])} | 备份异常：{len(checks.get('backup_alerts') or [])} | 服务异常：{len(checks['service_alerts'])} | 磁盘告警：{len(checks['disk_alerts'])}",
         f"- 记忆冲突：{len((checks['mem_sync'] or {}).get('conflicts') or [])} | 微信主动推送：{'异常' if checks['wechat_fail'] else '正常'}",
         "",
         "## 6. 待主人决定",
@@ -1889,11 +2046,49 @@ def run_briefing(cfg: dict, *, dry: bool = False, if_due: bool = False, force: b
             snap["morning_diff"] = evolve_client.format_morning_diff(xc.xiaor_home())
         except (OSError, ValueError) as exc:
             print(f"[briefing] 昨晚的变化读取失败：{exc}", file=sys.stderr)
+        try:
+            import memory_dream
+            dream_note = memory_dream.morning_summary()
+            if dream_note:
+                snap["morning_diff"] = ((snap.get("morning_diff") or "").rstrip() + "\n" + dream_note).strip()
+        except Exception as exc:
+            print(f"[briefing] 昨晚记忆整理读取失败：{exc}", file=sys.stderr)
     data = None
     used_llm = False
 
     if not no_llm:
         persona = xc.resolve_identity_file(cfg, "persona_path", "persona.md").read_text(encoding="utf-8", errors="replace")
+        owner_prefs_lines = []
+        try:
+            db_path = _state_dir(cfg) / "router.sqlite"
+            if db_path.is_file():
+                con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+                try:
+                    import person_store
+                    for r in con.execute("select id, rule from memory_notes order by updated desc, id desc"):
+                        if person_store.is_vetoed(xc.xiaor_home(), r[1]):
+                            continue
+                        owner_prefs_lines.append(f"- M{r[0]}: {r[1]}")
+                        if len(owner_prefs_lines) == 15:
+                            break
+                finally:
+                    con.close()
+        except Exception:
+            pass
+        owner_profile = ""
+        try:
+            import person_store
+            owner_profile = person_store.read_profile_for_prompt(xc.xiaor_home(), max_chars=1200)
+        except Exception:
+            pass
+        owner_prefs_block = ""
+        if owner_prefs_lines or owner_profile:
+            parts_p = []
+            if owner_prefs_lines:
+                parts_p.append("【长期规则（称谓、汇报习惯等必须严格遵守，优先级高于默认设定）】\n" + "\n".join(owner_prefs_lines))
+            if owner_profile:
+                parts_p.append("【稳定画像】\n" + owner_profile)
+            owner_prefs_block = "=== 用户最新偏好与画像 ===\n" + "\n\n".join(parts_p)
         max_b = int((cfg.get("patrol") or {}).get("max_wechat_bytes", 1500))
         slot_label = "午间简报" if slot < "16:00" else "睡前简报"
         hpc_live = snap.get("hpc_live") or {}
@@ -1903,8 +2098,10 @@ def run_briefing(cfg: dict, *, dry: bool = False, if_due: bool = False, force: b
         )
         snap_parts = [
             f"当前时间：{snap['now_str']}（简报时段：{slot} · {slot_label}）",
-            f"=== LIVE-STATE.md ===\n{snap['live_md']}",
         ]
+        if owner_prefs_block:
+            snap_parts.append(owner_prefs_block)
+        snap_parts.append(f"=== LIVE-STATE.md ===\n{snap['live_md']}")
         if hpc_block:
             snap_parts.append(hpc_block)
         if snap.get("morning_diff"):
@@ -1925,17 +2122,17 @@ def run_briefing(cfg: dict, *, dry: bool = False, if_due: bool = False, force: b
         snap_text = "\n\n".join(snap_parts)
         prompt = (
             f"{persona.strip()}\n\n"
-            f"请基于下面真实快照，为主人写一份 {slot} {slot_label}（严禁编造任何数字；若下方已提供超算实时只读队列实况，必须以该实时结果为准、不要再复读旧看板里已恢复的排队告警；凡 confirmed_facts 已确认结案/消账的事项严禁再提；超过 6 小时未更新的旧看板或旧待决必须标明记录时间，绝不冒充此刻最新状态）：\n"
-            f"1. wechat_text：温柔清爽的小r 口语，纯文本自然分段（绝不用 **、#、Markdown 表格或后台黑话），总长度严格 ≤ {max_b} UTF-8 字节；"
-            "讲清最要紧的现状（有没有卡空浪费）、各生产线简况、待主人拍板事项（涉及 ml-train 带 Idea 编号+白话），最后贴合时段温和收尾。\n"
-            "2. summary_md：完整结构化 Markdown 版《全集群简报》，保留 7 节（一句话现状、各 worker、算力/存储、24h 花费与用量、巡检健康、待主人决定、本轮动作）。\n"
+            f"请基于下面真实快照，按「用户最新偏好与画像」中的最新称谓和风格要求写一份 {slot} {slot_label}（严禁编造任何数字；若下方已提供超算实时只读队列实况，必须以该实时结果为准、不要再复读旧看板里已恢复的排队告警；凡 confirmed_facts 已确认结案/消账的事项严禁再提；超过 6 小时未更新的旧看板或旧待决必须标明记录时间，绝不冒充此刻最新状态）：\n"
+            f"1. wechat_text：温柔清爽的小r 口语，严格遵守用户最新称谓（见长期规则），纯文本自然分段（绝不用 **、#、Markdown 表格或后台黑话），总长度严格 ≤ {max_b} UTF-8 字节；"
+            "讲清最要紧的现状（有没有卡空浪费）、各生产线简况、待拍板事项（涉及 ml-train 带 Idea 编号+白话），最后贴合时段温和收尾。\n"
+            "2. summary_md：完整结构化 Markdown 版《全集群简报》，保留 7 节（一句话现状、各 worker、算力/存储、24h 花费与用量、巡检健康、待拍板决定、本轮动作）。\n"
             "3. headline：一句话现状。\n"
             "4. board_line：一行纯正文简述（不带日期前缀）。\n\n"
             + snap_text
         )
         tier_name = (cfg.get("patrol") or {}).get("llm", {}).get("briefing_tier", "fast")
         llm_res = _call_agy(cfg, "xiaor-briefing", tier_name, prompt, BRIEFING_SCHEMA,
-                            lane="batch", lock_wait=120, fallback_interactive=True)
+                            lane="xiaor-bg", lock_wait=300, fallback_interactive=True)
         if llm_res and (llm_res.get("wechat_text") or "").strip():
             data = _include_morning_diff(cfg, {
                 "headline": (llm_res.get("headline") or "").strip(),
@@ -1992,7 +2189,7 @@ def run_briefing(cfg: dict, *, dry: bool = False, if_due: bool = False, force: b
 
     sent = state.get("briefings_sent") or {}
     today = now_dt.strftime("%Y-%m-%d")
-    if pushed in ("queued", "sent", "disabled"):
+    if pushed in ("queued", "sent", "disabled", "deferred_window", "partial_queued"):
         sent[f"{today} {slot}"] = now_dt.isoformat(timespec="seconds")
     # Keep last 14 days
     cutoff_day = (now_dt - datetime.timedelta(days=14)).strftime("%Y-%m-%d")
@@ -2000,7 +2197,11 @@ def run_briefing(cfg: dict, *, dry: bool = False, if_due: bool = False, force: b
     _save_state(cfg, state, merge_keys=("briefings_sent",))
 
     ok = not pushed.startswith("error:")
-    _append_history(cfg, "briefing", "info" if ok else "error", f"定时简报 · {slot}", f"{data['headline']} (push={pushed})")
+    hist_level = (
+        "info" if pushed in ("queued", "sent", "disabled")
+        else ("warn" if pushed in ("deferred_window", "partial_queued") else "error")
+    )
+    _append_history(cfg, "briefing", hist_level, f"定时简报 · {slot}", f"{data['headline']} (push={pushed})")
     _append_board(cfg, f"briefing-{slot}", data.get("board_line") or data["headline"])
     out_msg = f"[briefing] slot={slot} used_llm={used_llm} push={pushed} | {data['headline']}"
     print(json.dumps({"ok": ok, "slot": slot, "used_llm": used_llm, "push": pushed, "headline": data["headline"]}, ensure_ascii=False) if as_json else out_msg)

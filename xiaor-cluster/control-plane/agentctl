@@ -169,7 +169,7 @@ def _agy_recent_consec_errors():
                 continue
             if rec.get("ts", 0) <= cutoff:
                 continue
-            if rec.get("lane") == "interactive" or rec.get("status") in ("cooldown", "rate_limited", "busy"):
+            if rec.get("lane") in ("interactive", "selftask", "xiaor-bg") or rec.get("status") in ("cooldown", "rate_limited", "busy"):
                 continue
             if rec.get("status") == "error":
                 n += 1
@@ -231,7 +231,7 @@ def _agy_usage_counts():
                     rec = json.loads(line)
                 except ValueError:
                     continue
-                if rec.get("status") in ("cooldown", "rate_limited", "busy") or rec.get("lane") == "interactive":
+                if rec.get("status") in ("cooldown", "rate_limited", "busy") or rec.get("lane") in ("interactive", "selftask", "xiaor-bg"):
                     continue
                 age = now - rec.get("ts", 0)
                 if age <= 86400:
@@ -270,10 +270,35 @@ def is_valid_worker(name):
             and not os.path.islink(registration) and os.path.isfile(registration))
 
 
+def is_xiao3_enabled():
+    return os.path.isfile(f"{AGENTS}/xiao3/xiao3_core.py")
+
+
+def _xiao3_online():
+    import urllib.request
+    hurl = "http://127.0.0.1:18080/health"
+    try:
+        cfg_p = f"{AGENTS}/xiao3/config.json"
+        if os.path.isfile(cfg_p):
+            cfg = json.load(open(cfg_p, encoding="utf-8"))
+            base = (cfg.get("base_url") or "").rstrip("/")
+            hurl = (cfg.get("health_url") or (re.sub(r"/v1/?$", "", base) + "/health" if base else hurl))
+    except Exception:
+        pass
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(urllib.request.Request(hurl, method="GET"), timeout=0.5) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
 def target_dirs(name):
     """返回 (cwd, cfg_dir, kind)，找不到返回 None。"""
     if name == "router":
         return (f"{AGENTS}/router", f"{AGENTS}/router/ctx/claude", "claude")
+    if name == "xiao3" and is_xiao3_enabled():
+        return (f"{AGENTS}/xiao3", f"{AGENTS}/xiao3/ctx/claude", "local")
     if not is_valid_worker(name):
         return None
     w = f"{AGENTS}/workers/{name}"
@@ -286,6 +311,8 @@ def target_dirs(name):
 
 def list_targets():
     names = ["router"]
+    if is_xiao3_enabled():
+        names.append("xiao3")
     wdir = f"{AGENTS}/workers"
     if os.path.isdir(wdir):
         names += sorted(
@@ -335,6 +362,8 @@ def router_sessions(cfg):
 
 def all_sessions(name, cfg, kind):
     """返回该目标全部会话文件（按 mtime 倒序）。支持同一 worker 同时有 ctx/claude、ctx/codex 与 ctx/gemini。"""
+    if name == "xiao3":
+        return claude_sessions(cfg)
     if name == "router":
         by_sid = {}
         for path in router_sessions(cfg):
@@ -563,6 +592,8 @@ def tmux_has(sess):
 def running(name):
     if name == "router":
         return tmux_has("router")
+    if name == "xiao3":
+        return _xiao3_online()
     la = last_activity(name)
     return (time.time() - la) < 180 if la else False
 
@@ -599,7 +630,7 @@ def last_job(name):
 
 
 def sched_dir(name):
-    if not name or name == "router":
+    if not name or name in ("router", "xiao3"):
         return None
     p = f"{AGENTS}/workers/{name}/sched"
     return p if os.path.isdir(p) else None
@@ -1318,6 +1349,9 @@ def cmd_send(args, fifo=None):
         # Router owns its runtime. agentctl retains job IDs and stream framing for the Mac client.
         return subprocess.run([sys.executable, f"{AGENTS}/router/core/router_core.py", "mac", *args[1:]],
                               stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr).returncode
+    if name == "xiao3":
+        return subprocess.run([sys.executable, "-u", f"{AGENTS}/xiao3/xiao3_core.py", "mac", *args[1:]],
+                              stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr).returncode
     resume = options.get("--resume")
     images = [p for p in options.get("--images", "").split(",") if p]
     perm = options.get("--perm")
@@ -1927,8 +1961,18 @@ def _running_job_mtime(name):
         if os.path.exists(f"{d}/exit"):
             continue
         try:
-            if job_meta(j).get("target") != name:
+            meta = job_meta(j)
+            if meta.get("target") != name:
                 continue
+            pid_s = jread(j, "pid")
+            if pid_s.isdigit():
+                try:
+                    os.kill(int(pid_s), 0)
+                    started = float(meta.get("started") or 0)
+                    if started:
+                        best = max(best, started)
+                except OSError:
+                    pass
             ev = f"{d}/events.jsonl"
             if os.path.exists(ev):
                 best = max(best, os.path.getmtime(ev))
@@ -2039,7 +2083,7 @@ def all_workers(stuck_min):
             if job_state(j) == "running":
                 running_by_target.setdefault(m.get("target"), []).append(j)
     for name in list_targets():
-        if name == "router":
+        if name in ("router", "xiao3"):
             continue
         try:
             h = heartbeat_one(name, stuck_min)
@@ -2067,7 +2111,7 @@ def cmd_heartbeat(args):
     rows = [router_state()] + all_workers(stuck_min)
     if "--all" in args:          # 需要看全量时加这个
         for name in list_targets():
-            if name == "router" or any(r["name"] == name for r in rows):
+            if name in ("router", "xiao3") or any(r["name"] == name for r in rows):
                 continue
             try:
                 h = heartbeat_one(name, stuck_min)
@@ -2075,8 +2119,8 @@ def cmd_heartbeat(args):
                 rows.append(h)
             except Exception as e:
                 rows.append({"name": name, "state": "error", "error": str(e), "procs": []})
-    idle = len([n for n in list_targets() if n != "router"]) - len(
-        [r for r in rows if r["name"] != "router"])
+    idle = len([n for n in list_targets() if n not in ("router", "xiao3")]) - len(
+        [r for r in rows if r["name"] not in ("router", "xiao3")])
     json.dump({"rows": rows, "idle_workers": max(idle, 0)}, sys.stdout, ensure_ascii=False)
     if "--write" in args:
         write_heartbeat(rows, stuck_min, idle)
@@ -2482,7 +2526,7 @@ def cmd_config(args):
         elif os.path.exists(f"{cfg}/default-model"):
             model = open(f"{cfg}/default-model").read().strip()
         # 设置界面要的东西：提示词全文、输出风格、key 尾号
-        pf = f"{cfg}/CLAUDE.md" if kind == "claude" else f"{cfg}/AGENTS.md"
+        pf = f"{cfg}/CLAUDE.md" if kind in ("claude", "local") else f"{cfg}/AGENTS.md"
         prompt_text = open(pf, encoding="utf-8", errors="replace").read() \
             if os.path.exists(pf) else ""
         style = ""
@@ -2613,8 +2657,8 @@ def cmd_config(args):
             return fail("模型标识无效")
         if len(args) > 3:
             return fail("模型标识必须是单个参数")
-        if name == "router":
-            # router 没有 worker.env，单独存一个文件
+        if name in ("router", "xiao3"):
+            # router / xiao3 没有 worker.env，单独存一个文件
             if model:
                 open(f"{cfg}/default-model", "w").write(model + "\n")
             elif os.path.exists(f"{cfg}/default-model"):
@@ -2632,7 +2676,7 @@ def cmd_config(args):
     if op == "prompt":
         # 从 stdin 读正文；写之前备份
         body = sys.stdin.read()
-        pf = f"{cfg}/CLAUDE.md" if kind == "claude" else f"{cfg}/AGENTS.md"
+        pf = f"{cfg}/CLAUDE.md" if kind in ("claude", "local") else f"{cfg}/AGENTS.md"
         os.makedirs(cfg, exist_ok=True)
         if os.path.exists(pf):
             subprocess.run(["cp", "-a", pf, pf + ".bak-" + time.strftime("%Y%m%d-%H%M")])
@@ -2827,6 +2871,23 @@ BUILTIN = [
 def cmd_commands(args):
     """列出某个 target 可用的命令：内建的 + 它自己装的 skill。"""
     name = args[0] if args else ""
+    if name == "xiao3":
+        json.dump({
+            "target": "xiao3",
+            "kind": "local",
+            "builtin": [
+                {"name": "status", "description": "查看工位 Qwen4 在线状态、自动休眠倒计时与 4080 显存"},
+                {"name": "start", "description": "远程拉起工位小3 服务（可加 auto|gpu|cpu）"},
+                {"name": "stop", "description": "远程停止工位小3 服务以释放显存/内存"},
+                {"name": "idle", "description": "查看或设置自动休眠时长（如 /idle 30 或 /idle off）"},
+                {"name": "think on", "description": "开启小3 思考链（Thinking ON）"},
+                {"name": "think off", "description": "关闭小3 思考链（响应更快）"},
+                {"name": "help", "description": "查看小3 全部快捷命令"},
+            ],
+            "skills": [],
+            "plugins": [],
+        }, sys.stdout, ensure_ascii=False)
+        return 0
     kind, cfg, tree = cfg_paths(name)
     skills = []
     sd = f"{cfg}/skills"
@@ -3228,13 +3289,57 @@ def cmd_start(args):
     return _start_job(args, prompt, "")
 
 
+def _drain_worker_inbox(target, prompt, want=""):
+    """2026-12-13 新 worker 会话启动前自动消费 mailbox/inbox/*.msg 并拼入 prompt 顶部（跳过 router、续聊与 5_verify 独立盲审）。"""
+    if not target or target in ("router", "xiao3") or want or "5_verify" in (prompt or ""):
+        return prompt
+    base = os.path.join(AGENTS, "workers", target, "mailbox")
+    inbox = os.path.join(base, "inbox")
+    if not os.path.isdir(inbox):
+        return prompt
+    read_dir = os.path.join(base, "read")
+    lock_path = os.path.join(base, ".drain.lock")
+    msgs = []
+    try:
+        os.makedirs(read_dir, exist_ok=True)
+        with open(lock_path, "a", encoding="utf-8") as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            for fn in sorted(os.listdir(inbox)):
+                if not fn.endswith(".msg") or fn.startswith("read-"):
+                    continue
+                src = os.path.join(inbox, fn)
+                if not os.path.isfile(src):
+                    continue
+                try:
+                    content = open(src, encoding="utf-8", errors="replace").read().strip()
+                except OSError:
+                    continue
+                dst = os.path.join(read_dir, f"read-{fn}")
+                try:
+                    os.replace(src, dst)
+                except OSError:
+                    continue
+                if content:
+                    msgs.append(f"[{fn}]\n{content}")
+    except OSError:
+        return prompt
+    if not msgs:
+        return prompt
+    header = (
+        f"【信箱未读消息（agentctl 启动时已自动读取并归档至 mailbox/read/，共 {len(msgs)} 条，请优先核对落实）】\n"
+        + "\n\n".join(msgs)
+        + "\n---\n\n"
+    )
+    return header + (prompt or "")
+
+
 def _start_job(args, prompt, want):
-    if want and args[0] == 'router':
+    if want and args[0] in ('router', 'xiao3'):
         for j in os.listdir(JOBS):
-            if job_meta(j).get('target') == 'router' and job_state(j) == 'running' and want in (job_sid(j),job_resume(j)):
-                print(json.dumps({'ok':False,'error':'router is processing this session'}))
+            if job_meta(j).get('target') == args[0] and job_state(j) == 'running' and want in (job_sid(j),job_resume(j)):
+                print(json.dumps({'ok':False,'error':f'{args[0]} is processing this session'}))
                 return 1
-    if want and args[0] != 'router':
+    if want and args[0] not in ('router', 'xiao3'):
         for j in sorted(os.listdir(JOBS)):
             if job_meta(j).get('target') != args[0] or job_state(j) != 'running':
                 continue
@@ -3270,6 +3375,7 @@ def _start_job(args, prompt, want):
     jid = time.strftime('%Y%m%d-%H%M%S') + '-' + uuid.uuid4().hex[:6]
     d = f'{JOBS}/{jid}'
     os.makedirs(d)
+    prompt = _drain_worker_inbox(args[0], prompt, want)
     with open(d + '/prompt.txt', 'w', encoding='utf-8') as f:
         f.write(prompt)
     # initiator: user / router / cron / weclaw

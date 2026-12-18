@@ -1,0 +1,10 @@
+[Unit]
+Description=Flush new Xiaor conversations and system receipts into daily memory notes
+
+[Service]
+Type=oneshot
+Environment=XIAOR_HOME=%h/.xiaor
+ExecStart=/usr/bin/python3 ${XIAOR_HOME}/router/core/memory_daily.py tick
+Nice=10
+TimeoutStartSec=15min
+UMask=0077
