@@ -109,6 +109,36 @@ function updateToolbar() {
   }
 }
 
+function optimizeMailIframe(iframe) {
+  try {
+    const doc = iframe?.contentDocument;
+    if (!doc || doc.getElementById('xiaor-mail-perf-patch')) return;
+    const style = doc.createElement('style');
+    style.id = 'xiaor-mail-perf-patch';
+    // Upstream mcp_agent_mail runs infinite background-position/blur animations
+    // (animate-gradient-x / animate-shimmer / float / pulse) that burn ~30% CPU
+    // in WebKit even while idle. Disable decorative loops without modifying upstream.
+    style.textContent = `
+      .float,
+      .badge-pulse,
+      .text-shimmer,
+      .animate-gradient-x,
+      .animate-shimmer,
+      .animate-bounce-slow,
+      .animate-pulse,
+      .animate-ping,
+      .animate-bounce,
+      [class*="shimmer"],
+      [class*="spotlight"] {
+        animation: none !important;
+      }
+    `;
+    (doc.head || doc.documentElement)?.appendChild(style);
+  } catch {
+    // Ignore transient navigation or cross-origin frames.
+  }
+}
+
 function navigateIframe(url) {
   // Ensure same-origin relative path
   const safeUrl = (url && url.startsWith('/')) ? url : (statusData?.ui_url || '/mail');
@@ -137,6 +167,8 @@ async function checkAndMount(force = false) {
     if (!iframeMounted || force) {
       currentSrc = desired.startsWith('/') ? desired : (statusData.ui_url || '/mail');
       wrap.innerHTML = `<iframe id="mail-iframe" class="mail-iframe" src="${esc(currentSrc)}" title="mcp_agent_mail 共享通信面板" allow="clipboard-write"></iframe>`;
+      const iframe = wrap.querySelector('#mail-iframe');
+      iframe?.addEventListener('load', () => optimizeMailIframe(iframe));
       iframeMounted = true;
       updateToolbar();
     } else if (desired !== currentSrc) {

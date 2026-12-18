@@ -294,6 +294,7 @@
 
 /* ---------- Status Dots & Pills ---------- */
 .status-dot {
+  position: relative;
   width: 8px;
   height: 8px;
   border-radius: 50%;
@@ -306,9 +307,24 @@
   background: var(--green);
 }
 
+.status-dot.online {
+  box-shadow: 0 0 0 3px var(--green-soft);
+}
+
 .status-dot.pulse {
-  box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.55);
-  animation: dotPulse 2s infinite;
+  box-shadow: 0 0 0 2px var(--green-soft);
+}
+
+.status-dot.pulse::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: var(--green);
+  opacity: 0;
+  pointer-events: none;
+  will-change: transform, opacity;
+  animation: dotPulseRing 2.2s ease-out infinite;
 }
 
 .status-dot.amber {
@@ -323,10 +339,29 @@
   background: var(--purple);
 }
 
-@keyframes dotPulse {
-  0% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.5); }
-  70% { box-shadow: 0 0 0 6px rgba(16, 185, 129, 0); }
-  100% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0); }
+@keyframes dotPulseRing {
+  0% { transform: scale(1); opacity: 0.55; }
+  70% { transform: scale(2.4); opacity: 0; }
+  100% { transform: scale(2.4); opacity: 0; }
+}
+
+html.is-window-inactive .status-dot.pulse::after,
+html.is-window-hidden .status-dot.pulse::after {
+  animation: none;
+  opacity: 0;
+}
+
+html.is-window-hidden .spinner,
+html.is-window-hidden .typing-dots span {
+  animation-play-state: paused;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .status-dot.pulse::after,
+  .spinner,
+  .typing-dots span {
+    animation: none;
+  }
 }
 
 .pill {
@@ -709,6 +744,7 @@
 }
 
 .target-row {
+  container-type: inline-size;
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -733,17 +769,27 @@
 .target-row-top {
   display: flex;
   align-items: center;
-  gap: 7px;
+  flex-wrap: wrap;
+  gap: 4px 7px;
+  min-width: 0;
 }
 
 .target-name {
+  min-width: 0;
   font-size: 13px;
   font-weight: 600;
   color: var(--text-primary);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  flex: 1;
+  flex: 1 1 52px;
+}
+
+/* Keep the switch beside the worker name when badges need a second line. */
+@container (max-width: 190px) {
+  .target-row-top .pill {
+    order: 1;
+  }
 }
 
 .target-row.paused .target-name {
@@ -803,11 +849,14 @@
 .session-title-line {
   display: flex;
   align-items: center;
+  min-width: 0;
+  min-height: 24px;
   gap: 5px;
-  padding-right: 42px;
 }
 
 .session-title {
+  min-width: 0;
+  overflow-wrap: anywhere;
   font-size: 12.5px;
   font-weight: 500;
   color: var(--text-primary);
@@ -840,13 +889,17 @@
   transition: opacity var(--t-fast);
 }
 
-.session-row:hover .session-actions,
-.session-row.active .session-actions {
+.session-row:is(:hover, :focus-within, .active):has(.session-actions) .session-title-line {
+  padding-right: 78px;
+}
+
+.session-row:is(:hover, :focus-within, .active) .session-actions {
   opacity: 1;
 }
 
 /* Chat Header */
 .chat-header {
+  container-type: inline-size;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -861,15 +914,38 @@
 
 .chat-header-left {
   display: flex;
+  flex: 1 1 220px;
   align-items: center;
   gap: 10px;
   min-width: 0;
+}
+
+.chat-header-info {
+  flex: 1;
+  min-width: 0;
+}
+
+.chat-header-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 6px;
 }
 
 .chat-header-title {
   font-size: 13.5px;
   font-weight: 650;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.chat-header-title-row .pill {
+  display: block;
+}
+
+.chat-header-title-row .pill.amber {
+  white-space: normal;
 }
 
 .chat-header-cwd {
@@ -879,23 +955,23 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  max-width: 300px;
+  max-width: 100%;
 }
 
 .chat-header-right {
   display: flex;
   align-items: center;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+  max-width: 100%;
   gap: 8px;
 }
 
-.mobile-pane-btns {
-  display: none;
-  gap: 4px;
-}
-
-@media (max-width: 860px) {
-  .mobile-pane-btns {
-    display: inline-flex;
+/* Wrap the actions before the avatar and pane buttons crowd out the title. */
+@container (max-width: 500px) {
+  .chat-header-right {
+    flex-basis: 100%;
+    justify-content: flex-end;
   }
 }
 
@@ -903,17 +979,46 @@
 .chat-stream {
   flex: 1;
   min-height: 0;
+  min-width: 0;
   overflow-y: auto;
+  overflow-x: hidden;
   padding: 18px 20px 24px;
   position: relative;
 }
 
-.chat-stream-inner {
-  max-width: 840px;
+.chat-stream-inner,
+.composer-inner {
+  width: 100%;
+  min-width: 0;
+  max-width: var(--chat-content-max, 900px);
   margin: 0 auto;
   display: flex;
   flex-direction: column;
+}
+
+.chat-stream-inner {
   gap: 16px;
+}
+
+.chat-stream-group {
+  width: 100%;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.chat-stream-group:empty {
+  display: none;
+}
+
+#chat-todos-drawer,
+.chat-stream .empty-state {
+  overflow-wrap: anywhere;
+}
+
+.chat-stream .empty-state-desc {
+  max-width: min(100%, 420px);
 }
 
 .chat-drop-overlay {
@@ -931,6 +1036,18 @@
   pointer-events: none;
   z-index: 25;
   backdrop-filter: blur(2px);
+}
+
+.msg-row,
+.msg-assistant-body,
+.tool-group,
+.tool-item,
+.thinking-capsule,
+.md-code-wrap,
+.md-body {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
 }
 
 .msg-row {
@@ -963,6 +1080,8 @@
 .msg-assistant-head {
   display: flex;
   align-items: center;
+  max-width: 100%;
+  overflow-wrap: anywhere;
   gap: 7px;
   font-size: 12px;
   font-weight: 600;
@@ -970,6 +1089,7 @@
 }
 
 .msg-assistant-avatar {
+  flex-shrink: 0;
   width: 20px;
   height: 20px;
   border-radius: 6px;
@@ -984,7 +1104,6 @@
 }
 
 .msg-assistant-body {
-  width: 100%;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -1067,6 +1186,7 @@
 
 .tool-group > summary {
   list-style: none;
+  overflow-wrap: anywhere;
   display: flex;
   align-items: center;
   gap: 7px;
@@ -1123,6 +1243,8 @@
   font-weight: 600;
   color: var(--accent);
   flex-shrink: 0;
+  max-width: 60%;
+  overflow-wrap: anywhere;
 }
 
 .tool-item.is-error .tool-name {
@@ -1130,6 +1252,7 @@
 }
 
 .tool-arg {
+  min-width: 0;
   color: var(--text-secondary);
   white-space: nowrap;
   overflow: hidden;
@@ -1193,6 +1316,7 @@
   font-size: 13.5px;
   line-height: 1.65;
   color: var(--text-primary);
+  overflow-wrap: anywhere;
   word-break: break-word;
 }
 
@@ -1242,6 +1366,8 @@
   background: var(--bg-code);
   border: 1px solid var(--border-subtle);
   font-size: 12px;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .md-code-wrap {
@@ -1271,23 +1397,48 @@
   line-height: 1.55;
 }
 
-.md-body table {
+.md-table-wrap {
   width: 100%;
-  border-collapse: collapse;
+  max-width: 100%;
+  overflow-x: auto;
   margin: 10px 0;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  -webkit-overflow-scrolling: touch;
+}
+
+.md-table-wrap table {
+  width: max-content;
+  min-width: 100%;
+  border-collapse: collapse;
+  margin: 0;
   font-size: 12.5px;
 }
 
-.md-body th,
-.md-body td {
+.md-table-wrap th,
+.md-table-wrap td {
   padding: 6px 10px;
-  border: 1px solid var(--border-subtle);
   text-align: left;
 }
 
-.md-body th {
+.md-table-wrap th + th,
+.md-table-wrap td + td {
+  border-left: 1px solid var(--border-subtle);
+}
+
+.md-table-wrap th {
   background: var(--bg-subtle);
   font-weight: 600;
+  white-space: nowrap;
+  vertical-align: middle;
+}
+
+.md-table-wrap td {
+  border-top: 1px solid var(--border-subtle);
+  vertical-align: top;
+  max-width: 360px;
+  overflow-wrap: break-word;
+  word-break: normal;
 }
 
 .md-body hr {
@@ -1305,12 +1456,18 @@
 }
 
 .composer-inner {
-  max-width: 840px;
-  margin: 0 auto;
   position: relative;
-  display: flex;
-  flex-direction: column;
   gap: 7px;
+}
+
+.composer-box,
+.composer-input,
+.composer-foot,
+.composer-foot-left,
+.composer-foot-left select,
+.slash-bar {
+  min-width: 0;
+  max-width: 100%;
 }
 
 .slash-bar {
@@ -1396,6 +1553,7 @@
 
 .attach-chip {
   display: inline-flex;
+  max-width: 100%;
   align-items: center;
   gap: 5px;
   padding: 3px 8px;
@@ -1404,6 +1562,12 @@
   border: 1px solid var(--accent-border);
   font-size: 11.5px;
   color: var(--accent);
+}
+
+.attach-chip > span:first-of-type {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .composer-box {

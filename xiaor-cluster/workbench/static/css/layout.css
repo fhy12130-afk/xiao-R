@@ -277,6 +277,7 @@
 .tab-viewport {
   flex: 1;
   min-height: 0;
+  min-width: 0;
   position: relative;
   overflow: hidden;
 }
@@ -285,6 +286,7 @@
   display: none;
   height: 100%;
   width: 100%;
+  min-width: 0;
   overflow: hidden;
 }
 
@@ -380,38 +382,121 @@
   display: flex;
   flex: 1;
   min-height: 0;
+  min-width: 0;
   overflow: hidden;
   background: var(--bg-surface);
 }
 
-.chat-targets-col {
-  width: 236px;
-  flex-shrink: 0;
-  border-right: 1px solid var(--border-subtle);
-  background: var(--bg-app);
+.chat-layout.panes-compact {
+  --chat-content-max: 1060px;
+}
+
+.chat-layout.panes-focus {
+  --chat-content-max: 1220px;
+}
+
+.chat-targets-col,
+.chat-sessions-col {
   display: flex;
   flex-direction: column;
   min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+  border-right: 1px solid var(--border-subtle);
+  transition: width var(--t-base);
+}
+
+.chat-targets-col {
+  width: var(--chat-targets-w, 236px);
+  background: var(--bg-app);
 }
 
 .chat-sessions-col {
-  width: 242px;
-  flex-shrink: 0;
-  border-right: 1px solid var(--border-subtle);
+  width: var(--chat-sessions-w, 242px);
   background: var(--bg-surface);
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
+}
+
+.chat-layout > .is-collapsed {
+  width: 0;
+  border-right: none;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.pane-resizer {
+  position: relative;
+  z-index: 15;
+  width: 7px;
+  margin: 0 -3.5px;
+  flex-shrink: 0;
+  cursor: col-resize;
+  touch-action: none;
+  outline: none;
+}
+
+.pane-resizer::after {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 calc(50% - 1px);
+  width: 2px;
+  background: var(--accent);
+  opacity: 0;
+  transition: opacity var(--t-fast);
+}
+
+.pane-resizer:is(:hover, :focus-visible, .dragging)::after {
+  opacity: 1;
+}
+
+.is-collapsed + .pane-resizer,
+.chat-mobile-backdrop {
+  display: none;
+}
+
+.chat-layout.is-resizing,
+.chat-layout.is-resizing * {
+  user-select: none;
+  cursor: col-resize;
+}
+
+.chat-layout.is-resizing > aside {
+  transition: none;
 }
 
 .chat-main-col {
-  flex: 1;
+  /* Keep MIN_MAIN_W even mid-transition while the rail or panes change width. */
+  flex: 1 0 min(320px, 100%);
   min-width: 0;
   display: flex;
   flex-direction: column;
   min-height: 0;
+  overflow: hidden;
   background: var(--bg-surface);
   position: relative;
+  isolation: isolate;
+}
+
+.chat-pane-toggles {
+  display: flex;
+  flex-shrink: 0;
+  gap: 4px;
+}
+
+.chat-pane-toggles .btn {
+  gap: 4px;
+  height: 26px;
+  color: var(--text-secondary);
+  transition: background var(--t-fast), border-color var(--t-fast), color var(--t-fast);
+}
+
+.chat-header .chat-pane-toggles .btn.active {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+}
+
+.chat-pane-toggles .btn.active:hover {
+  border-color: var(--accent);
 }
 
 .pane-header {
@@ -433,6 +518,26 @@
   align-items: center;
   gap: 6px;
   min-width: 0;
+}
+
+.chat-layout .pane-header .pane-title {
+  display: block;
+  flex: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.chat-layout .pane-title .svg-icon {
+  vertical-align: -2px;
+  margin-right: 2px;
+}
+
+.pane-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
 }
 
 .pane-scroll {
@@ -523,14 +628,6 @@
     grid-template-columns: 1fr;
   }
 
-  .chat-targets-col {
-    width: 204px;
-  }
-
-  .chat-sessions-col {
-    width: 210px;
-  }
-
   .split-drawer {
     position: fixed;
     top: 0;
@@ -582,9 +679,20 @@
   }
 
   /* Chat panes collapse into drawer tabs on mobile */
+  .pane-resizer {
+    display: none;
+  }
+
+  .chat-mobile-backdrop {
+    display: block;
+    position: absolute;
+    inset: 0;
+    z-index: 29;
+    background: var(--bg-overlay);
+  }
+
   .chat-targets-col,
   .chat-sessions-col {
-    display: none;
     position: absolute;
     top: 0;
     bottom: 0;
@@ -592,11 +700,17 @@
     width: min(290px, 84vw);
     z-index: 30;
     box-shadow: var(--shadow-lg);
+    visibility: hidden;
+    transform: translateX(-100%);
+    transition: transform var(--t-base), visibility var(--t-base);
   }
 
-  .chat-targets-col.mobile-show,
-  .chat-sessions-col.mobile-show {
-    display: flex;
+  .chat-layout > .mobile-show {
+    width: min(290px, 84vw);
+    visibility: visible;
+    pointer-events: auto;
+    transform: translateX(0);
+    transition-property: transform;
   }
 
   .chat-layout {
@@ -612,5 +726,12 @@
     max-height: 220px;
     border-right: none;
     border-bottom: 1px solid var(--border-subtle);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chat-layout > aside,
+  .pane-resizer::after {
+    transition: none;
   }
 }

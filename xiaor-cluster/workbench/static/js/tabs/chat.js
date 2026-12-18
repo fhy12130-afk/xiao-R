@@ -16,13 +16,63 @@ import {
 
 let container = null;
 let pollTimer = null;
+let lastPollAt = 0;
+let visibilityBound = false;
 let viewRevision = 0;
+let pendingJobs = null;
+let sessionsRequest = 0;
+let paneObserver = null;
+
+let lastTargetsHtml = null;
+let lastSessionsHtml = null;
+let lastHeaderAvatarHtml = null;
+let lastHeaderInfoHtml = null;
+let lastHistoryHtml = null;
+let lastLiveHtml = null;
+let cachedHistoryRef = null;
+let cachedHistoryTarget = null;
+let cachedHistoryHtml = '';
+let streamRenderTimer = null;
+let streamRafId = null;
+let streamPendingScroll = false;
+let lastStreamRenderTs = 0;
+const STREAM_RENDER_MIN_MS = 50;
+
+const DEFAULT_TARGETS_W = 236;
+const DEFAULT_SESSIONS_W = 242;
+const MIN_MAIN_W = 320;
+
+function createPane(name, min, max, defaultWidth, narrowWidth) {
+  const widthKey = `xiaor.chat.${name}Width`;
+  const collapsedKey = `xiaor.chat.${name}Collapsed`;
+  const saved = lsGet(widthKey, null);
+  return {
+    name, min, max, defaultWidth, narrowWidth, widthKey, collapsedKey,
+    width: Number.isFinite(saved) ? Math.max(min, Math.min(max, saved)) : null,
+    collapsed: lsGet(collapsedKey, false) === true,
+  };
+}
+
+const panes = [
+  createPane('targets', 168, 420, DEFAULT_TARGETS_W, 204),
+  createPane('sessions', 180, 460, DEFAULT_SESSIONS_W, 210),
+];
+
+// Keep reloads on the selected worker and session without affecting other tabs.
+function readSelection(key) {
+  try { return sessionStorage.getItem(`xiaor.chat.${key}`); } catch { return null; }
+}
+
+function saveSelection(key, value) {
+  try { sessionStorage.setItem(`xiaor.chat.${key}`, value); } catch {}
+}
 
 const chatState = {
   targets: [],
-  currentTarget: 'router',
+  currentTarget: readSelection('target') || 'router',
   sessions: [],
   currentSid: null, // null = 新会话
+  loading: false,
   history: [],      // HistMsg[] from transcript
   liveMessages: [], // Live streaming turns
   commands: null,
@@ -86,6 +136,7 @@ function mergeHistory(messages) {
 /** Group consecutive tool/thinking/result blocks into collapsible tool groups. */
 function segmentBlocks(blocks) {
   const result = [];
+  const toolsById = new Map();
   let run = [];
 
   const flush = () => {
@@ -101,9 +152,11 @@ function segmentBlocks(blocks) {
   for (const raw of blocks || []) {
     const b = { ...raw };
     if (b.kind === 'tool' || b.kind === 'thinking') {
+      if (b.kind === 'tool' && b.toolId) toolsById.set(b.toolId, b);
       run.push(b);
     } else if (b.kind === 'result') {
-      const pending = [...run].reverse().find((x) => x.kind === 'tool' && x.output === undefined);
+      const pending = toolsById.get(b.toolId)
+        || [...run].reverse().find((x) => x.kind === 'tool' && x.output === undefined);
       if (pending) {
         pending.output = b.text || '';
         if (b.error) pending.error = true;
@@ -226,24 +279,41 @@ function getFilteredSlash(draft) {
 }
 
 function renderShell() {
+  lastTargetsHtml = null;
+  lastSessionsHtml = null;
+  lastHeaderAvatarHtml = null;
+  lastHeaderInfoHtml = null;
+  lastHistoryHtml = null;
+  lastLiveHtml = null;
+  cachedHistoryRef = null;
+  cachedHistoryTarget = null;
+  cachedHistoryHtml = '';
   container.innerHTML = `
     <div class="chat-layout">
       <!-- Column 1: Targets (Router + Workers with PAUSE switch) -->
       <aside class="chat-targets-col" id="chat-targets-col">
         <div class="pane-header">
-          <div class="pane-title">${icon('server', 14)} 目标与 Worker</div>
-          <button class="icon-btn subtle" id="chat-refresh-targets" title="刷新目标状态">${icon('refresh', 14)}</button>
+          <div class="pane-title" title="目标与 Worker">${icon('server', 14)} 目标与 Worker</div>
+          <div class="pane-header-actions">
+            <button type="button" class="icon-btn subtle" id="chat-refresh-targets" title="刷新目标状态">${icon('refresh', 14)}</button>
+            <button type="button" class="icon-btn subtle" id="chat-collapse-targets" title="收起目标与 Worker 栏">${icon('panelLeftClose', 15)}</button>
+          </div>
         </div>
         <div class="pane-scroll" id="chat-targets-list"></div>
       </aside>
+      <div class="pane-resizer" id="chat-resize-targets" data-resize-pane="targets" role="separator" aria-orientation="vertical"
+           aria-label="调整目标与 Worker 栏宽度" aria-controls="chat-targets-col" tabindex="0" title="拖拽调整宽度，双击恢复默认"></div>
 
       <!-- Column 2: Sessions -->
       <aside class="chat-sessions-col" id="chat-sessions-col">
         <div class="pane-header">
           <div class="pane-title" id="chat-sessions-heading">会话列表</div>
-          <button class="btn btn-primary btn-xs" id="chat-new-session" title="新建会话">
-            ${icon('plus', 12)} 新会话
-          </button>
+          <div class="pane-header-actions">
+            <button type="button" class="btn btn-primary btn-xs" id="chat-new-session" title="新建会话">
+              ${icon('plus', 12)} 新会话
+            </button>
+            <button type="button" class="icon-btn subtle" id="chat-collapse-sessions" title="收起会话栏">${icon('panelLeftClose', 15)}</button>
+          </div>
         </div>
         <div style="padding:8px 8px 4px">
           <div class="search-wrap">
@@ -253,14 +323,38 @@ function renderShell() {
         </div>
         <div class="pane-scroll" id="chat-sessions-list"></div>
       </aside>
+      <div class="pane-resizer" id="chat-resize-sessions" data-resize-pane="sessions" role="separator" aria-orientation="vertical"
+           aria-label="调整会话栏宽度" aria-controls="chat-sessions-col" tabindex="0" title="拖拽调整宽度，双击恢复默认"></div>
+      <div class="chat-mobile-backdrop hidden" aria-hidden="true"></div>
 
       <!-- Column 3: Conversation Stream & Composer -->
       <div class="chat-main-col" id="chat-main-col">
-        <div class="chat-header" id="chat-header"></div>
+        <div class="chat-header" id="chat-header">
+          <div class="chat-header-left">
+            <div class="chat-pane-toggles">
+              <button type="button" class="btn btn-xs" id="chat-toggle-targets" aria-controls="chat-targets-col"
+                      aria-pressed="false" title="收起/展开目标与 Worker 栏">${icon('server', 13)} <span>Worker</span></button>
+              <button type="button" class="btn btn-xs" id="chat-toggle-sessions" aria-controls="chat-sessions-col"
+                      aria-pressed="false" title="收起/展开会话栏">${icon('messagesSquare', 14)} <span>会话</span></button>
+            </div>
+            <div class="agent-avatar" style="width:26px;height:26px;border-radius:7px;font-size:11px"></div>
+            <div class="chat-header-info"></div>
+          </div>
+          <div class="chat-header-right">
+            <span class="pill tabular hidden" id="chat-tokens" title="当前会话上下文占用"></span>
+            <button type="button" class="btn btn-xs" id="chat-btn-todos" title="查看任务清单">
+              ${icon('listChecks', 13)} <span>任务</span>
+            </button>
+            <button type="button" class="icon-btn subtle" id="chat-btn-reload-tr" title="重新拉取对话记录">${icon('refresh', 14)}</button>
+          </div>
+        </div>
         <div id="chat-todos-drawer" class="hidden" style="border-bottom:1px solid var(--border-subtle);background:var(--bg-app);padding:10px 16px;max-height:180px;overflow-y:auto"></div>
 
         <div class="chat-stream" id="chat-stream">
-          <div class="chat-stream-inner" id="chat-stream-inner"></div>
+          <div class="chat-stream-inner" id="chat-stream-inner">
+            <div class="chat-stream-group" id="chat-stream-history"></div>
+            <div class="chat-stream-group" id="chat-stream-live"></div>
+          </div>
           <div class="chat-drop-overlay hidden" id="chat-drop-overlay">松开鼠标上传图片或文件到对话</div>
         </div>
 
@@ -339,22 +433,23 @@ function renderTargetsPane() {
       </div>`;
   };
 
-  if (!chatState.targets.length) {
-    list.innerHTML = '<div class="empty-state" style="padding:24px 8px"><div class="empty-state-desc">暂无可用目标</div></div>';
-    return;
-  }
-
-  list.innerHTML = `
+  const nextHtml = !chatState.targets.length
+    ? '<div class="empty-state" style="padding:24px 8px"><div class="empty-state-desc">暂无可用目标</div></div>'
+    : `
     ${routers.length ? `<div class="list-group-label"><span>主体助手</span></div>${routers.map(renderRow).join('')}` : ''}
     ${workers.length ? `<div class="list-group-label"><span>Workers</span><span>${workers.length}</span></div>${workers.map(renderRow).join('')}` : ''}
   `;
+
+  if (nextHtml === lastTargetsHtml) return;
+  lastTargetsHtml = nextHtml;
+  list.innerHTML = nextHtml;
+  if (!chatState.targets.length) return;
 
   list.querySelectorAll('[data-stop-prop]').forEach((el) => el.addEventListener('click', (e) => e.stopPropagation()));
   list.querySelectorAll('[data-select-target]').forEach((el) => {
     el.addEventListener('click', () => {
       const name = el.getAttribute('data-select-target');
-      chatState.mobilePane = null;
-      syncMobilePanes();
+      closeMobilePane();
       selectTarget(name);
     });
   });
@@ -372,7 +467,13 @@ function renderSessionsPane() {
   const list = container?.querySelector('#chat-sessions-list');
   const heading = container?.querySelector('#chat-sessions-heading');
   if (!list) return;
-  if (heading) heading.textContent = `${targetDisplayName(chatState.currentTarget)} · 会话`;
+  if (heading) {
+    const nextTitle = `${targetDisplayName(chatState.currentTarget)} · 会话`;
+    if (heading.textContent !== nextTitle) {
+      heading.textContent = nextTitle;
+      heading.title = nextTitle;
+    }
+  }
 
   const q = chatState.sessionSearch.trim().toLowerCase();
   const filtered = chatState.sessions.filter((s) => {
@@ -442,6 +543,8 @@ function renderSessionsPane() {
     html += '<div class="empty-state" style="padding:24px 10px"><div class="empty-state-desc">没有匹配的会话</div></div>';
   }
 
+  if (html === lastSessionsHtml) return;
+  lastSessionsHtml = html;
   list.innerHTML = html;
 
   list.querySelector('#chat-toggle-auto')?.addEventListener('click', () => {
@@ -453,8 +556,7 @@ function renderSessionsPane() {
   list.querySelectorAll('[data-select-sid]').forEach((el) => {
     el.addEventListener('click', () => {
       const sid = el.getAttribute('data-select-sid');
-      chatState.mobilePane = null;
-      syncMobilePanes();
+      closeMobilePane();
       loadSessionTranscript(sid);
     });
   });
@@ -536,50 +638,34 @@ function renderChatHeader() {
   if (!header) return;
   const t = getCurrentTargetObj();
   const todosCount = (chatState.todos?.todos || []).length;
+  const title = esc(targetDisplayName(chatState.currentTarget));
 
-  header.innerHTML = `
-    <div class="chat-header-left">
-      <div class="mobile-pane-btns">
-        <button type="button" class="btn btn-xs" id="mob-btn-targets">目标</button>
-        <button type="button" class="btn btn-xs" id="mob-btn-sessions">会话</button>
-      </div>
-      <div class="agent-avatar" style="width:26px;height:26px;border-radius:7px;font-size:11px">
-        ${targetAvatarInner(chatState.currentTarget)}
-      </div>
-      <div style="min-width:0">
-        <div style="display:flex;align-items:center;gap:6px">
-          <span class="chat-header-title">${esc(targetDisplayName(chatState.currentTarget))}</span>
-          ${t?.paused ? '<span class="pill amber">自动调度已 PAUSE（仍可手动对话）</span>' : ''}
-          ${t?.branch && t.branch !== '-' ? `<span class="pill">${icon('gitBranch', 11)} ${esc(t.branch)}</span>` : ''}
-        </div>
-        ${t?.cwd ? `<div class="chat-header-cwd" title="${esc(t.cwd)}">${esc(t.cwd)}</div>` : ''}
-      </div>
+  const nextAvatarHtml = targetAvatarInner(chatState.currentTarget);
+  if (nextAvatarHtml !== lastHeaderAvatarHtml) {
+    lastHeaderAvatarHtml = nextAvatarHtml;
+    header.querySelector('.agent-avatar').innerHTML = nextAvatarHtml;
+  }
+  const nextInfoHtml = `
+    <div class="chat-header-title-row">
+      <span class="chat-header-title" title="${title}">${title}</span>
+      ${t?.paused ? '<span class="pill amber">自动调度已 PAUSE（仍可手动对话）</span>' : ''}
+      ${t?.branch && t.branch !== '-' ? `<span class="pill" title="${esc(t.branch)}">${icon('gitBranch', 11)} ${esc(t.branch)}</span>` : ''}
     </div>
-    <div class="chat-header-right">
-      ${chatState.tokens ? `<span class="pill tabular" title="当前会话上下文占用">${esc(formatTokens(chatState.tokens))} · ${Number(chatState.percent || 0).toFixed(1)}%</span>` : ''}
-      <button type="button" class="btn btn-xs ${chatState.showTodos ? 'btn-primary' : ''}" id="chat-btn-todos" title="查看任务清单">
-        ${icon('listChecks', 13)} 任务${todosCount ? ` (${esc(todosCount)})` : ''}
-      </button>
-      <button type="button" class="icon-btn subtle" id="chat-btn-reload-tr" title="重新拉取对话记录">${icon('refresh', 14)}</button>
-    </div>`;
+    ${t?.cwd ? `<div class="chat-header-cwd" title="${esc(t.cwd)}">${esc(t.cwd)}</div>` : ''}`;
+  if (nextInfoHtml !== lastHeaderInfoHtml) {
+    lastHeaderInfoHtml = nextInfoHtml;
+    header.querySelector('.chat-header-info').innerHTML = nextInfoHtml;
+  }
 
-  header.querySelector('#mob-btn-targets')?.addEventListener('click', () => {
-    chatState.mobilePane = chatState.mobilePane === 'targets' ? null : 'targets';
-    syncMobilePanes();
-  });
-  header.querySelector('#mob-btn-sessions')?.addEventListener('click', () => {
-    chatState.mobilePane = chatState.mobilePane === 'sessions' ? null : 'sessions';
-    syncMobilePanes();
-  });
-  header.querySelector('#chat-btn-todos')?.addEventListener('click', () => {
-    chatState.showTodos = !chatState.showTodos;
-    renderTodosDrawer();
-    renderChatHeader();
-  });
-  header.querySelector('#chat-btn-reload-tr')?.addEventListener('click', () => {
-    if (chatState.currentSid) loadSessionTranscript(chatState.currentSid);
-    else selectTarget(chatState.currentTarget);
-  });
+  const tokens = header.querySelector('#chat-tokens');
+  tokens.classList.toggle('hidden', !chatState.tokens);
+  const nextTokensText = `${formatTokens(chatState.tokens)} · ${Number(chatState.percent || 0).toFixed(1)}%`;
+  if (tokens.textContent !== nextTokensText) tokens.textContent = nextTokensText;
+  const todos = header.querySelector('#chat-btn-todos');
+  todos.classList.toggle('btn-primary', chatState.showTodos);
+  const todosSpan = todos.querySelector('span');
+  const nextTodosText = todosCount ? `任务 (${todosCount})` : '任务';
+  if (todosSpan && todosSpan.textContent !== nextTodosText) todosSpan.textContent = nextTodosText;
 }
 
 function renderTodosDrawer() {
@@ -608,17 +694,52 @@ function renderTodosDrawer() {
     </div>`;
 }
 
+function cancelScheduledStreamRender() {
+  if (streamRenderTimer !== null) {
+    clearTimeout(streamRenderTimer);
+    streamRenderTimer = null;
+  }
+  if (streamRafId !== null) {
+    cancelAnimationFrame(streamRafId);
+    streamRafId = null;
+  }
+  streamPendingScroll = false;
+}
+
+function scheduleStreamRender(autoScroll = true) {
+  streamPendingScroll = streamPendingScroll || autoScroll;
+  if (streamRenderTimer !== null || streamRafId !== null) return;
+  const elapsed = performance.now() - lastStreamRenderTs;
+  const flush = () => {
+    streamRafId = null;
+    const shouldScroll = streamPendingScroll;
+    streamPendingScroll = false;
+    renderStream(shouldScroll);
+  };
+  if (elapsed >= STREAM_RENDER_MIN_MS) {
+    streamRafId = requestAnimationFrame(flush);
+  } else {
+    streamRenderTimer = setTimeout(() => {
+      streamRenderTimer = null;
+      streamRafId = requestAnimationFrame(flush);
+    }, STREAM_RENDER_MIN_MS - elapsed);
+  }
+}
+
 function renderStream(autoScroll = true) {
-  const inner = container?.querySelector('#chat-stream-inner');
+  cancelScheduledStreamRender();
+  const historyEl = container?.querySelector('#chat-stream-history');
+  const liveEl = container?.querySelector('#chat-stream-live');
   const scroller = container?.querySelector('#chat-stream');
-  if (!inner || !scroller) return;
+  if (!historyEl || !liveEl || !scroller) return;
 
   const wasNearBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 120;
-  const merged = mergeHistory(chatState.history);
+  const hasHistory = chatState.history.length > 0;
+  const hasLive = chatState.liveMessages.length > 0;
 
-  if (!merged.length && !chatState.liveMessages.length) {
+  if (!hasHistory && !hasLive) {
     const t = getCurrentTargetObj();
-    inner.innerHTML = `
+    const emptyHtml = `
       <div class="empty-state" style="padding:64px 20px">
         <div class="agent-avatar" style="width:52px;height:52px;border-radius:14px;font-size:18px">
           ${targetAvatarInner(chatState.currentTarget)}
@@ -629,6 +750,15 @@ function renderStream(autoScroll = true) {
           直接输入消息开始新会话；支持拖拽/粘贴图片文件，或输入 <code>/</code> 触发快捷命令与 Skills。
         </div>
       </div>`;
+    if (emptyHtml !== lastHistoryHtml) {
+      lastHistoryHtml = emptyHtml;
+      historyEl.innerHTML = emptyHtml;
+    }
+    if (lastLiveHtml !== '') {
+      lastLiveHtml = '';
+      liveEl.innerHTML = '';
+    }
+    lastStreamRenderTs = performance.now();
     return;
   }
 
@@ -657,13 +787,33 @@ function renderStream(autoScroll = true) {
       </div>`;
   };
 
-  let html = merged.map((m) => renderRow(m, true)).join('');
-  if (merged.length && chatState.liveMessages.length) {
-    html += '<div class="msg-divider">本次实时对话</div>';
+  let historyHtml = '';
+  if (hasHistory) {
+    if (cachedHistoryRef !== chatState.history || cachedHistoryTarget !== chatState.currentTarget) {
+      cachedHistoryRef = chatState.history;
+      cachedHistoryTarget = chatState.currentTarget;
+      cachedHistoryHtml = mergeHistory(chatState.history).map((m) => renderRow(m, true)).join('');
+    }
+    historyHtml = cachedHistoryHtml;
   }
-  html += chatState.liveMessages.map((m) => renderRow(m, m.finished !== false)).join('');
-  inner.innerHTML = html;
+  if (historyHtml !== lastHistoryHtml) {
+    lastHistoryHtml = historyHtml;
+    historyEl.innerHTML = historyHtml;
+  }
 
+  let liveHtml = '';
+  if (hasLive) {
+    if (hasHistory && chatState.liveMessages[0]?.role === 'user') {
+      liveHtml += '<div class="msg-divider">本次实时对话</div>';
+    }
+    liveHtml += chatState.liveMessages.map((m) => renderRow(m, m.finished !== false)).join('');
+  }
+  if (liveHtml !== lastLiveHtml) {
+    lastLiveHtml = liveHtml;
+    liveEl.innerHTML = liveHtml;
+  }
+
+  lastStreamRenderTs = performance.now();
   if (autoScroll && wasNearBottom) {
     scroller.scrollTop = scroller.scrollHeight;
   }
@@ -730,6 +880,7 @@ function renderComposerBar() {
     stopBtn.disabled = !chatState.currentJobId;
   }
   if (sendBtn) {
+    sendBtn.disabled = chatState.loading;
     sendBtn.innerHTML = chatState.streaming && chatState.currentJobId
       ? `${icon('bolt', 14)} 插话`
       : icon('arrowUp', 15);
@@ -860,11 +1011,152 @@ function renderAllPanes() {
   renderComposerBar();
 }
 
-function syncMobilePanes() {
-  const tc = container?.querySelector('#chat-targets-col');
-  const sc = container?.querySelector('#chat-sessions-col');
-  tc?.classList.toggle('mobile-show', chatState.mobilePane === 'targets');
-  sc?.classList.toggle('mobile-show', chatState.mobilePane === 'sessions');
+// Keep the user's requested widths separate from what fits beside the current nav rail.
+function syncPaneLayout() {
+  const layout = container.querySelector('.chat-layout');
+  const mobile = window.innerWidth <= 860;
+  if (!mobile) chatState.mobilePane = null;
+
+  const main = layout.querySelector('#chat-main-col');
+  main.inert = !!chatState.mobilePane;
+  layout.querySelector('.chat-mobile-backdrop').classList.toggle('hidden', !chatState.mobilePane);
+  const collapsedCount = mobile ? 0 : panes.filter((p) => p.collapsed).length;
+  layout.classList.toggle('panes-compact', collapsedCount === 1);
+  layout.classList.toggle('panes-focus', collapsedCount === 2);
+
+  for (const pane of panes) {
+    const open = mobile ? chatState.mobilePane === pane.name : !pane.collapsed;
+    if (!open && pane.col.contains(document.activeElement)) pane.toggle.focus();
+    pane.col.classList.toggle('is-collapsed', !mobile && pane.collapsed);
+    pane.col.classList.toggle('mobile-show', mobile && open);
+    pane.col.inert = !open;
+    pane.col.setAttribute('aria-hidden', String(!open));
+    pane.toggle.classList.toggle('active', open);
+    pane.toggle.setAttribute('aria-pressed', String(open));
+  }
+
+  // All tabs are initialized while hidden. Measure again on activation.
+  const layoutWidth = layout.getBoundingClientRect().width;
+  if (mobile || !layoutWidth) return;
+  let remaining = Math.max(0, Math.floor(layoutWidth) - MIN_MAIN_W);
+  const visible = panes.filter((p) => !p.collapsed);
+  let reserved = visible.reduce((sum, p) => sum + p.min, 0);
+  for (const pane of visible) {
+    const desired = pane.width ?? (window.innerWidth <= 1120 ? pane.narrowWidth : pane.defaultWidth);
+    // Reserve only the next pane's minimum so the divider can move in both directions
+    // even when the next pane is temporarily narrower than its saved preference.
+    pane.limit = remaining < reserved
+      ? Math.round(remaining * pane.min / reserved)
+      : Math.min(pane.max, remaining - reserved + pane.min);
+    pane.effective = Math.min(desired, pane.limit);
+    reserved -= pane.min;
+    remaining -= pane.effective;
+    const varName = `--chat-${pane.name}-w`;
+    const nextVal = `${pane.effective}px`;
+    if (layout.style.getPropertyValue(varName) !== nextVal) {
+      layout.style.setProperty(varName, nextVal);
+    }
+    const minVal = String(Math.min(pane.min, pane.effective));
+    const maxVal = String(pane.limit);
+    const nowVal = String(pane.effective);
+    if (pane.handle.getAttribute('aria-valuemin') !== minVal) pane.handle.setAttribute('aria-valuemin', minVal);
+    if (pane.handle.getAttribute('aria-valuemax') !== maxVal) pane.handle.setAttribute('aria-valuemax', maxVal);
+    if (pane.handle.getAttribute('aria-valuenow') !== nowVal) pane.handle.setAttribute('aria-valuenow', nowVal);
+  }
+}
+
+function closeMobilePane() {
+  if (!chatState.mobilePane) return;
+  chatState.mobilePane = null;
+  syncPaneLayout();
+}
+
+function togglePane(pane) {
+  if (window.innerWidth <= 860) {
+    chatState.mobilePane = chatState.mobilePane === pane.name ? null : pane.name;
+  } else {
+    pane.collapsed = !pane.collapsed;
+    lsSet(pane.collapsedKey, pane.collapsed);
+  }
+  syncPaneLayout();
+  if (chatState.mobilePane) pane.close.focus({ preventScroll: true });
+}
+
+function bindPaneResizer(layout, pane) {
+  const handle = pane.handle;
+  let drag = null;
+
+  function setWidth(width) {
+    if (!Number.isFinite(width) || pane.limit < pane.min) return;
+    const next = Math.max(pane.min, Math.min(pane.limit, Math.round(width)));
+    if (next === pane.effective) return;
+    // Returning to the starting point should also restore an unclamped preference.
+    pane.width = next === drag?.start ? drag.previous : next;
+    syncPaneLayout();
+  }
+
+  function resetWidth() {
+    pane.width = null;
+    try { localStorage.removeItem(pane.widthKey); } catch {}
+    syncPaneLayout();
+  }
+
+  handle.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0 || !e.isPrimary || layout.classList.contains('is-resizing')) return;
+    e.preventDefault();
+    handle.setPointerCapture(e.pointerId);
+    drag = { id: e.pointerId, x: e.clientX, start: pane.effective, previous: pane.width };
+    layout.classList.add('is-resizing');
+    handle.classList.add('dragging');
+  });
+  handle.addEventListener('pointermove', (e) => {
+    if (drag?.id === e.pointerId) setWidth(drag.start + e.clientX - drag.x);
+  });
+  function finish(e) {
+    if (drag?.id !== e.pointerId) return;
+    if (pane.width !== drag.previous && Number.isFinite(pane.width)) lsSet(pane.widthKey, pane.width);
+    drag = null;
+    layout.classList.remove('is-resizing');
+    handle.classList.remove('dragging');
+  }
+  handle.addEventListener('pointerup', finish);
+  handle.addEventListener('pointercancel', finish);
+  handle.addEventListener('lostpointercapture', finish);
+  handle.addEventListener('dblclick', resetWidth);
+  handle.addEventListener('keydown', (e) => {
+    if (e.key === 'Home' || e.key === '0') {
+      e.preventDefault();
+      resetWidth();
+    } else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+      e.preventDefault();
+      setWidth(pane.effective + (e.key === 'ArrowLeft' ? -16 : 16));
+      if (Number.isFinite(pane.width)) lsSet(pane.widthKey, pane.width);
+    }
+  });
+}
+
+function bindPaneEvents() {
+  const layout = container.querySelector('.chat-layout');
+  for (const pane of panes) {
+    pane.col = layout.querySelector(`#chat-${pane.name}-col`);
+    pane.toggle = layout.querySelector(`#chat-toggle-${pane.name}`);
+    pane.close = layout.querySelector(`#chat-collapse-${pane.name}`);
+    pane.handle = layout.querySelector(`#chat-resize-${pane.name}`);
+    pane.toggle.addEventListener('click', () => togglePane(pane));
+    pane.close.addEventListener('click', () => togglePane(pane));
+    bindPaneResizer(layout, pane);
+  }
+  layout.querySelector('.chat-mobile-backdrop').addEventListener('click', closeMobilePane);
+  layout.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') closeMobilePane();
+  });
+  paneObserver?.disconnect();
+  if (typeof ResizeObserver !== 'undefined') {
+    paneObserver = new ResizeObserver(syncPaneLayout);
+    paneObserver.observe(layout);
+  }
+  window.addEventListener('resize', syncPaneLayout);
+  syncPaneLayout();
 }
 
 function autoResizeTextarea(ta) {
@@ -873,6 +1165,17 @@ function autoResizeTextarea(ta) {
 }
 
 function bindStaticEvents() {
+  if (!container.querySelector('.chat-layout')) return;
+  bindPaneEvents();
+  container.querySelector('#chat-btn-todos').addEventListener('click', () => {
+    chatState.showTodos = !chatState.showTodos;
+    renderTodosDrawer();
+    renderChatHeader();
+  });
+  container.querySelector('#chat-btn-reload-tr').addEventListener('click', () => {
+    if (chatState.currentSid) loadSessionTranscript(chatState.currentSid, { force: true });
+    else selectTarget(chatState.currentTarget);
+  });
   container.querySelector('#chat-refresh-targets')?.addEventListener('click', () => refreshTargets(true));
   container.querySelector('#chat-new-session')?.addEventListener('click', () => startNewSession());
 
@@ -1025,9 +1328,12 @@ async function toggleTargetSchedule(name, wantRunning) {
 }
 
 function startNewSession() {
+  closeMobilePane();
   viewRevision++;
   detachStream();
+  chatState.loading = false;
   chatState.currentSid = null;
+  saveSelection(`sid.${chatState.currentTarget}`, '');
   chatState.history = [];
   chatState.liveMessages = [];
   chatState.tokens = 0;
@@ -1043,12 +1349,15 @@ async function selectTarget(name) {
   if (chatState.streaming && chatState.currentTarget === name) return;
   const revision = ++viewRevision;
   detachStream();
+  chatState.loading = true;
+  setJobs([]);
   chatState.sessions = [];
   chatState.config = null;
   chatState.commands = null;
   chatState.todos = null;
   chatState.model = '';
   chatState.currentTarget = name;
+  saveSelection('target', name);
   chatState.currentSid = null;
   chatState.history = [];
   chatState.liveMessages = [];
@@ -1058,57 +1367,101 @@ async function selectTarget(name) {
 
   try {
     const ov = await api.getTargetOverview(name);
-    if (chatState.currentTarget !== name) return;
+    if (viewRevision !== revision || chatState.currentTarget !== name) return;
+    chatState.loading = false;
     chatState.sessions = ov.sessions || [];
     chatState.commands = ov.commands || null;
     chatState.todos = ov.todos || { todos: [] };
     chatState.config = ov.config || null;
     chatState.model = ov.config?.model || '';
-    chatState.jobs = ov.jobs || [];
-    updateRunningSids(chatState.jobs);
+    setJobs(ov.jobs || []);
 
-    renderAllPanes();
-    // Auto-select latest session if available
-    if (viewRevision === revision && chatState.sessions.length) {
-      await loadSessionTranscript(chatState.sessions[0].id);
+    const saved = readSelection(`sid.${name}`);
+    if (findRunningJobForSession(chatState.jobs, saved) && !chatState.sessions.some((s) => s.id === saved)) {
+      chatState.sessions.unshift({ id: saved, title: '新会话' });
     }
+    renderAllPanes();
+    const session = chatState.sessions.find((s) => s.id === saved) || chatState.sessions[0];
+    if (session) await loadSessionTranscript(session.id);
   } catch (err) {
+    if (viewRevision !== revision) return;
+    chatState.loading = false;
+    renderComposerBar();
     showToast(`加载目标 ${name} 失败：${err.message}`, 'error');
   }
 }
 
-function updateRunningSids(jobs) {
+function setJobs(jobs) {
+  chatState.jobs = jobs;
   const s = new Set();
-  for (const j of jobs || []) {
+  for (const j of jobs) {
     if (j.state === 'running') {
-      const id = j.sid || j.resume;
-      if (id) s.add(id);
+      if (j.sid) s.add(j.sid);
+      if (j.resume) s.add(j.resume);
     }
   }
   if (chatState.streaming && chatState.currentSid) s.add(chatState.currentSid);
   chatState.runningSids = s;
 }
 
-async function loadSessionTranscript(sid) {
-  if (!sid || (chatState.streaming && chatState.currentSid === sid)) return;
-  const revision = ++viewRevision;
-  detachStream();
-  chatState.history = [];
-  chatState.tokens = 0;
-  chatState.percent = 0;
-  chatState.currentSid = sid;
+function findRunningJobForSession(jobs, sid) {
+  if (!sid) return null;
+  let latest = null;
+  for (const job of jobs) {
+    if (job.state !== 'running' || !job.id || (job.sid !== sid && job.resume !== sid)) continue;
+    if (!latest || Number(job.started || 0) > Number(latest.started || 0)) latest = job;
+  }
+  return latest;
+}
+
+function isCurrentView(target, sid, revision) {
+  return viewRevision === revision && chatState.currentTarget === target && chatState.currentSid === sid;
+}
+
+function applyTranscript(tr, sid) {
+  if ((tr.sid ?? tr.id) !== sid) throw new Error('返回的会话 ID 不匹配');
+  chatState.history = tr.messages || [];
   chatState.liveMessages = [];
+  chatState.tokens = tr.tokens || 0;
+  chatState.percent = tr.percent || 0;
+  if (tr.model) chatState.model = tr.model;
+}
+
+async function loadSessionTranscript(sid, { force = false, prefetchedJobs = null } = {}) {
+  if (!sid || (!force && chatState.streaming && chatState.currentSid === sid)) return;
+  const revision = ++viewRevision;
+  const target = chatState.currentTarget;
+  detachStream();
+  chatState.loading = true;
+  if (chatState.currentSid !== sid) {
+    chatState.history = [];
+    chatState.tokens = 0;
+    chatState.percent = 0;
+    chatState.liveMessages = [];
+  }
+  chatState.currentSid = sid;
+  saveSelection(`sid.${target}`, sid);
   renderAllPanes();
 
-  const target = chatState.currentTarget;
   try {
-    const tr = await api.getTranscript(target, sid, 500);
-    if (viewRevision !== revision || chatState.currentTarget !== target || chatState.currentSid !== sid) return;
-    if ((tr.sid ?? tr.id) !== sid) throw new Error('返回的会话 ID 不匹配');
-    chatState.history = tr.messages || [];
-    chatState.tokens = tr.tokens || 0;
-    chatState.percent = tr.percent || 0;
-    if (tr.model) chatState.model = tr.model;
+    let jobs = prefetchedJobs;
+    if (!jobs) {
+      try { jobs = (await api.getJobs(target)).jobs; } catch { jobs = chatState.jobs; }
+    }
+    if (!isCurrentView(target, sid, revision)) return;
+    setJobs(jobs || []);
+    renderSessionsPane();
+    const runningJob = findRunningJobForSession(chatState.jobs, sid);
+    const tr = await api.getTranscript(target, sid, 500, runningJob ? runningJob.id : '');
+    if (!isCurrentView(target, sid, revision)) return;
+    applyTranscript(tr, sid);
+    chatState.loading = false;
+    if (runningJob) {
+      const offset = tr.cursor?.offset;
+      const startOffset = Number.isSafeInteger(offset) && offset >= 0 ? offset : 0;
+      attachToRunningJob(target, sid, runningJob.id, startOffset, revision);
+      return;
+    }
     renderChatHeader();
     renderComposerBar();
     renderStream(false);
@@ -1116,12 +1469,17 @@ async function loadSessionTranscript(sid) {
     const scroller = container?.querySelector('#chat-stream');
     if (scroller) scroller.scrollTop = scroller.scrollHeight;
   } catch (err) {
-    if (viewRevision === revision) showToast(`加载对话历史失败：${err.message}`, 'error');
+    if (!isCurrentView(target, sid, revision)) return;
+    chatState.loading = false;
+    renderComposerBar();
+    showToast(`加载对话历史失败：${err.message}`, 'error');
   }
 }
 
 function detachStream() {
+  // Abort the fetch only. Only the explicit Stop button issues a cancel request.
   chatState.abortController?.abort();
+  for (const msg of chatState.liveMessages) msg.finished = true;
   chatState.abortController = null;
   chatState.streaming = false;
   chatState.currentJobId = null;
@@ -1150,6 +1508,7 @@ async function handleSend() {
     startNewSession();
     return;
   }
+  if (chatState.loading) return;
 
   // Steering / inject if currently streaming
   if (chatState.streaming && chatState.currentJobId) {
@@ -1158,7 +1517,7 @@ async function handleSend() {
     const controller = chatState.abortController;
     try {
       await api.injectJob(chatState.currentJobId, text);
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || chatState.abortController !== controller) return;
       chatState.liveMessages.push({
         role: 'user',
         blocks: [{ kind: 'text', text: `[插话] ${text}` }],
@@ -1167,6 +1526,7 @@ async function handleSend() {
       renderStream(true);
       showToast('已发送运行中插话', 'success');
     } catch (err) {
+      if (controller.signal.aborted || chatState.abortController !== controller) return;
       showToast(`插话失败：${err.message}`, 'error');
       inp.value = text;
     }
@@ -1174,7 +1534,7 @@ async function handleSend() {
   }
 
   if (chatState.streaming) return; // The start request has not returned its job ID yet.
-  viewRevision++;
+  const revision = ++viewRevision;
   const images = chatState.attachments.map((a) => a.path);
   const attachNames = chatState.attachments.map((a) => a.orig_name || a.name);
   inp.value = '';
@@ -1194,22 +1554,6 @@ async function handleSend() {
     finished: true,
   });
 
-  const assistantMsg = {
-    role: 'assistant',
-    blocks: [],
-    finished: false,
-  };
-  chatState.liveMessages.push(assistantMsg);
-  chatState.streaming = true;
-  chatState.currentJobId = null;
-  const controller = new AbortController();
-  chatState.abortController = controller;
-
-  renderComposerBar();
-  renderStream(true);
-  const scroller = container?.querySelector('#chat-stream');
-  if (scroller) scroller.scrollTop = scroller.scrollHeight;
-
   const target = chatState.currentTarget;
   const payload = {
     prompt: text || '请查看我上传的附件。',
@@ -1220,61 +1564,125 @@ async function handleSend() {
     effort: chatState.config?.effort || undefined,
   };
 
+  await attachJobStream(target, revision, { payload });
+}
+
+function attachToRunningJob(target, sid, jobId, startOffset, revision) {
+  if (!isCurrentView(target, sid, revision)) return;
+  return attachJobStream(target, revision, { jobId, startOffset });
+}
+
+// Both POST /send and GET /stream own the view only until a switch or a newer turn.
+async function attachJobStream(target, revision, { payload, jobId = null, startOffset = 0 }) {
+  const controller = new AbortController();
+  const ownsView = () => !controller.signal.aborted && viewRevision === revision
+    && chatState.currentTarget === target && chatState.abortController === controller;
+  const assistantMsg = { role: 'assistant', blocks: [], finished: false };
+  chatState.liveMessages.push(assistantMsg);
+  chatState.streaming = true;
+  chatState.currentJobId = jobId;
+  chatState.abortController = controller;
+  renderChatHeader();
+  renderComposerBar();
+  renderStream(true);
+  const scroller = container?.querySelector('#chat-stream');
+  if (scroller) scroller.scrollTop = scroller.scrollHeight;
+
+  function updateJob(data) {
+    const id = data.job_id || chatState.currentJobId;
+    const sid = data.session_id || chatState.currentSid;
+    const sessionChanged = sid !== chatState.currentSid;
+    chatState.currentJobId = id;
+    if (sessionChanged) {
+      chatState.currentSid = sid;
+      saveSelection(`sid.${target}`, sid);
+      if (!chatState.sessions.some((s) => s.id === sid)) {
+        chatState.sessions.unshift({ id: sid, title: payload?.prompt.slice(0, 60) || '新会话' });
+      }
+      refreshSessions(target, revision);
+    }
+    const prev = chatState.jobs.find((j) => j.id === id);
+    if (id && (sessionChanged || prev?.state !== 'running' || prev.sid !== sid)) {
+      const job = {
+        ...prev, id, target, state: 'running', sid,
+        resume: payload?.resume ?? prev?.resume ?? '',
+        started: prev?.started ?? Date.now() / 1000,
+      };
+      setJobs([job, ...chatState.jobs.filter((j) => j.id !== id)]);
+      renderSessionsPane();
+    }
+  }
+
+  function finish(done) {
+    if (!ownsView()) return;
+    const id = chatState.currentJobId;
+    assistantMsg.finished = true;
+    chatState.streaming = false;
+    chatState.currentJobId = null;
+    chatState.abortController = null;
+    if (done?.state === 'failed' && (done.error || !assistantMsg.blocks.some((b) => b.error || b.kind === 'error'))) {
+      assistantMsg.blocks.push({ kind: 'error', text: done.error || '任务执行失败' });
+    }
+    if (done && id) {
+      setJobs(chatState.jobs.map((j) => j.id === id ? { ...j, state: done.state } : j));
+      renderSessionsPane();
+    }
+    renderComposerBar();
+    renderStream(true);
+    refreshAfterTurn(target, chatState.currentSid, revision, id, done?.state);
+  }
+
+  const handlers = {
+    signal: controller.signal,
+    onEvent(eventName, data) {
+      if (!ownsView() || !data || typeof data !== 'object') return;
+      if (eventName === 'job' || eventName === 'meta') {
+        const changed = (data.session_id && data.session_id !== chatState.currentSid)
+          || (data.job_id && data.job_id !== chatState.currentJobId)
+          || (data.model && data.model !== chatState.model);
+        updateJob(data);
+        if (data.tokens != null) chatState.tokens = data.tokens;
+        if (data.percent != null) chatState.percent = data.percent;
+        if (data.model) chatState.model = data.model;
+        if (data.tokens != null || data.percent != null) renderChatHeader();
+        if (changed) renderComposerBar();
+      } else if (eventName === 'delta') {
+        applyDeltaBlock(assistantMsg, data);
+        scheduleStreamRender(true);
+      } else if (eventName === 'error') {
+        assistantMsg.blocks.push({ kind: 'error', text: data.error || '读取任务事件失败' });
+        renderStream(true);
+      } else if (eventName === 'done') {
+        if (data.session_id && data.session_id !== chatState.currentSid) updateJob(data);
+        finish(data);
+      }
+    },
+  };
   try {
-    await api.sendChatSSE(target, payload, {
-      signal: controller.signal,
-      onEvent: (eventName, data) => {
-        if (controller.signal.aborted || !data || typeof data !== 'object') return;
-        if (eventName === 'job') {
-          chatState.currentJobId = data.job_id || null;
-          renderComposerBar();
-        } else if (eventName === 'meta') {
-          if (data.session_id) chatState.currentSid = data.session_id;
-          if (data.tokens) chatState.tokens = data.tokens;
-          if (data.percent != null) chatState.percent = data.percent;
-          if (data.model) chatState.model = data.model;
-          renderChatHeader();
-          renderComposerBar();
-        } else if (eventName === 'delta') {
-          applyDeltaBlock(assistantMsg, data);
-          renderStream(true);
-        } else if (eventName === 'error') {
-          assistantMsg.blocks.push({ kind: 'error', text: data.error || '读取任务事件失败' });
-          renderStream(true);
-        } else if (eventName === 'done') {
-          if (data.session_id) chatState.currentSid = data.session_id;
-          if (data.state === 'failed' && data.error) {
-            assistantMsg.blocks.push({ kind: 'error', text: data.error });
-          }
-          assistantMsg.finished = true;
-          chatState.streaming = false;
-          chatState.currentJobId = null;
-          renderComposerBar();
-          renderStream(true);
-        }
-      },
-    });
+    if (payload) await api.sendChatSSE(target, payload, handlers);
+    else await api.streamJobSSE(jobId, startOffset, handlers);
   } catch (err) {
-    if (!controller.signal.aborted && err.name !== 'AbortError') {
+    if (ownsView() && err.name !== 'AbortError') {
       assistantMsg.blocks.push({ kind: 'error', text: err.message || '流式连接中断' });
-      showToast(`发送失败：${err.message}`, 'error');
+      showToast(`流式连接失败：${err.message}`, 'error');
     }
   } finally {
-    assistantMsg.finished = true;
-    if (chatState.abortController === controller) {
-      chatState.streaming = false;
-      chatState.currentJobId = null;
-      chatState.abortController = null;
-      renderComposerBar();
-      renderStream(true);
-      refreshAfterTurn(target);
-    }
+    finish();
   }
 }
 
 function applyDeltaBlock(msg, delta) {
   const kind = delta.kind || 'text';
   const text = delta.text || '';
+  if (kind === 'tool' && delta.tool_id) {
+    const tool = msg.blocks.find((b) => b.kind === 'tool' && b.toolId === delta.tool_id);
+    if (tool) {
+      if (delta.name) tool.name = delta.name;
+      if (text) tool.text = text;
+      if (delta.todos) tool.todos = delta.todos;
+      return;
+    }
+  }
   if (kind === 'text' || kind === 'thinking') {
     // Claude streams indexed partial blocks, then confirms them in an assistant message.
     const matches = (b) => b.partial && b.kind === kind
@@ -1305,22 +1713,102 @@ function applyDeltaBlock(msg, delta) {
     partial: !!delta.append,
     messageId: delta.message_id,
     blockIndex: delta.block_index,
+    toolId: delta.tool_id || undefined,
     name: delta.name || undefined,
     error: !!delta.error,
     todos: delta.todos || undefined,
   });
 }
 
-async function refreshAfterTurn(target) {
+async function refreshSessions(target, revision) {
+  const request = ++sessionsRequest;
   try {
-    const [tRes, sRes] = await Promise.all([api.getTargets(), api.getSessions(target)]);
-    chatState.targets = tRes.targets || chatState.targets;
-    if (chatState.currentTarget === target) {
-      chatState.sessions = sRes.sessions || chatState.sessions;
-    }
-    renderTargetsPane();
+    const { sessions } = await api.getSessions(target);
+    if (request !== sessionsRequest || viewRevision !== revision || chatState.currentTarget !== target) return;
+    // Metadata can reach SSE before the new session appears in the index.
+    const listed = new Set(sessions.map((s) => s.id));
+    const pending = chatState.sessions.filter((s) => chatState.runningSids.has(s.id) && !listed.has(s.id));
+    chatState.sessions = [...pending, ...sessions];
     renderSessionsPane();
   } catch {}
+}
+
+// Leave the rendered turn in place until the matching persisted version is ready.
+async function refreshTranscript(target, sid, revision) {
+  if (!sid || !isCurrentView(target, sid, revision) || chatState.streaming) return;
+  try {
+    const tr = await api.getTranscript(target, sid, 500);
+    if (!isCurrentView(target, sid, revision) || chatState.streaming || !tr.messages?.length) return;
+    const lastText = (m) => m?.blocks?.findLast((b) => b.kind === 'text')?.text?.trim();
+    const reply = lastText(chatState.liveMessages.findLast((m) => m.role === 'assistant'));
+    if (reply) {
+      const last = tr.messages.at(-1);
+      const persisted = lastText(last);
+      if (last.role === 'user' || !persisted) return;
+      // Don't replace the live answer with the previous turn during a delayed write.
+      if (persisted !== reply && tr.messages.length === chatState.history.length
+          && persisted === lastText(chatState.history.at(-1))) return;
+    }
+    applyTranscript(tr, sid);
+    renderChatHeader();
+    renderComposerBar();
+    renderStream(true);
+  } catch {}
+}
+
+async function refreshJobs(target, revision) {
+  const controller = chatState.abortController;
+  // A jobs query can take longer than the polling interval.
+  if (pendingJobs?.revision === revision && pendingJobs.controller === controller) return;
+  const request = { revision, controller };
+  pendingJobs = request;
+  try {
+    const { jobs } = await api.getJobs(target);
+    if (request !== pendingJobs || revision !== viewRevision || chatState.currentTarget !== target
+        || chatState.abortController !== controller) return;
+    // A poll started before job/meta must not remove the live stream's SID.
+    const active = controller && chatState.jobs.find((j) => j.id === chatState.currentJobId);
+    if (active) {
+      const index = jobs.findIndex((j) => j.id === active.id);
+      if (index < 0) jobs.unshift(active);
+      else if (jobs[index].state === 'running' && !jobs[index].sid) jobs[index].sid = active.sid;
+    }
+    setJobs(jobs);
+    renderSessionsPane();
+    return jobs;
+  } catch {
+    // Retain the previous snapshot on a transient network failure.
+  } finally {
+    if (pendingJobs === request) pendingJobs = null;
+  }
+}
+
+async function refreshAfterTurn(target, sid, revision, jobId, terminalState) {
+  refreshTargets(false);
+  refreshSessions(target, revision);
+  const jobs = refreshJobs(target, revision);
+  if (!jobId || !sid) return;
+  // A disconnected browser may have missed done. A still-running job is
+  // reattached by the next poll, never in a tight loop on stream errors.
+  const state = terminalState || (await jobs)?.find((j) => j.id === jobId)?.state;
+  if (state === 'done' || state === 'cancelled') await refreshTranscript(target, sid, revision);
+}
+
+async function syncCurrentTargetJobs() {
+  if (chatState.loading) return;
+  const { currentTarget: target, currentSid: sid, runningSids } = chatState;
+  const revision = viewRevision;
+  const jobs = await refreshJobs(target, revision);
+  if (!jobs || !isCurrentView(target, sid, revision)) return;
+  const finished = [...runningSids].some((s) => !chatState.runningSids.has(s));
+  const missing = [...chatState.runningSids].some((s) => !chatState.sessions.some((row) => row.id === s));
+  if (finished || missing) refreshSessions(target, revision);
+  if (!sid || chatState.streaming) return;
+  if (findRunningJobForSession(jobs, sid)) {
+    await loadSessionTranscript(sid, { prefetchedJobs: jobs });
+  } else if (runningSids.has(sid)) {
+    await refreshTranscript(target, sid, revision);
+  }
 }
 
 async function refreshTargets(toastOnErr = false) {
@@ -1341,7 +1829,7 @@ async function refreshTargets(toastOnErr = false) {
     state.targets = list;
     const runningCount = list.filter((t) => t.running).length;
     setBadge('chat', runningCount > 0 ? 1 : null, 'dot');
-    if (list.length && !list.some((t) => t.name === chatState.currentTarget)) {
+    if (!viewRevision && list.length && !list.some((t) => t.name === chatState.currentTarget)) {
       chatState.currentTarget = list[0].name;
     }
     renderTargetsPane();
@@ -1351,12 +1839,52 @@ async function refreshTargets(toastOnErr = false) {
   }
 }
 
+function isChatBusy() {
+  return chatState.streaming
+    || chatState.runningSids.size > 0
+    || chatState.targets.some((t) => t.running);
+}
+
+function scheduleChatPoll(delayMs = null) {
+  if (pollTimer !== null) {
+    clearTimeout(pollTimer);
+    pollTimer = null;
+  }
+  if (document.hidden || state.activeTab !== 'chat') return;
+  const wait = delayMs ?? (isChatBusy() ? 10000 : 25000);
+  pollTimer = setTimeout(async () => {
+    pollTimer = null;
+    if (state.activeTab !== 'chat' || document.hidden) return;
+    lastPollAt = Date.now();
+    await Promise.all([refreshTargets(false), syncCurrentTargetJobs()]);
+    if (state.activeTab === 'chat' && !document.hidden) {
+      scheduleChatPoll();
+    }
+  }, wait);
+}
+
 export function initChat(el) {
   container = el;
   renderShell();
+  if (!visibilityBound) {
+    visibilityBound = true;
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        if (pollTimer !== null) {
+          clearTimeout(pollTimer);
+          pollTimer = null;
+        }
+      } else if (state.activeTab === 'chat') {
+        const stale = Date.now() - lastPollAt >= 8000;
+        scheduleChatPoll(stale ? 200 : null);
+      }
+    });
+  }
 }
 
 export async function onActivateChat() {
+  syncPaneLayout();
+  lastPollAt = Date.now();
   await refreshTargets(false);
   const desired = state.pendingChatTarget;
   if (desired) {
@@ -1378,11 +1906,5 @@ export async function onActivateChat() {
     }
   }
 
-  if (!pollTimer) {
-    pollTimer = setInterval(() => {
-      if (state.activeTab === 'chat' && !document.hidden) {
-        refreshTargets(false);
-      }
-    }, 10000);
-  }
+  scheduleChatPoll();
 }

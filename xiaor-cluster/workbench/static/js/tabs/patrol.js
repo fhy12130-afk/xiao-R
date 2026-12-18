@@ -591,9 +591,9 @@ async function loadAll() {
 
 export function initPatrol(el) {
   container = el;
-  render();
 }
 
 export async function onActivatePatrol() {
+  if (!pState.draftPatrol) render();
   await loadAll();
 }

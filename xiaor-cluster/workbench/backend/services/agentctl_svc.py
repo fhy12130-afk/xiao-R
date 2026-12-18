@@ -145,6 +145,16 @@ def read_job_error(cfg: Settings, jid: str) -> str:
 # ---------------- Stream-JSON normalizer ----------------
 
 
+def _agy_tool_detail(params: Any) -> str:
+    if isinstance(params, dict):
+        for key in ("CommandLine", "command", "Path", "file_path", "path", "TargetFile",
+                    "SearchPath", "Query", "query", "pattern", "prompt", "description"):
+            value = params.get(key)
+            if isinstance(value, str) and value:
+                return value[:500]
+    return json.dumps(params, ensure_ascii=False, separators=(",", ":"))[:400]
+
+
 def normalize_stream_line(raw_line: str, offset: int) -> list[tuple[str, dict[str, Any]]]:
     """Normalize a raw line from Claude / Codex / Gemini / router stream-json.
 
@@ -158,7 +168,10 @@ def normalize_stream_line(raw_line: str, offset: int) -> list[tuple[str, dict[st
     if not isinstance(obj, dict):
         return events
 
-    sid = obj.get("session_id") or obj.get("thread_id") or obj.get("conversation_id")
+    su_obj = obj["step_update"] if isinstance(obj.get("step_update"), dict) else {}
+    res_obj = obj["result"] if isinstance(obj.get("result"), dict) else {}
+    sid = (obj.get("session_id") or obj.get("thread_id") or obj.get("conversation_id")
+           or su_obj.get("conversation_id") or res_obj.get("conversation_id"))
     if sid:
         meta_ev: dict[str, Any] = {"session_id": sid, "offset": offset}
         if obj.get("model"):
@@ -268,6 +281,7 @@ def normalize_stream_line(raw_line: str, offset: int) -> list[tuple[str, dict[st
                             {
                                 "kind": "result",
                                 "text": txt[:1000],
+                                "tool_id": b.get("tool_use_id", ""),
                                 "error": bool(b.get("is_error")),
                                 "append": False,
                                 "offset": offset,
@@ -314,7 +328,37 @@ def normalize_stream_line(raw_line: str, offset: int) -> list[tuple[str, dict[st
 
     # 5. Gemini (agy) stream-json events
     agy_ev = obj.get("event")
-    if agy_ev == "message" and isinstance(obj.get("content"), str):
+    if agy_ev == "step_update" and su_obj:
+        # result.usage is cumulative across steps, not the current context size.
+        usage = su_obj.get("usage")
+        if isinstance(usage, dict):
+            try:
+                tokens = int(usage.get("input_tokens") or 0) + int(usage.get("cache_read_tokens") or 0)
+            except (ValueError, TypeError, OverflowError):
+                tokens = 0
+            if tokens > 0:
+                events.append(("meta", {
+                    "tokens": tokens, "percent": round(tokens * 100.0 / 1_000_000, 1), "offset": offset,
+                }))
+        if su_obj.get("step_type") == "tool":
+            si = su_obj.get("step_index")
+            tool_id = f"agy-step-{si}" if si is not None else ""
+            ti = su_obj["tool_info"] if isinstance(su_obj.get("tool_info"), dict) else {}
+            if su_obj.get("state") == "ACTIVE":
+                events.append(("delta", {
+                    "kind": "tool", "name": su_obj.get("tool_name") or ti.get("name") or "tool",
+                    "text": _agy_tool_detail(ti.get("parameters") or {}),
+                    "tool_id": tool_id, "append": False, "offset": offset,
+                }))
+            elif su_obj.get("state") == "DONE":
+                out = ti.get("error") or ti.get("output")
+                if out:
+                    out_txt = out if isinstance(out, str) else json.dumps(out, ensure_ascii=False)
+                    events.append(("delta", {
+                        "kind": "result", "text": out_txt[:1000], "tool_id": tool_id,
+                        "error": bool(ti.get("error") or ti.get("is_error")), "append": False, "offset": offset,
+                    }))
+    elif agy_ev == "message" and isinstance(obj.get("content"), str):
         events.append(("delta", {"kind": "text", "text": obj["content"], "append": True, "offset": offset}))
     elif agy_ev == "thought" and isinstance(obj.get("content"), str):
         events.append(("delta", {"kind": "thinking", "text": obj["content"], "append": True, "offset": offset}))
@@ -332,13 +376,16 @@ def normalize_stream_line(raw_line: str, offset: int) -> list[tuple[str, dict[st
             )
         )
     elif agy_ev == "result":
-        res = obj.get("result") or {}
-        if res.get("status") == "ERROR" and res.get("error"):
+        if res_obj.get("status") == "ERROR" and res_obj.get("error"):
             events.append(
-                ("delta", {"kind": "result", "text": str(res["error"])[:800], "error": True, "append": False, "offset": offset})
+                ("delta", {"kind": "result", "text": str(res_obj["error"])[:800], "error": True, "append": False, "offset": offset})
             )
-        elif res.get("text"):
-            events.append(("delta", {"kind": "text", "text": str(res["text"]), "append": False, "complete": True, "offset": offset}))
+        else:
+            resp_txt = res_obj.get("response") or res_obj.get("text") or ""
+            if resp_txt:
+                events.append(("delta", {
+                    "kind": "text", "text": str(resp_txt), "append": False, "complete": True, "offset": offset,
+                }))
         return events
 
     # 6. Result event with error

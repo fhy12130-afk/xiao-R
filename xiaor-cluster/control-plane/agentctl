@@ -842,7 +842,8 @@ def norm_blocks(cont):
         elif bt == "tool_use":
             inp = b.get("input") or {}
             detail = ""
-            for k in ("command", "file_path", "path", "pattern", "query", "prompt", "description"):
+            for k in ("CommandLine", "command", "Path", "file_path", "path", "TargetFile",
+                      "SearchPath", "Query", "query", "pattern", "prompt", "description"):
                 v = inp.get(k)
                 if isinstance(v, str) and v:
                     detail = v
@@ -851,6 +852,7 @@ def norm_blocks(cont):
                 "kind": "tool",
                 "name": b.get("name", "?"),
                 "text": detail[:400],
+                **({"toolId": b["id"]} if b.get("id") else {}),
                 "todos": inp.get("todos") if b.get("name") == "TodoWrite" else None,
             })
         elif bt == "tool_result":
@@ -860,7 +862,10 @@ def norm_blocks(cont):
                 txt = c
             elif isinstance(c, list):
                 txt = " ".join(x.get("text", "") for x in c if isinstance(x, dict))
-            out.append({"kind": "result", "text": txt[:800], "error": bool(b.get("is_error"))})
+            out.append({
+                "kind": "result", "text": txt[:800], "error": bool(b.get("is_error")),
+                **({"toolId": b["tool_use_id"]} if b.get("tool_use_id") else {}),
+            })
     return out
 
 
@@ -885,8 +890,11 @@ def transcript_cursor(rows, jid):
                     event = json.loads(line)
                 except ValueError:
                     break
+                if not isinstance(event, dict):
+                    break
                 kind = event.get('type')
-                inner = event.get('event') or {}
+                raw_ev = event.get('event')
+                inner = raw_ev if isinstance(raw_ev, dict) else {}
                 if kind == 'stream_event' and inner.get('type') == 'content_block_delta':
                     if f"{event.get('api_message_id')}:{inner.get('index')}" not in blocks:
                         break
@@ -896,7 +904,9 @@ def transcript_cursor(rows, jid):
                     content = (event.get('message') or {}).get('content') or []
                     if any(isinstance(block, dict) and block.get('type') == 'text' for block in content):
                         answer_in_history = True
-                elif kind == 'result':
+                elif kind in ('result', 'item.completed'):
+                    break
+                elif isinstance(raw_ev, str) and raw_ev in ('step_update', 'message', 'thought', 'tool_use', 'result'):
                     break
                 offset += len(line)
     except FileNotFoundError:
@@ -945,6 +955,11 @@ def cmd_transcript(args):
         return
 
     rows = read_jsonl(path)
+    cursor = None
+    if len(args) == 5 and args[3] == '--job' and re.fullmatch(r'[0-9]{8}-[0-9]{6}-[0-9a-f]{6}', args[4]):
+        jid = args[4]
+        if sid == session_id_of(path) and job_meta(jid).get('target') == name and job_sid(jid) == sid:
+            cursor = transcript_cursor(rows, jid)
     if _is_codex_rollout(path, rows):
         msgs = []
         model = ""
@@ -967,7 +982,7 @@ def cmd_transcript(args):
                     msgs.append({"role": "tool", "blocks": [{"kind": "result", "text": str(pl.get("output", ""))[:1200]}], "ts": ts})
         json.dump({
             "id": session_id_of(path),
-            "cursor": None,
+            "cursor": cursor,
             "model": model or "codex",
             "messages": msgs[-limit:],
             **codex_context(rows),
@@ -1000,11 +1015,6 @@ def cmd_transcript(args):
             if text_blocks:
                 msgs.append({"role": m.get("role", t), "blocks": text_blocks,
                              "ts": o.get("timestamp", "")})
-    cursor = None
-    if len(args) == 5 and args[3] == '--job' and re.fullmatch(r'[0-9]{8}-[0-9]{6}-[0-9a-f]{6}', args[4]):
-        jid = args[4]
-        if sid == session_id_of(path) and job_meta(jid).get('target') == name and job_sid(jid) == sid:
-            cursor = transcript_cursor(rows, jid)
     json.dump({
         "id": session_id_of(path),
         "cursor": cursor,
@@ -1767,12 +1777,12 @@ def cmd_send(args, fifo=None):
                 })
             # agy 的 result.usage 是整场所有步骤的累计和（会导致上下文显示 200%+ 溢出）；
             # 真实当前上下文占用取最后一步 step_update.usage 的单步 input_tokens + cache_read_tokens。
-            _u = agy_last_step_usage or res_obj.get("usage") or {}
+            _u = agy_last_step_usage or {}
             _blocks = list(agy_tools)
-            _resp_txt = (res_obj.get("response") or "").strip()
+            _resp_txt = str(res_obj.get("response") or res_obj.get("text") or "").strip()
             if not _resp_txt and agy_stalled_reason:
                 _resp_txt = f"[agy 工具卡死中止] {agy_stalled_reason}"
-            elif not _resp_txt and res_obj.get("error"):
+            elif res_obj.get("error") and (res_obj.get("status") == "ERROR" or not _resp_txt):
                 _resp_txt = f"[agy 错误] {res_obj.get('error')}"
             if _resp_txt:
                 _blocks.append({"type": "text", "text": _resp_txt})
@@ -3196,6 +3206,9 @@ def _events_sid(jid, *, latest=False):
                 if not isinstance(event, dict):
                     continue
                 value = event.get("session_id") or event.get("thread_id") or event.get("conversation_id")
+                kind = event.get("event")
+                if not value and kind in ("step_update", "result") and isinstance(event.get(kind), dict):
+                    value = event[kind].get("conversation_id")
                 if isinstance(value, str) and value:
                     sid = value
                     if not latest:

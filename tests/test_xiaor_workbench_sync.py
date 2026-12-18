@@ -357,6 +357,123 @@ def test_explicit_missing_session_is_404(bench, monkeypatch, parsed, code):
     assert response.status_code == 404 and response.json()["code"] == "SESSION_NOT_FOUND"
 
 
+def test_agy_step_update_tool_and_context(bench):
+    normalize = bench.main.chat.normalize_stream_line
+    step = {
+        "conversation_id": "conv", "step_index": 140, "step_type": "tool",
+        "state": "ACTIVE", "tool_name": "run_command",
+        "tool_info": {"parameters": {"Path": "/tmp", "CommandLine": "echo 你好"}},
+        "usage": {"input_tokens": 12345, "cache_read_tokens": 30000, "output_tokens": 5000},
+    }
+    assert normalize(json.dumps({"event": "step_update", "step_update": step}), 203) == [
+        ("meta", {"session_id": "conv", "offset": 203}),
+        ("meta", {"tokens": 42345, "percent": 4.2, "offset": 203}),
+        ("delta", {"kind": "tool", "name": "run_command", "text": "echo 你好",
+                   "tool_id": "agy-step-140", "append": False, "offset": 203}),
+    ]
+    step.update(state="DONE", usage={}, tool_info={"output": "你好"})
+    assert normalize(json.dumps({"event": "step_update", "step_update": step}), 345) == [
+        ("meta", {"session_id": "conv", "offset": 345}),
+        ("delta", {"kind": "result", "text": "你好", "error": False,
+                   "tool_id": "agy-step-140", "append": False, "offset": 345}),
+    ]
+
+
+def test_agy_tool_fallback_summary_and_error(bench):
+    normalize = bench.main.chat.normalize_stream_line
+    step = {"step_index": 0, "step_type": "tool", "state": "ACTIVE",
+            "tool_info": {"name": "lookup", "parameters": {"ids": [1, 2]}}}
+    raw = {"event": "step_update", "step_update": step}
+    assert normalize(json.dumps(raw), 10) == [
+        ("delta", {"kind": "tool", "name": "lookup", "text": '{"ids":[1,2]}',
+                   "tool_id": "agy-step-0", "append": False, "offset": 10}),
+    ]
+    step.update(state="DONE", tool_info={"output": ""})
+    assert normalize(json.dumps(raw), 20) == []
+    step["tool_info"] = {"error": "错" * 1100, "output": "忽略"}
+    assert normalize(json.dumps(raw), 30) == [
+        ("delta", {"kind": "result", "text": "错" * 1000, "error": True,
+                   "tool_id": "agy-step-0", "append": False, "offset": 30}),
+    ]
+
+
+def test_agy_agent_response_only_updates_context(bench):
+    step = {"step_type": "agent_response", "state": "DONE", "response": "等待最终结果",
+            "usage": {"input_tokens": 5000, "cache_read_tokens": 2500}}
+    raw = {"event": "step_update", "step_update": step, "conversation_id": "conv"}
+    assert bench.main.chat.normalize_stream_line(json.dumps(raw), 120) == [
+        ("meta", {"session_id": "conv", "offset": 120}),
+        ("meta", {"tokens": 7500, "percent": 0.8, "offset": 120}),
+    ]
+
+
+@pytest.mark.parametrize(("result", "expected"), [
+    ({"status": "OK", "response": "最终回复", "text": "备用"}, {"kind": "text", "text": "最终回复", "complete": True}),
+    ({"status": "OK", "text": "旧格式"}, {"kind": "text", "text": "旧格式", "complete": True}),
+    ({"status": "ERROR", "error": "失败", "response": "忽略"}, {"kind": "result", "text": "失败", "error": True}),
+])
+def test_agy_result_ignores_cumulative_usage(bench, result, expected):
+    result = {**result, "conversation_id": "conv", "usage": {"input_tokens": 2_000_000}}
+    raw = json.dumps({"event": "result", "result": result})
+    assert bench.main.chat.normalize_stream_line(raw, 456) == [
+        ("meta", {"session_id": "conv", "offset": 456}),
+        ("delta", {**expected, "append": False, "offset": 456}),
+    ]
+
+
+def _jsonl_bytes(*events):
+    return "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in events).encode()
+
+
+def test_transcript_cursor_skips_only_persisted_claude_events(tmp_path, monkeypatch):
+    monkeypatch.setenv("XIAOR_HOME", str(tmp_path))
+    cursor = runpy.run_path(str(CLUSTER / "control-plane/agentctl"))["transcript_cursor"]
+    folder = tmp_path / "jobs" / "job"
+    folder.mkdir(parents=True)
+    delta = {"type": "stream_event", "api_message_id": "m",
+             "event": {"type": "content_block_delta", "index": 0}}
+    saved = {"type": "assistant", "uuid": "a", "apiBlockIndex": 0,
+             "message": {"id": "m", "content": [{"type": "text", "text": "已保存"}]}}
+    prefix = _jsonl_bytes(delta, saved)
+    next_delta = {**delta, "event": {**delta["event"], "index": 1}}
+    for pending in (next_delta, {**saved, "uuid": "b"}, {"type": "result"}):
+        (folder / "events.jsonl").write_bytes(prefix + _jsonl_bytes(pending))
+        assert cursor([saved], "job") == {
+            "offset": len(prefix), "records": ["a"], "blocks": ["m:0"], "answerInHistory": True,
+        }
+        assert cursor([], "job")["offset"] == 0
+
+
+@pytest.mark.parametrize(("directory", "init", "pending"), [
+    ("gemini", {"event": "init", "conversation_id": "sid"},
+     {"event": "step_update", "step_update": {"step_type": "tool", "state": "ACTIVE"}}),
+    ("codex/sessions", {"type": "thread.started", "thread_id": "sid"},
+     {"type": "item.completed", "item": {"type": "agent_message", "text": "新回复"}}),
+])
+def test_transcript_cursor_returns_first_live_event_offset(bench, monkeypatch, directory, init, pending):
+    # Exercise the real transcript command too, including its separate Codex rollout branch.
+    worker = bench.cfg.xiaor_home / "workers/shop-ops"
+    sessions = worker / "ctx" / directory
+    sessions.mkdir(parents=True)
+    (worker / "worker.env").touch()
+    (sessions / "sid.jsonl").touch()
+    job = "20261210-123456-abcdef"
+    folder = bench.cfg.jobs_dir / job
+    folder.mkdir(parents=True)
+    (folder / "meta.json").write_text(json.dumps({"target": "shop-ops"}))
+    prefix = _jsonl_bytes(init)
+    (folder / "events.jsonl").write_bytes(prefix + _jsonl_bytes(pending))
+    settings = replace(bench.cfg, agentctl_bin=CLUSTER / "control-plane/agentctl")
+    monkeypatch.setattr(bench.main.chat, "settings", settings)
+    response = bench.client.get(f"/api/chat/targets/shop-ops/sessions/sid/transcript?job={job}")
+    assert response.status_code == 200, response.text
+    offset = response.json()["cursor"]["offset"]
+    assert offset == len(prefix)
+    (folder / "exit").write_text("0")
+    stream = bench.client.get(f"/api/chat/jobs/{job}/stream?offset={offset}").text
+    assert "event: delta\n" in stream and "event: done\n" in stream
+
+
 def test_stream_handles_long_jsonl_and_reports_limit(bench, monkeypatch):
     job = "20261210-123456-abcdef"
     folder = bench.cfg.jobs_dir / job

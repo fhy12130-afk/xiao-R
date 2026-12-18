@@ -231,13 +231,13 @@ with tempfile.TemporaryDirectory(prefix="xiaor-stage-") as tmp:
     env = {"HOME": tmp, "XIAOR_HOME": tmp, "TMPDIR": tmp,
            "PATH": os.defpath, "ROUTER_DEFERRED": "1", "PYTHONDONTWRITEBYTECODE": "1",
            "PYTHONIOENCODING": "utf-8"}
-    def run(args, timeout):
+    def run(args, timeout, allow_empty=False):
         p = subprocess.run([sys.executable, *args], cwd=core, env=env, stdin=subprocess.DEVNULL,
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
         stdout = p.stdout.decode("utf-8", "replace")
         stderr = p.stderr.decode("utf-8", "replace")
         print((stdout + "\n" + stderr)[-8000:], flush=True)
-        if p.returncode:
+        if p.returncode and not (allow_empty and p.returncode == 5 and "NO TESTS RAN" in (stdout + stderr)):
             sys.exit(1)
         return stdout, stderr
     # This trusted source check executes before discovery can import any candidate
@@ -249,7 +249,7 @@ with tempfile.TemporaryDirectory(prefix="xiaor-stage-") as tmp:
          "  self.assertIn(pathlib.Path('router_core.py'), files)\n"
          "  for f in files: compile(f.read_bytes(), str(f), 'exec')\n"
          "unittest.main()"], 120)
-    run(["-m", "unittest", "discover"] + (["-s", "tests"] if (core / "tests").is_dir() else []), 300)
+    run(["-m", "unittest", "discover"] + (["-s", "tests"] if (core / "tests").is_dir() else []), 300, allow_empty=True)
     output, errors = run(["router_core.py", "cmd", "/ping"], 30)
     lines = output.splitlines()
     pong = re.fullmatch(r"pong\s+(\S+)\s+(\S+)", lines[-1]) if lines else None

@@ -59,9 +59,9 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" <<EOF
   <key>CFBundleIdentifier</key>
   <string>com.xiaor.router.workbench</string>
   <key>CFBundleVersion</key>
-  <string>2.1.0</string>
+  <string>2.1.1</string>
   <key>CFBundleShortVersionString</key>
-  <string>2.1.0</string>
+  <string>2.1.1</string>
   <key>CFBundleExecutable</key>
   <string>Router</string>
   <key>CFBundlePackageType</key>

@@ -59,6 +59,11 @@ function ensureMarked() {
       </div>`;
   };
 
+  const origTable = window.marked.Renderer.prototype.table;
+  renderer.table = function (...args) {
+    return `<div class="md-table-wrap">${origTable.apply(this, args)}</div>`;
+  };
+
   window.marked.setOptions({
     gfm: true,
     breaks: true,
@@ -100,18 +105,38 @@ function expandStickerTokens(raw) {
   }).join('');
 }
 
+const MD_CACHE_MAX = 256;
+const MD_CACHE_MAX_LEN = 100000;
+const mdRenderCache = new Map();
+
 export function renderMarkdown(md) {
   if (!md) return '';
+  const src = String(md);
+  if (src.length <= MD_CACHE_MAX_LEN && mdRenderCache.has(src)) {
+    const cached = mdRenderCache.get(src);
+    mdRenderCache.delete(src);
+    mdRenderCache.set(src, cached);
+    return cached;
+  }
   ensureMarked();
-  const prepared = expandStickerTokens(md);
+  const prepared = expandStickerTokens(src);
+  let out;
   if (typeof window.marked === 'undefined') {
-    return `<pre style="white-space:pre-wrap">${esc(md)}</pre>`;
+    out = `<pre style="white-space:pre-wrap">${esc(src)}</pre>`;
+  } else {
+    try {
+      out = window.marked.parse(prepared);
+    } catch {
+      out = `<pre style="white-space:pre-wrap">${esc(src)}</pre>`;
+    }
   }
-  try {
-    return window.marked.parse(prepared);
-  } catch {
-    return `<pre style="white-space:pre-wrap">${esc(md)}</pre>`;
+  if (src.length <= MD_CACHE_MAX_LEN) {
+    if (mdRenderCache.size >= MD_CACHE_MAX) {
+      mdRenderCache.delete(mdRenderCache.keys().next().value);
+    }
+    mdRenderCache.set(src, out);
   }
+  return out;
 }
 
 /** Format unix timestamp (seconds or ms) or ISO string to relative Chinese label. */

@@ -599,9 +599,9 @@ async function loadMcp() {
 
 export function initSkills(el) {
   container = el;
-  renderShell();
 }
 
 export async function onActivateSkills() {
+  if (!skState.matrix) renderShell();
   await Promise.all([loadSkills(), loadMcp()]);
 }

@@ -76,15 +76,26 @@ async function checkHealth() {
     const h = await api.health();
     state.connected = true;
     state.health = h;
-    if (dot) dot.className = 'status-dot green pulse';
+    if (dot && dot.className !== 'status-dot green online') {
+      dot.className = 'status-dot green online';
+    }
     const modeText = h.mode === 'cluster' ? '24/7 集群中枢' : 'WSL2 单机中枢';
-    if (text) text.textContent = `在线 · v${h.version || '1.0'}`;
-    if (modeLabel) modeLabel.textContent = modeText;
+    const nextText = `在线 · v${h.version || '1.0'}`;
+    if (text && text.textContent !== nextText) text.textContent = nextText;
+    if (modeLabel && modeLabel.textContent !== modeText) modeLabel.textContent = modeText;
   } catch {
     state.connected = false;
-    if (dot) dot.className = 'status-dot red';
-    if (text) text.textContent = '中枢离线';
+    if (dot && dot.className !== 'status-dot red') dot.className = 'status-dot red';
+    if (text && text.textContent !== '中枢离线') text.textContent = '中枢离线';
   }
+}
+
+function syncWindowActivity() {
+  const root = document.documentElement;
+  const hidden = document.hidden;
+  const inactive = hidden || (typeof document.hasFocus === 'function' && !document.hasFocus());
+  root.classList.toggle('is-window-hidden', hidden);
+  root.classList.toggle('is-window-inactive', inactive);
 }
 
 function setupPWA() {
@@ -188,10 +199,32 @@ function bootstrap() {
   }
 
   setupPWA();
+  syncWindowActivity();
+  let healthTimer = null;
+  const startHealthTimer = () => {
+    if (healthTimer || document.hidden) return;
+    healthTimer = setInterval(() => {
+      if (!document.hidden) checkHealth();
+    }, 45000);
+  };
+  const stopHealthTimer = () => {
+    if (!healthTimer) return;
+    clearInterval(healthTimer);
+    healthTimer = null;
+  };
+  window.addEventListener('focus', syncWindowActivity);
+  window.addEventListener('blur', syncWindowActivity);
+  document.addEventListener('visibilitychange', () => {
+    syncWindowActivity();
+    if (document.hidden) {
+      stopHealthTimer();
+    } else {
+      checkHealth();
+      startHealthTimer();
+    }
+  });
   checkHealth();
-  setInterval(() => {
-    if (!document.hidden) checkHealth();
-  }, 30000);
+  startHealthTimer();
 
   const initialHash = window.location.hash.replace(/^#/, '');
   activateTab(TABS[initialHash] ? initialHash : 'overview', false);

@@ -9,6 +9,9 @@ private let kNotifiedIDs = "XiaorNotifiedAlertIDs"
 
 private let workbenchSessionName = "xiaor_workbench_session"
 private let alertPageSize = 50
+private let alertBaseInterval: TimeInterval = 30
+private let alertMaxInterval: TimeInterval = 120
+private let alertTimerToleranceRatio: Double = 0.2
 
 private struct WorkbenchOrigin: Equatable {
     let scheme: String
@@ -76,17 +79,44 @@ private final class AlertSessionDelegate: NSObject, URLSessionTaskDelegate {
 }
 
 final class RouterAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandlerWithReply, UNUserNotificationCenterDelegate {
+    private struct CachedAlertSession {
+        let origin: WorkbenchOrigin
+        let digest: String
+        let header: String
+        let expiresDate: Date?
+    }
+
     private var window: NSWindow!
     private var webView: WKWebView!
     private var currentURL: URL!
+    private var alertSession: URLSession!
     private var alertTimer: Timer?
     private var alertPoll: Task<Void, Never>?
+    private var alertBackoffInterval: TimeInterval = alertBaseInterval
+    private var cachedAlertSession: CachedAlertSession?
     private var recentAlertIDs = UserDefaults.standard.stringArray(forKey: kNotifiedIDs) ?? []
     private var submittingAlertIDs = Set<String>()
+
+    private static func shellBackgroundColor() -> NSColor {
+        NSColor(name: nil) { appearance in
+            if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
+                return NSColor(srgbRed: 0x0d / 255.0, green: 0x0f / 255.0, blue: 0x14 / 255.0, alpha: 1.0)
+            }
+            return NSColor(srgbRed: 0xf6 / 255.0, green: 0xf7 / 255.0, blue: 0xf9 / 255.0, alpha: 1.0)
+        }
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         setupMenus()
         currentURL = resolveInitialURL()
+
+        let alertConfig = URLSessionConfiguration.ephemeral
+        alertConfig.httpCookieStorage = nil
+        alertConfig.httpShouldSetCookies = false
+        alertConfig.urlCredentialStorage = nil
+        alertConfig.httpMaximumConnectionsPerHost = 1
+        alertConfig.timeoutIntervalForRequest = 8
+        alertSession = URLSession(configuration: alertConfig, delegate: AlertSessionDelegate(), delegateQueue: nil)
 
         let cfg = WKWebViewConfiguration()
         cfg.websiteDataStore = .default()
@@ -111,11 +141,14 @@ final class RouterAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         cfg.preferences.setValue(true, forKey: "developerExtrasEnabled")
         cfg.defaultWebpagePreferences.allowsContentJavaScript = true
 
+        let bgColor = Self.shellBackgroundColor()
         webView = WKWebView(frame: .zero, configuration: cfg)
         webView.navigationDelegate = self
         webView.uiDelegate = self
         webView.allowsBackForwardNavigationGestures = true
-        webView.setValue(false, forKey: "drawsBackground")
+        // Keep WKWebView opaque (drawsBackground = true) so WindowServer avoids
+        // per-frame full-window alpha compositing while still matching theme color.
+        webView.underPageBackgroundColor = bgColor
 
         let rect = NSRect(x: 0, y: 0, width: 1380, height: 880)
         window = NSWindow(
@@ -126,6 +159,8 @@ final class RouterAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         )
         window.title = "Router · 小r 工作台"
         window.minSize = NSSize(width: 960, height: 640)
+        window.isOpaque = true
+        window.backgroundColor = bgColor
         window.contentView = webView
         window.isReleasedWhenClosed = false
         window.delegate = self
@@ -138,9 +173,15 @@ final class RouterAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         let center = UNUserNotificationCenter.current()
         center.delegate = self
         center.requestAuthorization(options: [.alert, .sound, .badge]) { granted, _ in
-            if granted { DispatchQueue.main.async { self.checkAlerts(nil) } }
+            DispatchQueue.main.async {
+                if granted {
+                    self.checkAlerts(nil)
+                } else {
+                    self.scheduleAlertTimer(interval: alertMaxInterval)
+                }
+            }
         }
-        alertTimer = Timer.scheduledTimer(timeInterval: 10, target: self, selector: #selector(checkAlerts(_:)), userInfo: nil, repeats: true)
+        scheduleAlertTimer(interval: alertBaseInterval)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(didWake(_:)),
                                                          name: NSWorkspace.didWakeNotification, object: nil)
     }
@@ -148,6 +189,7 @@ final class RouterAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     func applicationWillTerminate(_ notification: Notification) {
         alertTimer?.invalidate()
         alertPoll?.cancel()
+        alertSession?.invalidateAndCancel()
         NSWorkspace.shared.notificationCenter.removeObserver(self)
     }
 
@@ -159,7 +201,57 @@ final class RouterAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         if !flag {
             window.makeKeyAndOrderFront(nil)
         }
+        syncWebWindowState()
         return true
+    }
+
+    // MARK: - Window activity sync
+
+    private func syncWebWindowState() {
+        guard webView != nil, window != nil else { return }
+        let visible = window.isVisible && window.occlusionState.contains(.visible) && !window.isMiniaturized
+        let active = visible && window.isKeyWindow && NSApp.isActive
+        let js = "document.documentElement.classList.toggle('is-window-hidden', \(!visible));document.documentElement.classList.toggle('is-window-inactive', \(!active));"
+        webView.evaluateJavaScript(js, completionHandler: nil)
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        syncWebWindowState()
+    }
+
+    func applicationDidResignActive(_ notification: Notification) {
+        syncWebWindowState()
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        syncWebWindowState()
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        syncWebWindowState()
+    }
+
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        syncWebWindowState()
+    }
+
+    func windowDidMiniaturize(_ notification: Notification) {
+        syncWebWindowState()
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        syncWebWindowState()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        webView?.evaluateJavaScript(
+            "document.documentElement.classList.add('is-window-hidden','is-window-inactive');",
+            completionHandler: nil
+        )
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        syncWebWindowState()
     }
 
     private func resolveInitialURL() -> URL {
@@ -196,6 +288,40 @@ final class RouterAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     // MARK: - Evolve alerts
 
+    private func scheduleAlertTimer(interval: TimeInterval) {
+        alertTimer?.invalidate()
+        let clamped = max(alertBaseInterval, min(alertMaxInterval, interval))
+        let timer = Timer(timeInterval: clamped, target: self, selector: #selector(checkAlerts(_:)), userInfo: nil, repeats: false)
+        timer.tolerance = clamped * alertTimerToleranceRatio
+        RunLoop.main.add(timer, forMode: .common)
+        alertTimer = timer
+    }
+
+    @MainActor
+    private func resolveSessionHeader(for origin: WorkbenchOrigin, forceRefresh: Bool = false) async -> (header: String?, fromCache: Bool) {
+        guard let boundDigest = UserDefaults.standard.string(forKey: origin.bindingKey) else {
+            cachedAlertSession = nil
+            return (nil, false)
+        }
+        if !forceRefresh,
+           let cached = cachedAlertSession,
+           cached.origin == origin,
+           cached.digest == boundDigest,
+           (cached.expiresDate.map { $0 > Date() } ?? true) {
+            return (cached.header, true)
+        }
+        let cookies = await webView.configuration.websiteDataStore.httpCookieStore.allCookies()
+        let matches = cookies.filter { origin.matches($0) && sessionDigest($0.value) == boundDigest }
+        guard matches.count == 1 else {
+            cachedAlertSession = nil
+            return (nil, false)
+        }
+        let cookie = matches[0]
+        let header = workbenchSessionName + "=" + cookie.value
+        cachedAlertSession = CachedAlertSession(origin: origin, digest: boundDigest, header: header, expiresDate: cookie.expiresDate)
+        return (header, false)
+    }
+
     @objc private func didWake(_ notification: Notification) {
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
             self.restartAlertPoll()
@@ -205,6 +331,8 @@ final class RouterAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private func restartAlertPoll() {
         alertPoll?.cancel()
         alertPoll = nil
+        alertBackoffInterval = alertBaseInterval
+        cachedAlertSession = nil
         checkAlerts(nil)
     }
 
@@ -217,6 +345,7 @@ final class RouterAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
               origin == WorkbenchOrigin(scheme: frame.protocol, host: frame.host, port: frame.port == 0 ? nil : frame.port)
         else { replyHandler(nil, "Invalid login origin"); return }
         UserDefaults.standard.set(expectedSessionDigest(token), forKey: origin.bindingKey)
+        cachedAlertSession = nil
         replyHandler(nil, nil)
         restartAlertPoll()
     }
@@ -251,18 +380,35 @@ final class RouterAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         let store = webView.configuration.websiteDataStore.httpCookieStore
         await store.setCookie(cookies[0])
         UserDefaults.standard.set(sessionDigest(cookies[0].value), forKey: origin.bindingKey)
-        return origin.sessionHeader(await store.allCookies())
+        cachedAlertSession = nil
+        return await resolveSessionHeader(for: origin, forceRefresh: true).header
     }
 
     @objc private func checkAlerts(_ sender: Any?) {
         let manuallyRequested = sender is NSMenuItem
-        if manuallyRequested { alertPoll?.cancel(); alertPoll = nil }
+        if manuallyRequested {
+            alertPoll?.cancel()
+            alertPoll = nil
+            alertBackoffInterval = alertBaseInterval
+            cachedAlertSession = nil
+        }
         guard alertPoll == nil, let base = currentURL, let origin = WorkbenchOrigin(base) else { return }
-        alertPoll = Task {
-            defer { if !Task.isCancelled { alertPoll = nil } }
+        alertTimer?.invalidate()
+        alertPoll = Task { @MainActor in
+            var nextDelay = alertBaseInterval
+            defer {
+                if !Task.isCancelled {
+                    alertPoll = nil
+                    scheduleAlertTimer(interval: nextDelay)
+                }
+            }
             let center = UNUserNotificationCenter.current()
             let authorization = await center.notificationSettings().authorizationStatus
-            guard !Task.isCancelled, authorization == .authorized || authorization == .provisional else { return }
+            guard !Task.isCancelled else { return }
+            guard authorization == .authorized || authorization == .provisional else {
+                nextDelay = alertMaxInterval
+                return
+            }
 
             let endpoint = base.appendingPathComponent("api/evolve/alerts")
             guard var parts = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) else { return }
@@ -273,27 +419,32 @@ final class RouterAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             guard let url = parts.url, WorkbenchOrigin(url) == origin else { return }
             let checkpointKey = "XiaorAlertCheckpoint." + url.absoluteString
             var cursor = UserDefaults.standard.string(forKey: checkpointKey) ?? ""
-            let config = URLSessionConfiguration.ephemeral
-            config.httpCookieStorage = nil
-            config.httpShouldSetCookies = false
-            config.urlCredentialStorage = nil
-            let session = URLSession(configuration: config, delegate: AlertSessionDelegate(), delegateQueue: nil)
-            defer { session.invalidateAndCancel() }
+            let session = alertSession!
             var canBind = manuallyRequested
             do {
                 while !Task.isCancelled {
-                    let cookies = await webView.configuration.websiteDataStore.httpCookieStore.allCookies()
+                    let resolved = await resolveSessionHeader(for: origin, forceRefresh: false)
+                    var header = resolved.header
                     try Task.checkCancellation()
-                    var header = origin.sessionHeader(cookies)
                     let page: AlertPage
                     do {
                         page = try await fetchAlerts(url, session: session, after: cursor, cookie: header)
-                    } catch URLError.userAuthenticationRequired where canBind && header == nil {
+                    } catch URLError.userAuthenticationRequired {
                         try Task.checkCancellation()
-                        canBind = false
-                        header = try await renewSession(url, session: session, origin: origin)
-                        guard header != nil else { return }
-                        page = try await fetchAlerts(url, session: session, after: cursor, cookie: header)
+                        cachedAlertSession = nil
+                        if resolved.fromCache,
+                           let refreshed = await resolveSessionHeader(for: origin, forceRefresh: true).header,
+                           refreshed != header {
+                            header = refreshed
+                            page = try await fetchAlerts(url, session: session, after: cursor, cookie: header)
+                        } else if canBind && header == nil {
+                            canBind = false
+                            header = try await renewSession(url, session: session, origin: origin)
+                            guard header != nil else { return }
+                            page = try await fetchAlerts(url, session: session, after: cursor, cookie: header)
+                        } else {
+                            throw URLError(.userAuthenticationRequired)
+                        }
                     }
                     guard page.alerts.count <= alertPageSize, !page.alerts.contains(where: { $0.id == cursor }) else { return }
                     for alert in page.alerts {
@@ -317,8 +468,12 @@ final class RouterAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                     }
                     if page.alerts.count < alertPageSize { break }
                 }
+                alertBackoffInterval = alertBaseInterval
+                nextDelay = alertBaseInterval
             } catch {
-                // An offline or logged-out workbench will be retried by the timer.
+                // Back off gracefully while offline or logged out to save battery/wakeups.
+                alertBackoffInterval = min(alertMaxInterval, max(alertBaseInterval, alertBackoffInterval * 2))
+                nextDelay = alertBackoffInterval
             }
         }
     }
