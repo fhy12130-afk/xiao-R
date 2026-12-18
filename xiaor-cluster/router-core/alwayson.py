@@ -384,6 +384,13 @@ def _maybe_ack_recovered_window_alert(c, *, cfg=None):
     return _clear_wechat_window_block(c, ack_alert=True, expected_mtime=alerted)
 
 
+def _wechat_block_active(blocked_at):
+    try:
+        return time.time() - float(blocked_at) < _WECHAT_WINDOW_REPROBE_SECONDS
+    except (TypeError, ValueError):
+        return False
+
+
 def _wechat_window_blocked(c, *, cfg=None):
     while True:
         state = dict(c.execute("select k,v from settings where k in "
@@ -396,10 +403,7 @@ def _wechat_window_blocked(c, *, cfg=None):
             _clear_wechat_window_block(c, ack_alert=True, expected_mtime=blocked)
             # Another sender may have committed a newer block while we were acking.
             continue
-        try:
-            return time.time() - float(blocked_at) < _WECHAT_WINDOW_REPROBE_SECONDS
-        except ValueError:
-            return False
+        return _wechat_block_active(blocked_at)
 
 
 def _load_urgent_hashes(raw, cur_mtime):
@@ -633,6 +637,94 @@ def _push_wechat(text):
 
 def _quiet_now():
     return xc.in_quiet_hours()
+
+
+def _window_threshold(channels, key, limit=24):
+    default = xc.DEFAULT_CONFIG["channels"][key]
+    raw = channels.get(key, default)
+    try:
+        value = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return value if not isinstance(raw, bool) and 0 < value < limit else default
+
+
+def maybe_remind_wechat_window(c, *, cfg=None, now_dt=None):
+    """续窗提醒只在当前窗口有效。任何失败都不进待发队列，也不影响 watch 心跳。"""
+    try:
+        cfg = cfg if cfg is not None else xc.load_config()
+        channels = cfg.get("channels") or {}
+        if not channels.get("wechat_enabled") or not channels.get("wechat_window_remind_enabled", True):
+            return "skip:disabled"
+        if not _setting_get(c, "wechat-ready", ""):
+            return "skip:not_ready"
+        now_dt = now_dt or datetime.now(xc.get_tz(cfg))
+        if xc.in_quiet_hours(cfg, now_dt):
+            return "skip:quiet"
+        if _wechat_window_blocked(c, cfg=cfg):
+            return "skip:blocked"
+        cur_mtime, token_age = _wechat_context_token_info(cfg)
+        if cur_mtime == "missing" or token_age is None:
+            return "skip:missing"
+        if token_age >= _window_threshold(channels, "wechat_window_max_hours") * 3600:
+            return "skip:expired"
+
+        if token_age >= _window_threshold(channels, "wechat_window_remind_hours") * 3600:
+            kind = "regular"
+            text = (f"咱们已经有 {int(token_age / 3600)} 小时没在微信说话啦，微信的 24 小时主动推送窗口快到期了。"
+                    "方便的话随手回我个 1 或表情续一下窗，免得后面的简报和提醒推不过去呀。")
+        else:
+            quiet = xc.next_quiet_hours(cfg, now_dt)
+            if not quiet or token_age < 12 * 3600:
+                return "skip:early"
+            q_start, q_end = quiet
+            lead = _window_threshold(channels, "wechat_window_pre_quiet_lead_minutes", 24 * 60)
+            if not (0 < (q_start - now_dt).total_seconds() <= lead * 60
+                    and token_age + (q_end - now_dt).total_seconds() >= 23 * 3600):
+                return "skip:early"
+            kind = "pre_quiet"
+            if q_end.date() > now_dt.date():
+                text = ("等明天睡醒微信的 24 小时推送窗口就要过期啦。睡前方便的话随手回我个 1 续一下窗，"
+                        "这样明早的简报和提醒就能准时送到。")
+            else:
+                text = ("等免打扰结束，微信的 24 小时推送窗口就快到期啦。方便的话随手回我个 1 续一下窗，"
+                        "免得后面的简报和提醒推不过去呀。")
+        return _send_wechat_window_reminder(c, cfg, cur_mtime, kind, text)
+    except Exception as exc:
+        reason = type(exc).__name__
+        if isinstance(exc, WeChatDeliveryError) and exc.status_code:
+            reason += f":HTTP {exc.status_code}"
+        print("remind_wechat_window", reason, flush=True)
+        return f"error:{reason}"
+
+
+def _send_wechat_window_reminder(c, cfg, cur_mtime, kind, text):
+    # 等写锁时主人可能已回复，其他发送方也可能已记录阻断。提交占位后再请求微信。
+    key = "wechat_window_reminded_mtime"
+    with c:
+        _begin_immediate(c)
+        if _setting_get(c, key) == cur_mtime:
+            return "skip:reminded"
+        if _wechat_context_token_mtime(cfg) != cur_mtime:
+            return "skip:refreshed"
+        if _wechat_block_active(_setting_get(c, "wechat_window_blocked_at")):
+            return "skip:blocked"
+        c.execute("insert or replace into settings(k,v) values(?,?)", (key, cur_mtime))
+
+    try:
+        callname = owner_callname(xc.resolve_identity_file(cfg, "persona_path", "persona.md"))
+        _push_wechat(f"{callname}，{text}")
+    except Exception as exc:
+        if isinstance(exc, WeChatDeliveryError) and exc.window_expired:
+            _record_wechat_window_block(
+                c, exc.detail or str(exc), expected_mtime=cur_mtime, touch_blocked_at=True, cfg=cfg
+            )
+            return "deferred_window"
+        with c:
+            _begin_immediate(c)
+            c.execute("delete from settings where k=? and v=?", (key, cur_mtime))
+        raise
+    return f"sent:{kind}"
 
 
 def queue_or_push(c, text, urgent=False):

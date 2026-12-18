@@ -13,7 +13,7 @@ import json
 import os
 import re
 import socket
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -56,6 +56,10 @@ DEFAULT_CONFIG: dict = {
     },
     "channels": {
         "wechat_enabled": False,
+        "wechat_window_remind_enabled": True,
+        "wechat_window_remind_hours": 20.0,
+        "wechat_window_max_hours": 23.8,
+        "wechat_window_pre_quiet_lead_minutes": 90,
         "wechat_api": "http://127.0.0.1:18012/api/send",
         "sticker_base_url": "http://127.0.0.1:8788/stickers",
         "wechat_coalesce": True,
@@ -357,22 +361,41 @@ def _parse_hhmm(val: str | int, default_min: int) -> int:
     return default_min
 
 
-def in_quiet_hours(cfg: dict | None = None, now: datetime | None = None) -> bool:
-    cfg = cfg or load_config()
+def _quiet_minutes(cfg: dict) -> tuple[int, int] | None:
     qh = (cfg.get("patrol") or {}).get("quiet_hours") or cfg.get("quiet_hours") or {}
     start_s = qh.get("start")
     end_s = qh.get("end")
     if start_s is None or end_s is None:
-        return False
+        return None
     start_m = _parse_hhmm(start_s, 0)
     end_m = _parse_hhmm(end_s, 9 * 60)
-    if start_m == end_m:
+    return (start_m, end_m) if start_m != end_m else None
+
+
+def in_quiet_hours(cfg: dict | None = None, now: datetime | None = None) -> bool:
+    cfg = cfg or load_config()
+    minutes = _quiet_minutes(cfg)
+    if minutes is None:
         return False
+    start_m, end_m = minutes
     dt = now or datetime.now(get_tz(cfg))
     cur_m = dt.hour * 60 + dt.minute
     if start_m < end_m:
         return start_m <= cur_m < end_m
     return cur_m >= start_m or cur_m < end_m
+
+
+def next_quiet_hours(cfg: dict, now: datetime) -> tuple[datetime, datetime] | None:
+    """Return the next quiet interval starting after now, in the same local timezone."""
+    minutes = _quiet_minutes(cfg)
+    if minutes is None:
+        return None
+    start_m, end_m = minutes
+    start = now.replace(hour=start_m // 60, minute=start_m % 60, second=0, microsecond=0)
+    if start <= now:
+        start += timedelta(days=1)
+    end = start + timedelta(minutes=(end_m - start_m) % (24 * 60))
+    return start, end
 
 
 def is_patrol_enabled(cfg: dict | None = None) -> bool:

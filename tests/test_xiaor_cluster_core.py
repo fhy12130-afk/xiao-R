@@ -4737,6 +4737,225 @@ def test_wechat_transient_failure_retries_pending_message(wechat_delivery, statu
     assert db.execute("select status from pending_messages").fetchone() == ("sent",)
 
 
+@pytest.fixture
+def wechat_reminder(router_db, tmp_path, monkeypatch):
+    from datetime import datetime
+    import alwayson
+
+    core, db = router_db
+    core.save(db, "wechat-ready", "1")
+    cfg = alwayson.xc.load_config()
+    cfg["channels"]["wechat_enabled"] = True
+    cfg["paths"]["weclaw_dir"] = str(tmp_path)
+    persona = tmp_path / "persona.md"
+    persona.write_text("称呼他“船长”\n", encoding="utf-8")
+    cfg["identity"]["persona_path"] = str(persona)
+    monkeypatch.setattr(alwayson.xc, "load_config", lambda: cfg)
+    sent = []
+    monkeypatch.setattr(alwayson, "_push_wechat", sent.append)
+    now = datetime(2026, 1, 2, 12, tzinfo=alwayson.xc.get_tz(cfg))
+    monkeypatch.setattr(alwayson.time, "time", now.timestamp)
+    token = tmp_path / "context-tokens.json"
+    token.write_text("{}")
+
+    def set_age(hours):
+        stamp = now.timestamp() - hours * 3600
+        os.utime(token, (stamp, stamp))
+        return str(token.stat().st_mtime_ns)
+
+    def remind(hour=12, minute=0, conn=db):
+        return alwayson.maybe_remind_wechat_window(conn, cfg=cfg, now_dt=now.replace(hour=hour, minute=minute))
+
+    set_age(20)
+    return SimpleNamespace(db=db, cfg=cfg, sent=sent, token=token, set_age=set_age, remind=remind)
+
+
+def test_wechat_window_reminder_once_per_token(wechat_reminder, monkeypatch):
+    import alwayson
+
+    w = wechat_reminder
+    assert w.remind() == "sent:regular"
+    assert w.sent[0].startswith("船长") and "24" in w.sent[0] and "[STICKER:" not in w.sent[0]
+    assert w.remind().startswith("skip:")
+    new_mtime = w.set_age(1)
+    assert w.remind().startswith("skip:")
+    assert len(w.sent) == 1
+    next_check = time.time() + 19 * 3600
+    monkeypatch.setattr(alwayson.time, "time", lambda: next_check)
+    assert w.remind() == "sent:regular"
+    assert len(w.sent) == 2
+    assert alwayson._setting_get(w.db, "wechat_window_reminded_mtime") == new_mtime
+
+
+def test_wechat_window_reminder_quiet_hours(wechat_reminder):
+    w = wechat_reminder
+    w.set_age(21)
+    assert w.remind(2).startswith("skip:")
+    assert not w.sent
+    w.set_age(21.5)
+    assert w.remind(9, 5) == "sent:regular"
+    assert w.remind(9, 5).startswith("skip:")
+    assert len(w.sent) == 1
+
+
+@pytest.mark.parametrize("start,end,hour,minute,age,expected", [
+    ("00:00", "09:00", 22, 45, 15, True),
+    ("00:00", "09:00", 22, 45, 9.75, False),  # 20h at quiet end
+    ("00:00", "09:00", 22, 45, 12.5, False),  # under 23h even though already over 12h
+    ("00:00", "09:00", 22, 30, 12.5, True),  # exactly 90 min and 23h
+    ("00:00", "09:00", 22, 29, 15, False),
+    ("23:00", "08:00", 22, 0, 15, True),
+    ("23:00", "11:00", 22, 0, 11.75, False),
+    ("13:00", "14:00", 12, 30, 21.5, True),
+])
+def test_wechat_window_reminder_pre_quiet(wechat_reminder, start, end, hour, minute, age, expected):
+    w = wechat_reminder
+    w.cfg["patrol"]["quiet_hours"] = {"start": start, "end": end}
+    if start == "13:00":
+        w.cfg["channels"]["wechat_window_remind_hours"] = 22
+    w.set_age(age)
+    result = w.remind(hour, minute)
+    if expected:
+        assert result == "sent:pre_quiet"
+        assert len(w.sent) == 1 and w.sent[0].startswith("船长") and "[STICKER:" not in w.sent[0]
+    else:
+        assert result.startswith("skip:") and not w.sent
+
+
+def test_wechat_window_reminder_guards(wechat_reminder):
+    import alwayson
+
+    w = wechat_reminder
+    for key in ("wechat_enabled", "wechat_window_remind_enabled"):
+        w.cfg["channels"][key] = False
+        assert w.remind().startswith("skip:")
+        w.cfg["channels"][key] = True
+    w.set_age(23.8)
+    assert w.remind().startswith("skip:")
+    w.set_age(21)
+    alwayson._record_wechat_window_block(w.db, "ret=-2", cfg=w.cfg)
+    assert w.remind().startswith("skip:")
+    alwayson._clear_wechat_window_block(w.db, ack_alert=True)
+    w.token.unlink()
+    assert w.remind().startswith("skip:")
+    w.token.touch()
+    w.set_age(21)
+    with w.db:
+        w.db.execute("delete from settings where k='wechat-ready'")
+    assert w.remind().startswith("skip:")
+    assert not w.sent
+    assert not alwayson._setting_get(w.db, "wechat_window_reminded_mtime")
+
+
+def test_wechat_window_reminder_invalid_thresholds(wechat_reminder):
+    w = wechat_reminder
+    w.cfg["channels"].update(wechat_window_remind_hours="oops", wechat_window_max_hours=24,
+                             wechat_window_pre_quiet_lead_minutes=-1)
+    w.set_age(23.9)
+    assert w.remind().startswith("skip:")
+    w.set_age(15)
+    assert w.remind(22, 45) == "sent:pre_quiet"
+    w.cfg["channels"].update(wechat_window_remind_hours=0, wechat_window_max_hours=float("nan"))
+    w.set_age(20)
+    assert w.remind() == "sent:regular"
+
+
+@pytest.mark.parametrize("change", ["block", "refresh"])
+def test_wechat_window_reminder_rechecks_after_waiting_for_lock(wechat_reminder, router_db, monkeypatch, change):
+    import alwayson
+
+    w = wechat_reminder
+    core, _ = router_db
+    other = sqlite3.connect(core.STATE / "router.sqlite", timeout=0)
+    begin = alwayson._begin_immediate
+
+    def before_begin(conn):
+        if conn is w.db:
+            if change == "block":
+                alwayson._record_wechat_window_block(other, "ret=-2", cfg=w.cfg)
+            else:
+                w.set_age(0)
+        begin(conn)
+
+    monkeypatch.setattr(alwayson, "_begin_immediate", before_begin)
+    try:
+        assert w.remind().startswith("skip:")
+    finally:
+        other.close()
+    assert not w.sent
+    assert not alwayson._setting_get(w.db, "wechat_window_reminded_mtime")
+
+
+@pytest.mark.parametrize("expired", [True, False])
+def test_wechat_window_reminder_failure_preserves_watch_heartbeat(wechat_reminder, monkeypatch, expired):
+    import alwayson
+    import session_history
+    import watch
+
+    w = wechat_reminder
+    w.cfg["patrol"]["quiet_hours"] = {"start": "00:00", "end": "00:00"}
+    timeline = []
+    for module, step in ((session_history, "sync_wechat"), (watch, "collect"), (alwayson, "fire_due_timers"),
+                         (watch, "completions"), (watch.casebook, "run_handoffs")):
+        monkeypatch.setattr(module, step, lambda *args: None)
+    monkeypatch.setattr(watch, "deliver", lambda c: timeline.append("deliver"))
+    monkeypatch.setattr(watch.evolve_client, "write_heartbeat", lambda *a, **kw: timeline.append(kw["source"]))
+    remind = alwayson.maybe_remind_wechat_window
+
+    def observed(c):
+        result = remind(c)
+        timeline.append(result)
+        return result
+
+    def fail(text):
+        w.sent.append(text)
+        if expired:
+            raise alwayson.WeChatDeliveryError("HTTP 500", status_code=500, detail="ret=-2", window_expired=True)
+        raise alwayson.WeChatDeliveryError("HTTP 503", status_code=503)
+
+    monkeypatch.setattr(alwayson, "maybe_remind_wechat_window", observed)
+    monkeypatch.setattr(alwayson, "_push_wechat", fail)
+    watch.run_watch(w.db)
+    assert len(timeline) == 3 and timeline[0] == "deliver" and timeline[2] == "watch"
+    assert not w.db.execute("select 1 from pending_messages").fetchone()
+    assert alwayson._wechat_window_blocked(w.db) is expired
+    marker = alwayson._setting_get(w.db, "wechat_window_reminded_mtime")
+    monkeypatch.setattr(alwayson, "_push_wechat", w.sent.append)
+    if expired:
+        assert timeline[1] == "deferred_window"
+        assert marker == str(w.token.stat().st_mtime_ns)
+        assert alwayson._setting_get(w.db, "wechat_window_blocked_detail") == "ret=-2"
+        assert remind(w.db).startswith("skip:") and len(w.sent) == 1
+    else:
+        assert timeline[1].startswith("error:") and not marker
+        assert remind(w.db) == "sent:regular" and len(w.sent) == 2
+
+
+def test_wechat_window_reminder_late_failure_preserves_new_claim(wechat_reminder, router_db, monkeypatch):
+    import alwayson
+
+    w = wechat_reminder
+    w.set_age(21)
+    core, _ = router_db
+    other = sqlite3.connect(core.STATE / "router.sqlite", timeout=0)
+    results = []
+
+    def late_failure(text):
+        monkeypatch.setattr(alwayson, "_push_wechat", w.sent.append)
+        results.append(w.remind(conn=other))  # Same generation is reserved before network I/O.
+        w.set_age(20)
+        results.append(w.remind(conn=other))
+        raise TimeoutError("old request timed out")
+
+    monkeypatch.setattr(alwayson, "_push_wechat", late_failure)
+    try:
+        assert w.remind().startswith("error:")
+    finally:
+        other.close()
+    assert results[0].startswith("skip:") and results[1] == "sent:regular"
+    assert w.remind().startswith("skip:") and len(w.sent) == 1
+
+
 @pytest.mark.parametrize("race", ["late_success", "late_emit", "pre_transaction", "during_ack", "retry_ack"])
 def test_wechat_stale_sender_cannot_clear_new_window(tmp_path, monkeypatch, race):
     """Interleave two independent SQLite connections at specific transaction / file boundaries."""

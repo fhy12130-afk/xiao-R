@@ -362,6 +362,7 @@ def run_watch(c):
         ("completions", completions, (c,)),
         ("run_handoffs", casebook.run_handoffs, (c, dispatch, record_event)),
         ("deliver", deliver, (c,)),
+        ("remind_wechat_window", alwayson.maybe_remind_wechat_window, (c,)),
     ):
         try:
             if step(*args) is False:
