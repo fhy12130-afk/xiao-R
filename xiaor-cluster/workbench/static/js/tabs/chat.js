@@ -87,6 +87,7 @@ const chatState = {
   percent: 0,
   model: '',
   streaming: false,
+  streamStatus: '',
   currentJobId: null,
   abortController: null,
   attachments: [], // {name, orig_name, path, size, is_image, preview_url}
@@ -187,12 +188,17 @@ function renderThinkingCapsule(text) {
     </details>`;
 }
 
-function renderToolGroup(blocks) {
+function renderToolGroup(blocks, finished = true) {
   const tools = blocks.filter((b) => b.kind === 'tool');
   const failCount = tools.filter((b) => b.error).length;
-  const label = tools.length === 1
-    ? `调用了 1 个工具：${tools[0].name || 'tool'}`
-    : `连续调用了 ${tools.length} 个工具`;
+  const running = !finished ? [...tools].reverse().find((t) => t.output === undefined) : null;
+  const label = running
+    ? (tools.length === 1
+        ? `正在执行工具：${running.name || 'tool'}…`
+        : `已调用 ${tools.length} 个工具（正在执行 ${running.name || 'tool'}…）`)
+    : (tools.length === 1
+        ? `调用了 1 个工具：${tools[0].name || 'tool'}`
+        : `连续调用了 ${tools.length} 个工具`);
 
   return `
     <details class="tool-group">
@@ -219,12 +225,12 @@ function renderToolGroup(blocks) {
     </details>`;
 }
 
-function renderAssistantBlocks(blocks, finished = true) {
+function renderAssistantBlocks(blocks, finished = true, statusText = '') {
   const segs = segmentBlocks(blocks);
   let html = '';
   for (const seg of segs) {
     if (seg.type === 'tools') {
-      html += renderToolGroup(seg.blocks);
+      html += renderToolGroup(seg.blocks, finished);
     } else {
       const b = seg.block;
       if (b.kind === 'thinking') {
@@ -232,11 +238,14 @@ function renderAssistantBlocks(blocks, finished = true) {
       } else if (b.kind === 'error') {
         html += `<div class="error-block">${esc(b.text || '执行出错')}</div>`;
       } else if (b.kind === 'tool') {
-        html += renderToolGroup([b]);
+        html += renderToolGroup([b], finished);
       } else if (b.text) {
         html += `<div class="md-body">${renderMarkdown(b.text)}</div>`;
       }
     }
+  }
+  if (!finished && statusText) {
+    html += `<div class="stream-status-banner">${icon('clock', 13)}<span>${esc(statusText)}</span></div>`;
   }
   if (!finished && !html) {
     html += '<div class="typing-dots"><span></span><span></span><span></span></div>';
@@ -783,7 +792,7 @@ function renderStream(autoScroll = true) {
           <span>${esc(targetDisplayName(chatState.currentTarget))}</span>
           ${m.ts ? `<span style="font-weight:400;color:var(--text-tertiary);font-size:11px">${formatRelativeTime(m.ts)}</span>` : ''}
         </div>
-        <div class="msg-assistant-body">${renderAssistantBlocks(m.blocks || [], finished)}</div>
+        <div class="msg-assistant-body">${renderAssistantBlocks(m.blocks || [], finished, m.statusText || '')}</div>
       </div>`;
   };
 
@@ -919,7 +928,7 @@ function renderComposerBar() {
           </select>` : ''}
       </div>
       <div style="display:flex;align-items:center;gap:8px">
-        ${chatState.streaming ? '<span style="color:var(--accent);display:inline-flex;align-items:center;gap:5px"><span class="spinner" style="width:11px;height:11px"></span> 实时流式输出中</span>' : ''}
+        ${chatState.streaming ? `<span style="color:var(--accent);display:inline-flex;align-items:center;gap:5px"><span class="spinner" style="width:11px;height:11px"></span> ${esc(chatState.streamStatus || '实时流式输出中')}</span>` : ''}
         ${chatState.currentSid ? `<span class="mono" style="opacity:0.65" title="Session ID">${esc(chatState.currentSid.slice(0, 8))}</span>` : '<span>新会话</span>'}
       </div>`;
 
@@ -1482,6 +1491,7 @@ function detachStream() {
   for (const msg of chatState.liveMessages) msg.finished = true;
   chatState.abortController = null;
   chatState.streaming = false;
+  chatState.streamStatus = '';
   chatState.currentJobId = null;
 }
 
@@ -1577,9 +1587,10 @@ async function attachJobStream(target, revision, { payload, jobId = null, startO
   const controller = new AbortController();
   const ownsView = () => !controller.signal.aborted && viewRevision === revision
     && chatState.currentTarget === target && chatState.abortController === controller;
-  const assistantMsg = { role: 'assistant', blocks: [], finished: false };
+  const assistantMsg = { role: 'assistant', blocks: [], finished: false, statusText: '' };
   chatState.liveMessages.push(assistantMsg);
   chatState.streaming = true;
+  chatState.streamStatus = '';
   chatState.currentJobId = jobId;
   chatState.abortController = controller;
   renderChatHeader();
@@ -1617,7 +1628,9 @@ async function attachJobStream(target, revision, { payload, jobId = null, startO
     if (!ownsView()) return;
     const id = chatState.currentJobId;
     assistantMsg.finished = true;
+    assistantMsg.statusText = '';
     chatState.streaming = false;
+    chatState.streamStatus = '';
     chatState.currentJobId = null;
     chatState.abortController = null;
     if (done?.state === 'failed' && (done.error || !assistantMsg.blocks.some((b) => b.error || b.kind === 'error'))) {
@@ -1646,7 +1659,18 @@ async function attachJobStream(target, revision, { payload, jobId = null, startO
         if (data.model) chatState.model = data.model;
         if (data.tokens != null || data.percent != null) renderChatHeader();
         if (changed) renderComposerBar();
+      } else if (eventName === 'status') {
+        const msg = data.status === 'running' ? '' : (data.message || '');
+        assistantMsg.statusText = msg;
+        chatState.streamStatus = msg;
+        renderComposerBar();
+        renderStream(true);
       } else if (eventName === 'delta') {
+        if (assistantMsg.statusText || chatState.streamStatus) {
+          assistantMsg.statusText = '';
+          chatState.streamStatus = '';
+          renderComposerBar();
+        }
         applyDeltaBlock(assistantMsg, data);
         scheduleStreamRender(true);
       } else if (eventName === 'error') {
@@ -1690,11 +1714,37 @@ function applyDeltaBlock(msg, delta) {
     if (delta.complete) {
       // Some runners emit a separate one-element confirmation for each block.
       const partial = msg.blocks.find((b) => matches(b) && b.text === text)
-        || msg.blocks.find((b) => matches(b) && b.blockIndex === delta.block_index);
+        || (delta.block_index != null
+          ? msg.blocks.find((b) => matches(b) && b.blockIndex === delta.block_index)
+          : null);
       if (partial) {
         partial.text = text;
         partial.partial = false;
         return;
+      }
+      // Gemini (agy) streams text_delta across multiple steps, then emits result.response as their concatenation.
+      if (delta.message_id == null && delta.block_index == null) {
+        const partials = msg.blocks.filter((b) => matches(b));
+        if (partials.length) {
+          const joined = partials.map((b) => b.text).join('');
+          if (joined === text || (text.trim() && joined.trim() === text.trim())) {
+            for (const b of partials) b.partial = false;
+            return;
+          }
+          if (joined && text.startsWith(joined)) {
+            const tail = text.slice(joined.length);
+            for (const b of partials) b.partial = false;
+            if (tail) {
+              const last = msg.blocks[msg.blocks.length - 1];
+              if (last === partials[partials.length - 1]) {
+                last.text += tail;
+              } else {
+                msg.blocks.push({ kind, text: tail, partial: false });
+              }
+            }
+            return;
+          }
+        }
       }
     } else if (delta.append) {
       const last = msg.blocks[msg.blocks.length - 1];

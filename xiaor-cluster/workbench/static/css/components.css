@@ -1286,6 +1286,20 @@ html.is-window-hidden .typing-dots span {
   word-break: break-word;
 }
 
+.stream-status-banner {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--amber-soft);
+  border: 1px solid rgba(245, 158, 11, 0.32);
+  color: var(--amber-text);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
 /* Typing Dots */
 .typing-dots {
   display: inline-flex;

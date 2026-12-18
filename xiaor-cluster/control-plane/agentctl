@@ -72,6 +72,9 @@ def _cli_env():
 # 2026-12-05 Gemini (agy) 合规护栏：与 ~/opt/bin/agy-task 共用串行锁、冷却表与配额审计日志
 AGY_STATE = os.path.expanduser("~/.local/state/agy-task")
 AGY_LOCK = f"{AGY_STATE}/.lock"
+AGY_LOCK_OWNER = f"{AGY_STATE}/.lock.owner.json"
+AGY_LOCK_POLL_SEC = float(os.environ.get("AGY_LOCK_POLL_SEC", "0.5"))
+AGY_LOCK_STATUS_INTERVAL_SEC = float(os.environ.get("AGY_LOCK_STATUS_INTERVAL_SEC", "30"))
 AGY_USAGE = f"{AGY_STATE}/usage.jsonl"
 AGY_COOLDOWN = f"{AGY_STATE}/cooldown.json"
 AGY_MAX_5H = int(os.environ.get("AGY_TASK_MAX_5H", "35"))
@@ -247,6 +250,161 @@ def _agy_append_usage(rec):
     os.makedirs(AGY_STATE, exist_ok=True)
     with open(AGY_USAGE, "a", encoding="utf-8") as f:
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+
+def _fmt_duration(sec):
+    sec = max(0, int(sec))
+    if sec < 60:
+        return f"{sec}秒"
+    m, s = divmod(sec, 60)
+    if m < 60:
+        return f"{m}分{s:02d}秒"
+    h, m = divmod(m, 60)
+    return f"{h}小时{m:02d}分"
+
+
+def _pid_alive(pid):
+    try:
+        pid = int(pid)
+        if pid <= 0:
+            return False
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def _read_agy_lock_owner(owner_path=None):
+    path = owner_path or AGY_LOCK_OWNER
+    try:
+        with open(path, encoding="utf-8") as f:
+            info = json.load(f)
+        if not isinstance(info, dict):
+            return None
+        if info.get("pid") and not _pid_alive(info.get("pid")):
+            return None
+        return info
+    except (OSError, ValueError):
+        return None
+
+
+def _write_agy_lock_owner(holder, owner_path=None):
+    path = owner_path or AGY_LOCK_OWNER
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.tmp.{os.getpid()}"
+    payload = {"holder": str(holder or ""), "pid": os.getpid(), "started": time.time()}
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False)
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def _clear_agy_lock_owner(owner_path=None):
+    path = owner_path or AGY_LOCK_OWNER
+    try:
+        with open(path, encoding="utf-8") as f:
+            info = json.load(f)
+        if isinstance(info, dict) and info.get("pid") not in (None, os.getpid()):
+            return
+    except (OSError, ValueError):
+        return
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def _format_agy_queue_message(owner, waited_sec=0.0):
+    holder = str((owner or {}).get("holder") or "").strip()
+    parts = []
+    if holder:
+        started = (owner or {}).get("started")
+        if isinstance(started, (int, float)) and started > 0:
+            run_s = max(0.0, time.time() - started)
+            parts.append(f"当前占用：{holder}，已运行 {_fmt_duration(run_s)}")
+        else:
+            parts.append(f"当前占用：{holder}")
+    else:
+        parts.append("已有其他 agy 任务运行中")
+    if waited_sec >= 1.0:
+        parts.append(f"已等待 {_fmt_duration(waited_sec)}")
+    return f"正在排队等待 agy 执行锁（{'，'.join(parts)}）…"
+
+
+def _emit_stream_status(status, message="", holder="", conv_id=""):
+    ev = {"event": "status", "status": status, "message": message}
+    if holder:
+        ev["holder"] = holder
+    if conv_id:
+        ev["conversation_id"] = conv_id
+    sys.stdout.write(json.dumps(ev, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def _acquire_agy_lock(holder, conv_id="", lock_path=None, owner_path=None,
+                      poll_sec=None, status_interval_sec=None):
+    import fcntl
+    lpath = lock_path or AGY_LOCK
+    opath = owner_path or (lpath + ".owner.json" if lock_path else AGY_LOCK_OWNER)
+    p_sec = AGY_LOCK_POLL_SEC if poll_sec is None else float(poll_sec)
+    s_int = AGY_LOCK_STATUS_INTERVAL_SEC if status_interval_sec is None else float(status_interval_sec)
+    os.makedirs(os.path.dirname(lpath), exist_ok=True)
+    fh = open(lpath, "a+", encoding="utf-8")
+    try:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _write_agy_lock_owner(holder, opath)
+            return fh, 0.0
+        except BlockingIOError:
+            pass
+        wait_t0 = time.time()
+        owner = _read_agy_lock_owner(opath)
+        last_holder = str((owner or {}).get("holder") or "")
+        _emit_stream_status("queued", _format_agy_queue_message(owner, 0.0),
+                            holder=last_holder, conv_id=conv_id)
+        last_emit = wait_t0
+        while True:
+            time.sleep(max(0.02, p_sec))
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                now = time.time()
+                owner = _read_agy_lock_owner(opath)
+                cur_holder = str((owner or {}).get("holder") or "")
+                if (now - last_emit >= s_int) or (cur_holder and cur_holder != last_holder):
+                    _emit_stream_status("queued", _format_agy_queue_message(owner, now - wait_t0),
+                                        holder=cur_holder, conv_id=conv_id)
+                    last_holder = cur_holder
+                    last_emit = now
+        waited = time.time() - wait_t0
+        _write_agy_lock_owner(holder, opath)
+        _emit_stream_status("running", "", conv_id=conv_id)
+        return fh, waited
+    except BaseException:
+        try:
+            fh.close()
+        except OSError:
+            pass
+        raise
+
+
+def _release_agy_lock(fh, owner_path=None):
+    if fh is None:
+        return None
+    _clear_agy_lock_owner(owner_path)
+    try:
+        fh.close()
+    except OSError:
+        pass
+    return None
 
 
 SAFE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
@@ -906,7 +1064,7 @@ def transcript_cursor(rows, jid):
                         answer_in_history = True
                 elif kind in ('result', 'item.completed'):
                     break
-                elif isinstance(raw_ev, str) and raw_ev in ('step_update', 'message', 'thought', 'tool_use', 'result'):
+                elif isinstance(raw_ev, str) and raw_ev in ('status', 'step_update', 'message', 'thought', 'tool_use', 'result'):
                     break
                 offset += len(line)
     except FileNotFoundError:
@@ -1400,9 +1558,8 @@ def cmd_send(args, fifo=None):
     env = _cli_env()
 
     if kind == "gemini":
-        os.makedirs(AGY_STATE, exist_ok=True)
-        agy_lock_fh = open(AGY_LOCK, "w")
-        fcntl.flock(agy_lock_fh, fcntl.LOCK_EX)
+        agy_lock_fh, _ = _acquire_agy_lock(name, conv_id=agy_conv_id)
+        agy_t0 = time.time()
         cd = _agy_get_cooldown()
         c5, c24 = _agy_usage_counts()
         throttle_msg = ""
@@ -1420,8 +1577,7 @@ def cmd_send(args, fifo=None):
         if throttle_st:
             _agy_append_usage({"ts": time.time(), "name": f"agentctl:{name}", "tier": "exec",
                                "model": model, "status": throttle_st, "seconds": 0, "error": throttle_msg})
-            agy_lock_fh.close()
-            agy_lock_fh = None
+            agy_lock_fh = _release_agy_lock(agy_lock_fh)
             if switched:
                 sys.stderr.write(f"[agentctl] {throttle_msg}，自动回退 {orig_kind} 继续执行\n")
                 kind, cfg, model = orig_kind, orig_cfg, None
@@ -1559,13 +1715,18 @@ def cmd_send(args, fifo=None):
             prompt += f"\n\n【附件】{img}"
 
     errfile = tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace")
-    p = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.PIPE,
-                         stdout=subprocess.PIPE, stderr=errfile, text=True,
-                         start_new_session=(kind == "gemini"))
+    try:
+        p = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, stderr=errfile, text=True,
+                             start_new_session=(kind == "gemini"))
+    except BaseException:
+        agy_lock_fh = _release_agy_lock(agy_lock_fh)
+        raise
     _prev_sigterm = None
     if kind == "gemini":
         def _on_term(_signum, _frame):
             _kill_proc_tree(p.pid, grace=1.0)
+            _release_agy_lock(agy_lock_fh)
             raise SystemExit(143)
         try:
             _prev_sigterm = signal.signal(signal.SIGTERM, _on_term)
@@ -1825,11 +1986,7 @@ def cmd_send(args, fifo=None):
         if agy_run_base:
             rec_u["log"] = agy_run_base
         _agy_append_usage(rec_u)
-        if agy_lock_fh is not None:
-            try:
-                agy_lock_fh.close()
-            except OSError:
-                pass
+        agy_lock_fh = _release_agy_lock(agy_lock_fh)
         if agy_stalled_reason:
             sys.stderr.write(agy_stalled_reason + "\n")
             return 124

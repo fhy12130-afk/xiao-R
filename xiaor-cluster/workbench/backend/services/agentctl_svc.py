@@ -358,6 +358,31 @@ def normalize_stream_line(raw_line: str, offset: int) -> list[tuple[str, dict[st
                         "kind": "result", "text": out_txt[:1000], "tool_id": tool_id,
                         "error": bool(ti.get("error") or ti.get("is_error")), "append": False, "offset": offset,
                     }))
+        elif su_obj.get("step_type") == "agent_response":
+            td = su_obj.get("text_delta")
+            if isinstance(td, str) and td:
+                si = su_obj.get("step_index")
+                delta_ev: dict[str, Any] = {
+                    "kind": "text", "text": td, "append": True, "offset": offset,
+                }
+                if si is not None:
+                    delta_ev["message_id"] = f"agy-step-{si}"
+                    delta_ev["block_index"] = si
+                events.append(("delta", delta_ev))
+    elif agy_ev == "status":
+        events.append(("status", {
+            "status": str(obj.get("status") or ""),
+            "message": str(obj.get("message") or ""),
+            "holder": str(obj.get("holder") or ""),
+            "offset": offset,
+        }))
+        return events
+    elif agy_ev == "error" and obj.get("error"):
+        events.append(("delta", {
+            "kind": "result", "text": str(obj["error"])[:800], "error": True,
+            "append": False, "offset": offset,
+        }))
+        return events
     elif agy_ev == "message" and isinstance(obj.get("content"), str):
         events.append(("delta", {"kind": "text", "text": obj["content"], "append": True, "offset": offset}))
     elif agy_ev == "thought" and isinstance(obj.get("content"), str):

@@ -407,6 +407,109 @@ def test_agy_agent_response_only_updates_context(bench):
     ]
 
 
+def test_agy_agent_response_text_delta_and_status_events(bench):
+    normalize = bench.main.chat.normalize_stream_line
+    step = {
+        "conversation_id": "conv", "step_index": 0, "step_type": "agent_response",
+        "state": "ACTIVE", "text_delta": "阶段进度播报",
+    }
+    assert normalize(json.dumps({"event": "step_update", "step_update": step}), 88) == [
+        ("meta", {"session_id": "conv", "offset": 88}),
+        ("delta", {"kind": "text", "text": "阶段进度播报", "append": True,
+                   "message_id": "agy-step-0", "block_index": 0, "offset": 88}),
+    ]
+    queued = {
+        "event": "status", "status": "queued", "holder": "ml-train",
+        "conversation_id": "conv", "message": "正在排队等待 agy 执行锁（当前占用：ml-train）…",
+    }
+    assert normalize(json.dumps(queued), 150) == [
+        ("meta", {"session_id": "conv", "offset": 150}),
+        ("status", {"status": "queued", "holder": "ml-train",
+                    "message": "正在排队等待 agy 执行锁（当前占用：ml-train）…", "offset": 150}),
+    ]
+    stalled = {"event": "error", "status": "stalled", "error": "工具超时中止"}
+    assert normalize(json.dumps(stalled), 210) == [
+        ("delta", {"kind": "result", "text": "工具超时中止", "error": True,
+                   "append": False, "offset": 210}),
+    ]
+
+
+def test_transcript_cursor_replays_queued_status_event(bench, monkeypatch):
+    worker = bench.cfg.xiaor_home / "workers/shop-ops"
+    sessions = worker / "ctx/gemini"
+    sessions.mkdir(parents=True)
+    (worker / "worker.env").touch()
+    (sessions / "sid.jsonl").touch()
+    job = "20261219-003500-abcdef"
+    folder = bench.cfg.jobs_dir / job
+    folder.mkdir(parents=True)
+    (folder / "meta.json").write_text(json.dumps({"target": "shop-ops"}))
+    queued = {"event": "status", "status": "queued", "conversation_id": "sid",
+              "holder": "ml-train", "message": "正在排队等待 agy 执行锁…"}
+    (folder / "events.jsonl").write_bytes(_jsonl_bytes(queued))
+    settings = replace(bench.cfg, agentctl_bin=CLUSTER / "control-plane/agentctl")
+    monkeypatch.setattr(bench.main.chat, "settings", settings)
+    response = bench.client.get(f"/api/chat/targets/shop-ops/sessions/sid/transcript?job={job}")
+    assert response.status_code == 200, response.text
+    assert response.json()["cursor"]["offset"] == 0
+    (folder / "exit").write_text("0")
+    stream = bench.client.get(f"/api/chat/jobs/{job}/stream?offset=0").text
+    assert "event: status\n" in stream and "ml-train" in stream
+
+
+def test_agentctl_agy_lock_queue_status_and_owner_cleanup(tmp_path, monkeypatch, capsys):
+    import fcntl
+    import threading
+    import time
+
+    monkeypatch.setenv("XIAOR_HOME", str(tmp_path))
+    mod = runpy.run_path(str(CLUSTER / "control-plane/agentctl"))
+    lock_file = tmp_path / ".lock"
+    owner_file = tmp_path / ".lock.owner.json"
+
+    # 1. Uncontended acquisition emits no queued status and cleans owner on release
+    fh, waited = mod["_acquire_agy_lock"]("shop-ops", conv_id="c0",
+                                          lock_path=str(lock_file), owner_path=str(owner_file))
+    assert waited == 0.0 and capsys.readouterr().out == ""
+    assert json.loads(owner_file.read_text(encoding="utf-8"))["holder"] == "shop-ops"
+    mod["_release_agy_lock"](fh, owner_path=str(owner_file))
+    assert not owner_file.exists()
+
+    # 2. Contended acquisition emits queued -> running with live holder name
+    holder_fh = open(lock_file, "a+", encoding="utf-8")
+    fcntl.flock(holder_fh, fcntl.LOCK_EX)
+    owner_file.write_text(json.dumps({"holder": "ml-train", "pid": os.getpid(), "started": time.time() - 65}),
+                          encoding="utf-8")
+
+    def _release_later():
+        time.sleep(0.12)
+        holder_fh.close()
+
+    t = threading.Thread(target=_release_later)
+    t.start()
+    try:
+        fh2, waited2 = mod["_acquire_agy_lock"](
+            "shop-ops", conv_id="conv-1", lock_path=str(lock_file),
+            owner_path=str(owner_file), poll_sec=0.03, status_interval_sec=30.0,
+        )
+    finally:
+        t.join()
+    lines = [json.loads(ln) for ln in capsys.readouterr().out.splitlines() if ln.strip()]
+    assert waited2 > 0
+    assert len(lines) == 2
+    assert lines[0]["event"] == "status" and lines[0]["status"] == "queued"
+    assert lines[0]["holder"] == "ml-train" and lines[0]["conversation_id"] == "conv-1"
+    assert "ml-train" in lines[0]["message"]
+    assert lines[1] == {"event": "status", "status": "running", "message": "", "conversation_id": "conv-1"}
+    assert json.loads(owner_file.read_text(encoding="utf-8"))["holder"] == "shop-ops"
+    mod["_release_agy_lock"](fh2, owner_path=str(owner_file))
+    assert not owner_file.exists()
+
+    # 3. Dead PID owner metadata is ignored
+    owner_file.write_text(json.dumps({"holder": "ghost", "pid": 999999999, "started": 1.0}), encoding="utf-8")
+    assert mod["_read_agy_lock_owner"](str(owner_file)) is None
+
+
 @pytest.mark.parametrize(("result", "expected"), [
     ({"status": "OK", "response": "最终回复", "text": "备用"}, {"kind": "text", "text": "最终回复", "complete": True}),
     ({"status": "OK", "text": "旧格式"}, {"kind": "text", "text": "旧格式", "complete": True}),

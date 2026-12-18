@@ -871,7 +871,38 @@ def main():
     else:
         timeout = default_timeout
 
+    lock_map = {
+        "interactive": LOCK_FILE_INTERACTIVE,
+        "selftask": LOCK_FILE_SELFTASK,
+        "xiaor-bg": LOCK_FILE_XIAOR_BG,
+    }
+    lock_path = lock_map.get(a.lane, LOCK_FILE)
+    lock_owner_path = lock_path + ".owner.json"
+    lock_acquired = False
+    lk = None
+
+    def _clear_lock_owner():
+        if not lock_acquired:
+            return
+        try:
+            with open(lock_owner_path, encoding="utf-8") as f:
+                info = json.load(f)
+            if isinstance(info, dict) and info.get("pid") not in (None, os.getpid()):
+                return
+        except (OSError, ValueError):
+            return
+        try:
+            os.unlink(lock_owner_path)
+        except OSError:
+            pass
+
     def finish(res):
+        _clear_lock_owner()
+        if lk is not None:
+            try:
+                lk.close()
+            except OSError:
+                pass
         if CURRENT_RUN_LOG["base"]:
             res.setdefault("log", CURRENT_RUN_LOG["base"])
         if a.out:
@@ -879,12 +910,8 @@ def main():
         print(json.dumps(res, ensure_ascii=False))
         return 0 if res.get("ok") else 1
 
-    lock_map = {
-        "interactive": LOCK_FILE_INTERACTIVE,
-        "selftask": LOCK_FILE_SELFTASK,
-        "xiaor-bg": LOCK_FILE_XIAOR_BG,
-    }
-    lk = open(lock_map.get(a.lane, LOCK_FILE), "w")
+    os.makedirs(STATE, exist_ok=True)
+    lk = open(lock_path, "a+", encoding="utf-8")
     if a.lock_wait > 0:
         deadline = time.time() + a.lock_wait
         while True:
@@ -905,6 +932,13 @@ def main():
                 time.sleep(0.3)
     else:
         fcntl.flock(lk, fcntl.LOCK_EX)
+    lock_acquired = True
+    try:
+        atomic_json(lock_owner_path, {"holder": a.name or f"agy-task:{a.lane}", "pid": os.getpid(), "started": time.time()})
+    except OSError:
+        pass
+    import atexit
+    atexit.register(_clear_lock_owner)
 
     agy_block_status = ""
     agy_block_msg = ""
