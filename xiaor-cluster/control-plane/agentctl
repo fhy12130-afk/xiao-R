@@ -217,7 +217,7 @@ def _agy_set_cooldown(model, err_text):
         current = _agy_cooldown_record()
         if current.get("until", 0) >= d["until"]:
             return current
-        tmp = AGY_COOLDOWN + ".tmp"
+        tmp = f"{AGY_COOLDOWN}.{os.getpid()}.tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(d, f, ensure_ascii=False, indent=2)
         os.replace(tmp, AGY_COOLDOWN)
@@ -248,8 +248,16 @@ def _agy_usage_counts():
 
 def _agy_append_usage(rec):
     os.makedirs(AGY_STATE, exist_ok=True)
-    with open(AGY_USAGE, "a", encoding="utf-8") as f:
-        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    line = json.dumps(rec, ensure_ascii=False) + "\n"
+    with open(AGY_USAGE + ".lock", "a") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        with open(AGY_USAGE, "a", encoding="utf-8") as f:
+            f.write(line)
+
+
+def _agy_lock_enabled():
+    """2026-12-19 默认关闭 agy 全局串行锁，允许同/跨 Worker 并发运行；需串行时显式设 AGY_LOCK_ENABLED=1。"""
+    return os.environ.get("AGY_LOCK_ENABLED", "0").strip().lower() in ("1", "true", "yes")
 
 
 def _fmt_duration(sec):
@@ -1558,7 +1566,8 @@ def cmd_send(args, fifo=None):
     env = _cli_env()
 
     if kind == "gemini":
-        agy_lock_fh, _ = _acquire_agy_lock(name, conv_id=agy_conv_id)
+        if _agy_lock_enabled():
+            agy_lock_fh, _ = _acquire_agy_lock(name, conv_id=agy_conv_id)
         agy_t0 = time.time()
         cd = _agy_get_cooldown()
         c5, c24 = _agy_usage_counts()
@@ -1584,7 +1593,7 @@ def cmd_send(args, fifo=None):
             else:
                 print(json.dumps({"event": "result", "result": {"status": "ERROR", "error": throttle_msg}}, ensure_ascii=False))
                 return 1
-        elif AGY_BATCH_PACING_SEC > 0:
+        elif _agy_lock_enabled() and AGY_BATCH_PACING_SEC > 0:
             try:
                 prev_ts = float(open(AGY_LAST_BATCH_TS, encoding="utf-8").read().strip())
                 wait_s = AGY_BATCH_PACING_SEC - (time.time() - prev_ts)
@@ -3423,8 +3432,12 @@ def cmd_backfill_initiators(args):
 
 
 def job_sid(jid):
-    """任务实际写入的会话 id：从事件流开头的 system 事件里取；还没出来就退回 --resume 的值。"""
-    return jread(jid, 'session_id') or _events_sid(jid) or job_resume(jid)
+    """任务实际写入的会话 id：优先 session_id 文件与事件流，还没出来再退回 --resume（fork 除外）。"""
+    sid = (jread(jid, 'session_id') or '').strip() or _events_sid(jid)
+    if sid:
+        return sid
+    a = job_meta(jid).get('args', [])
+    return '' if '--fork' in a else job_resume(jid)
 
 
 def cmd_start(args):
@@ -3631,7 +3644,7 @@ def run_worker(jid):
     # 记下这段会话是谁发起的（user/router/cron/weclaw），侧栏靠它把自动会话单独分组
     import threading as _thr
     def _write_initiator():
-        for _ in range(150):
+        while True:
             time.sleep(2)
             sid_v = _events_sid(jid)
             if sid_v:
@@ -3641,6 +3654,8 @@ def run_worker(jid):
                     open(jpath(jid, 'session_id'), 'w').write(sid_v)
                 except OSError:
                     pass
+                return
+            if os.path.exists(d + '/exit') or os.path.exists(d + '/cancelled'):
                 return
     _thr.Thread(target=_write_initiator, daemon=True).start()
     try:
@@ -3961,6 +3976,42 @@ def cmd_inject(args):
     return 0
 
 
+def _job_prompt_preview(jid, limit=60):
+    try:
+        with open(jpath(jid, 'prompt.txt'), encoding='utf-8', errors='replace') as f:
+            raw = f.read(512)
+    except OSError:
+        return ''
+    return ' '.join(raw.split())[:limit]
+
+
+def _job_live_status(jid):
+    """返回运行中任务的即时状态 ('queued'|'running', message)。仅读取 events.jsonl 末尾 4KB。"""
+    try:
+        with open(jpath(jid, 'events.jsonl'), 'rb') as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            if size <= 0:
+                return 'running', ''
+            f.seek(max(0, size - 4096))
+            tail = f.read().decode('utf-8', errors='replace')
+    except OSError:
+        return 'running', ''
+    for line in reversed(tail.splitlines()):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            if obj.get('event') == 'status':
+                return str(obj.get('status') or 'running'), str(obj.get('message') or '')
+            return 'running', ''
+    return 'running', ''
+
+
 def cmd_jobs(args):
     # jobs [target]；列出最近 30 个任务，应用重新连上时用它找正在跑的
     want = args[0] if args else None
@@ -3971,10 +4022,23 @@ def cmd_jobs(args):
         if want and m.get('target') != want:
             continue
         st = job_state(j)
-        rows.append({'id': j, 'target': m.get('target'), 'state': st,
-                     'started': m.get('started'), 'resume': job_resume(j),
-                     'sid': job_sid(j) if st == 'running' else '',
-                     'initiator': m.get('initiator', 'user')})
+        a = m.get('args', [])
+        resume = job_resume(j)
+        if st == 'running':
+            sid = job_sid(j)
+        else:
+            sid = (jread(j, 'session_id') or '').strip() or ('' if '--fork' in a else resume)
+        row = {'id': j, 'target': m.get('target'), 'state': st,
+               'started': m.get('started'), 'resume': resume,
+               'sid': sid,
+               'initiator': m.get('initiator', 'user')}
+        if st == 'running':
+            row['prompt'] = _job_prompt_preview(j)
+            live_st, live_msg = _job_live_status(j)
+            row['status'] = live_st
+            if live_msg:
+                row['status_message'] = live_msg
+        rows.append(row)
     json.dump(rows, sys.stdout, ensure_ascii=False)
     return 0
 

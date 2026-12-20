@@ -1163,26 +1163,38 @@ def test_agy_task_selftask_lane_isolated_from_batch_lock(tmp_path, monkeypatch, 
     monkeypatch.setattr(agy, "LAST_BATCH_TS", str(state / ".last-batch-ts"))
     monkeypatch.setenv("AGY_QUOTA_GUARD_DISABLE", "1")
 
-    # Hold batch .lock exclusively to simulate a long-running ml-train worker.
+    # Hold batch .lock exclusively to simulate a legacy lock holder.
     batch_lk = open(state / ".lock", "w")
     fcntl.flock(batch_lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
     try:
-        # 1) batch caller with --lock-wait 1 must hit busy
+        (tmp_path / "p.txt").write_text("hello", encoding="utf-8")
+        (state / "cooldown.json").write_text(
+            json.dumps({"until": time.time() + 60, "until_str": "2099-01-01 00:00:00", "reason": "test"}),
+            encoding="utf-8",
+        )
+        # 0) Default lockless concurrent mode: batch must NOT block on .lock (proceeds straight to cooldown)
+        monkeypatch.delenv("AGY_TASK_LOCK_ENABLED", raising=False)
         monkeypatch.setattr(
             sys,
             "argv",
             ["agy-task", "--lane", "batch", "--lock-wait", "1", "--prompt-file", str(tmp_path / "p.txt")],
         )
-        (tmp_path / "p.txt").write_text("hello", encoding="utf-8")
+        rc0 = agy.main()
+        out0 = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+        assert rc0 == 1 and out0["status"] == "cooldown"
+
+        # 1) Opt-in serial lock mode (AGY_TASK_LOCK_ENABLED=1): batch caller with --lock-wait 1 must hit busy
+        monkeypatch.setenv("AGY_TASK_LOCK_ENABLED", "1")
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["agy-task", "--lane", "batch", "--lock-wait", "1", "--prompt-file", str(tmp_path / "p.txt")],
+        )
         rc = agy.main()
         out = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
         assert rc == 1 and out["status"] == "busy" and "batch" in out["error"]
 
         # 2) selftask caller must NOT block on batch .lock (it proceeds to cooldown check cleanly)
-        (state / "cooldown.json").write_text(
-            json.dumps({"until": time.time() + 60, "until_str": "2099-01-01 00:00:00", "reason": "test"}),
-            encoding="utf-8",
-        )
         monkeypatch.setattr(
             sys,
             "argv",

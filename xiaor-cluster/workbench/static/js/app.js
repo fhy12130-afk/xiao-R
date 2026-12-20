@@ -4,7 +4,7 @@ import { state, on } from './state.js';
 import { showToast, lsGet, lsSet } from './utils.js';
 
 import { initOverview, onActivateOverview } from './tabs/overview.js';
-import { initChat, onActivateChat } from './tabs/chat.js';
+import { initChat, onActivateChat } from './tabs/chat.js?v=20261219b';
 import { initMail, onActivateMail } from './tabs/mail.js';
 import { initMemory, onActivateMemory } from './tabs/memory.js';
 import { initSkills, onActivateSkills } from './tabs/skills.js';

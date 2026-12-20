@@ -19,6 +19,7 @@ let pollTimer = null;
 let lastPollAt = 0;
 let visibilityBound = false;
 let viewRevision = 0;
+let targetRevision = 0;
 let pendingJobs = null;
 let sessionsRequest = 0;
 let paneObserver = null;
@@ -72,6 +73,7 @@ const chatState = {
   currentTarget: readSelection('target') || 'router',
   sessions: [],
   currentSid: null, // null = 新会话
+  currentPendingJobId: null, // 正在排队或启动中、尚未拿到 sid 的新会话任务
   loading: false,
   history: [],      // HistMsg[] from transcript
   liveMessages: [], // Live streaming turns
@@ -485,6 +487,13 @@ function renderSessionsPane() {
   }
 
   const q = chatState.sessionSearch.trim().toLowerCase();
+  const pendingJobsList = getPendingNewSessionJobs().filter((j) => {
+    if (!q) return true;
+    return (j.prompt || '新会话').toLowerCase().includes(q) || (j.id || '').toLowerCase().includes(q);
+  });
+  const pendingAuto = pendingJobsList.filter((j) => AUTO_INITIATORS.has(j.initiator || ''));
+  const pendingNormal = pendingJobsList.filter((j) => !AUTO_INITIATORS.has(j.initiator || ''));
+
   const filtered = chatState.sessions.filter((s) => {
     if (!q) return true;
     return (s.title || '').toLowerCase().includes(q) || (s.id || '').toLowerCase().includes(q);
@@ -493,6 +502,27 @@ function renderSessionsPane() {
   const pinned = filtered.filter((s) => s.pinned);
   const auto = filtered.filter((s) => !s.pinned && AUTO_INITIATORS.has(s.initiator || ''));
   const normal = filtered.filter((s) => !s.pinned && !AUTO_INITIATORS.has(s.initiator || ''));
+
+  const renderPendingJobRow = (j) => {
+    const active = !chatState.currentSid
+      && (chatState.currentPendingJobId === j.id || (chatState.streaming && chatState.currentJobId === j.id));
+    const isQueued = j.status === 'queued';
+    const displayTitle = j.prompt || '新会话（启动中）';
+    const badge = isQueued
+      ? '<span class="pill amber" style="padding:0 5px;font-size:10px">排队中</span>'
+      : '<span class="pill accent" style="padding:0 5px;font-size:10px">启动中</span>';
+    return `
+      <div class="session-row ${active ? 'active' : ''}" data-select-job="${esc(j.id)}" title="${esc(j.status_message || displayTitle)}">
+        <div class="session-title-line">
+          <span class="spinner" style="width:11px;height:11px;border-width:1.5px"></span>
+          <span class="session-title" title="${esc(displayTitle)}">${esc(displayTitle)}</span>
+        </div>
+        <div class="session-meta">
+          <span>${formatRelativeTime(j.started)}</span>
+          ${badge}
+        </div>
+      </div>`;
+  };
 
   const renderSessionRow = (s) => {
     const active = s.id === chatState.currentSid;
@@ -521,10 +551,12 @@ function renderSessionsPane() {
   const shownAuto = chatState.collapsedAuto
     ? auto.filter((s) => chatState.runningSids.has(s.id) || s.id === chatState.currentSid)
     : auto;
-  const autoRunning = auto.filter((s) => chatState.runningSids.has(s.id)).length;
+  const autoTotal = pendingAuto.length + auto.length;
+  const autoRunning = pendingAuto.length + auto.filter((s) => chatState.runningSids.has(s.id)).length;
+  const normalTotal = pendingNormal.length + normal.length;
 
   let html = '';
-  if (!chatState.currentSid) {
+  if (!chatState.currentSid && !chatState.currentPendingJobId) {
     html += `
       <div class="session-row active" style="border-style:dashed">
         <div class="session-title-line"><span class="session-title">新会话（草稿）</span></div>
@@ -535,20 +567,21 @@ function renderSessionsPane() {
   if (pinned.length) {
     html += `<div class="list-group-label"><span>置顶</span><span>${pinned.length}</span></div>${pinned.map(renderSessionRow).join('')}`;
   }
-  if (auto.length) {
+  if (autoTotal) {
     html += `
       <button type="button" class="list-group-toggle" id="chat-toggle-auto">
         <span>${icon(chatState.collapsedAuto ? 'chevronRight' : 'chevronDown', 12)}</span>
         <span style="color:var(--cyan-text)">自动触发</span>
-        <span>(${auto.length})</span>
+        <span>(${autoTotal})</span>
         ${autoRunning ? `<span class="pill green" style="padding:0 5px;font-size:10px">${autoRunning} 运行中</span>` : ''}
       </button>
+      ${pendingAuto.map(renderPendingJobRow).join('')}
       ${shownAuto.map(renderSessionRow).join('')}`;
   }
-  if (normal.length) {
-    html += `<div class="list-group-label"><span>对话记录</span><span>${normal.length}</span></div>${normal.map(renderSessionRow).join('')}`;
+  if (normalTotal) {
+    html += `<div class="list-group-label"><span>对话记录</span><span>${normalTotal}</span></div>${pendingNormal.map(renderPendingJobRow).join('')}${normal.map(renderSessionRow).join('')}`;
   }
-  if (!filtered.length && chatState.currentSid) {
+  if (!filtered.length && !pendingAuto.length && !pendingNormal.length && (chatState.currentSid || chatState.currentPendingJobId)) {
     html += '<div class="empty-state" style="padding:24px 10px"><div class="empty-state-desc">没有匹配的会话</div></div>';
   }
 
@@ -560,6 +593,17 @@ function renderSessionsPane() {
     chatState.collapsedAuto = !chatState.collapsedAuto;
     lsSet('xiaor.chat.collapsedAuto', chatState.collapsedAuto);
     renderSessionsPane();
+  });
+
+  list.querySelectorAll('[data-select-job]').forEach((el) => {
+    el.addEventListener('click', () => {
+      const jid = el.getAttribute('data-select-job');
+      const job = chatState.jobs.find((j) => j.id === jid);
+      if (!job) return;
+      closeMobilePane();
+      if (job.sid) loadSessionTranscript(job.sid);
+      else attachPendingJob(job);
+    });
   });
 
   list.querySelectorAll('[data-select-sid]').forEach((el) => {
@@ -929,7 +973,11 @@ function renderComposerBar() {
       </div>
       <div style="display:flex;align-items:center;gap:8px">
         ${chatState.streaming ? `<span style="color:var(--accent);display:inline-flex;align-items:center;gap:5px"><span class="spinner" style="width:11px;height:11px"></span> ${esc(chatState.streamStatus || '实时流式输出中')}</span>` : ''}
-        ${chatState.currentSid ? `<span class="mono" style="opacity:0.65" title="Session ID">${esc(chatState.currentSid.slice(0, 8))}</span>` : '<span>新会话</span>'}
+        ${chatState.currentSid
+          ? `<span class="mono" style="opacity:0.65" title="Session ID">${esc(chatState.currentSid.slice(0, 8))}</span>`
+          : (chatState.currentPendingJobId
+              ? `<span class="mono" style="opacity:0.65" title="Job ID">${esc(chatState.currentPendingJobId.slice(-6))}</span>`
+              : '<span>新会话</span>')}
       </div>`;
 
     foot.querySelector('#chat-sel-model')?.addEventListener('change', async (e) => {
@@ -1342,7 +1390,9 @@ function startNewSession() {
   detachStream();
   chatState.loading = false;
   chatState.currentSid = null;
+  chatState.currentPendingJobId = null;
   saveSelection(`sid.${chatState.currentTarget}`, '');
+  saveSelection(`pendingJob.${chatState.currentTarget}`, '');
   chatState.history = [];
   chatState.liveMessages = [];
   chatState.tokens = 0;
@@ -1357,6 +1407,7 @@ function startNewSession() {
 async function selectTarget(name) {
   if (chatState.streaming && chatState.currentTarget === name) return;
   const revision = ++viewRevision;
+  const tRev = ++targetRevision;
   detachStream();
   chatState.loading = true;
   setJobs([]);
@@ -1368,6 +1419,7 @@ async function selectTarget(name) {
   chatState.currentTarget = name;
   saveSelection('target', name);
   chatState.currentSid = null;
+  chatState.currentPendingJobId = null;
   chatState.history = [];
   chatState.liveMessages = [];
   chatState.tokens = 0;
@@ -1376,7 +1428,7 @@ async function selectTarget(name) {
 
   try {
     const ov = await api.getTargetOverview(name);
-    if (viewRevision !== revision || chatState.currentTarget !== name) return;
+    if (viewRevision !== revision || targetRevision !== tRev || chatState.currentTarget !== name) return;
     chatState.loading = false;
     chatState.sessions = ov.sessions || [];
     chatState.commands = ov.commands || null;
@@ -1384,20 +1436,69 @@ async function selectTarget(name) {
     chatState.config = ov.config || null;
     chatState.model = ov.config?.model || '';
     setJobs(ov.jobs || []);
+    const addedSynth = ensureRunningSessionsVisible(chatState.jobs);
 
     const saved = readSelection(`sid.${name}`);
-    if (findRunningJobForSession(chatState.jobs, saved) && !chatState.sessions.some((s) => s.id === saved)) {
-      chatState.sessions.unshift({ id: saved, title: '新会话' });
+    const savedPendingJob = readSelection(`pendingJob.${name}`);
+    let preferredSid = saved;
+    if (savedPendingJob) {
+      const pj = chatState.jobs.find((j) => j.id === savedPendingJob);
+      if (pj?.sid) {
+        preferredSid = pj.sid;
+        saveSelection(`pendingJob.${name}`, '');
+      } else if (pj?.state === 'running') {
+        renderAllPanes();
+        attachPendingJob(pj);
+        return;
+      } else {
+        saveSelection(`pendingJob.${name}`, '');
+      }
+    }
+    if (findRunningJobForSession(chatState.jobs, preferredSid) && !chatState.sessions.some((s) => s.id === preferredSid)) {
+      chatState.sessions.unshift({ id: preferredSid, title: '新会话', mtime: Date.now() / 1000, turns: 1, initiator: 'user', _pending: true });
     }
     renderAllPanes();
-    const session = chatState.sessions.find((s) => s.id === saved) || chatState.sessions[0];
-    if (session) await loadSessionTranscript(session.id);
+    if (addedSynth) refreshSessions(name, tRev);
+    const session = chatState.sessions.find((s) => s.id === preferredSid) || chatState.sessions[0];
+    if (session) {
+      await loadSessionTranscript(session.id);
+    } else {
+      const pending = getPendingNewSessionJobs();
+      if (pending.length) attachPendingJob(pending[0]);
+    }
   } catch (err) {
     if (viewRevision !== revision) return;
     chatState.loading = false;
     renderComposerBar();
     showToast(`加载目标 ${name} 失败：${err.message}`, 'error');
   }
+}
+
+function getPendingNewSessionJobs(jobs = chatState.jobs) {
+  return (jobs || []).filter((j) => j.state === 'running' && j.id && !j.sid && !j.resume);
+}
+
+function jobsRefreshKey(jobs) {
+  return (jobs || []).slice(0, 15).map((j) => `${j.id}:${j.state}:${j.sid || ''}`).join('|');
+}
+
+function ensureRunningSessionsVisible(jobs = chatState.jobs) {
+  let added = false;
+  for (const j of jobs || []) {
+    if (j.state !== 'running') continue;
+    const sid = j.sid || j.resume;
+    if (!sid || chatState.sessions.some((s) => s.id === sid)) continue;
+    chatState.sessions.unshift({
+      id: sid,
+      title: j.prompt || '新会话',
+      mtime: j.started || Date.now() / 1000,
+      turns: 1,
+      initiator: j.initiator || 'user',
+      _pending: true,
+    });
+    added = true;
+  }
+  return added;
 }
 
 function setJobs(jobs) {
@@ -1411,6 +1512,31 @@ function setJobs(jobs) {
   }
   if (chatState.streaming && chatState.currentSid) s.add(chatState.currentSid);
   chatState.runningSids = s;
+}
+
+function attachPendingJob(job) {
+  if (!job?.id) return;
+  if (chatState.streaming && chatState.currentJobId === job.id) return;
+  if (job.sid) {
+    loadSessionTranscript(job.sid);
+    return;
+  }
+  const revision = ++viewRevision;
+  const target = chatState.currentTarget;
+  detachStream();
+  chatState.loading = false;
+  chatState.currentSid = null;
+  chatState.currentPendingJobId = job.id;
+  saveSelection(`sid.${target}`, '');
+  saveSelection(`pendingJob.${target}`, job.id);
+  chatState.history = [];
+  chatState.tokens = 0;
+  chatState.percent = 0;
+  chatState.liveMessages = job.prompt
+    ? [{ role: 'user', blocks: [{ kind: 'text', text: job.prompt }], finished: true }]
+    : [];
+  renderAllPanes();
+  attachJobStream(target, revision, { jobId: job.id, startOffset: 0 });
 }
 
 function findRunningJobForSession(jobs, sid) {
@@ -1439,9 +1565,12 @@ function applyTranscript(tr, sid) {
 async function loadSessionTranscript(sid, { force = false, prefetchedJobs = null } = {}) {
   if (!sid || (!force && chatState.streaming && chatState.currentSid === sid)) return;
   const revision = ++viewRevision;
+  const tRev = targetRevision;
   const target = chatState.currentTarget;
   detachStream();
   chatState.loading = true;
+  chatState.currentPendingJobId = null;
+  saveSelection(`pendingJob.${target}`, '');
   if (chatState.currentSid !== sid) {
     chatState.history = [];
     chatState.tokens = 0;
@@ -1458,12 +1587,33 @@ async function loadSessionTranscript(sid, { force = false, prefetchedJobs = null
       try { jobs = (await api.getJobs(target)).jobs; } catch { jobs = chatState.jobs; }
     }
     if (!isCurrentView(target, sid, revision)) return;
+    const prevJobsKey = jobsRefreshKey(chatState.jobs);
     setJobs(jobs || []);
+    const addedSynth = ensureRunningSessionsVisible(chatState.jobs);
     renderSessionsPane();
+    if (addedSynth || (prevJobsKey && prevJobsKey !== jobsRefreshKey(chatState.jobs))) {
+      refreshSessions(target, tRev);
+    }
     const runningJob = findRunningJobForSession(chatState.jobs, sid);
-    const tr = await api.getTranscript(target, sid, 500, runningJob ? runningJob.id : '');
-    if (!isCurrentView(target, sid, revision)) return;
-    applyTranscript(tr, sid);
+    let tr;
+    try {
+      tr = await api.getTranscript(target, sid, 500, runningJob ? runningJob.id : '');
+      if (!isCurrentView(target, sid, revision)) return;
+      applyTranscript(tr, sid);
+    } catch (err) {
+      if (!isCurrentView(target, sid, revision)) return;
+      if (runningJob) {
+        // 新建会话刚拿到 sid 时，jsonl 文件可能尚未落盘，直接挂接实时流避免误报不存在。
+        chatState.history = [];
+        chatState.liveMessages = runningJob.prompt
+          ? [{ role: 'user', blocks: [{ kind: 'text', text: runningJob.prompt }], finished: true }]
+          : [];
+        chatState.loading = false;
+        attachToRunningJob(target, sid, runningJob.id, 0, revision);
+        return;
+      }
+      throw err;
+    }
     chatState.loading = false;
     if (runningJob) {
       const offset = tr.cursor?.offset;
@@ -1603,20 +1753,39 @@ async function attachJobStream(target, revision, { payload, jobId = null, startO
     const id = data.job_id || chatState.currentJobId;
     const sid = data.session_id || chatState.currentSid;
     const sessionChanged = sid !== chatState.currentSid;
+    const pendingChanged = !sid && !!id && chatState.currentPendingJobId !== id;
     chatState.currentJobId = id;
     if (sessionChanged) {
       chatState.currentSid = sid;
+      chatState.currentPendingJobId = null;
       saveSelection(`sid.${target}`, sid);
+      saveSelection(`pendingJob.${target}`, '');
       if (!chatState.sessions.some((s) => s.id === sid)) {
-        chatState.sessions.unshift({ id: sid, title: payload?.prompt.slice(0, 60) || '新会话' });
+        const promptTitle = (payload?.prompt || chatState.jobs.find((j) => j.id === id)?.prompt || '')
+          .replace(/\s+/g, ' ').trim().slice(0, 60);
+        chatState.sessions.unshift({
+          id: sid,
+          title: promptTitle || '新会话',
+          mtime: Date.now() / 1000,
+          turns: 1,
+          initiator: 'user',
+          _pending: true,
+        });
       }
-      refreshSessions(target, revision);
+      refreshSessions(target, targetRevision);
+    } else if (pendingChanged) {
+      chatState.currentPendingJobId = id;
+      saveSelection(`pendingJob.${target}`, id);
     }
     const prev = chatState.jobs.find((j) => j.id === id);
-    if (id && (sessionChanged || prev?.state !== 'running' || prev.sid !== sid)) {
+    if (id && (sessionChanged || pendingChanged || prev?.state !== 'running' || (prev.sid || '') !== (sid || ''))) {
+      const promptText = prev?.prompt || (payload?.prompt || '').replace(/\s+/g, ' ').trim().slice(0, 60);
       const job = {
-        ...prev, id, target, state: 'running', sid,
+        ...prev, id, target, state: 'running', sid: sid || '',
         resume: payload?.resume ?? prev?.resume ?? '',
+        prompt: promptText,
+        status: prev?.status || 'running',
+        initiator: prev?.initiator || 'user',
         started: prev?.started ?? Date.now() / 1000,
       };
       setJobs([job, ...chatState.jobs.filter((j) => j.id !== id)]);
@@ -1637,7 +1806,11 @@ async function attachJobStream(target, revision, { payload, jobId = null, startO
       assistantMsg.blocks.push({ kind: 'error', text: done.error || '任务执行失败' });
     }
     if (done && id) {
-      setJobs(chatState.jobs.map((j) => j.id === id ? { ...j, state: done.state } : j));
+      setJobs(chatState.jobs.map((j) => j.id === id ? { ...j, state: done.state, sid: done.session_id || j.sid || '' } : j));
+      if (chatState.currentPendingJobId === id && !chatState.currentSid) {
+        chatState.currentPendingJobId = null;
+        saveSelection(`pendingJob.${target}`, '');
+      }
       renderSessionsPane();
     }
     renderComposerBar();
@@ -1660,9 +1833,18 @@ async function attachJobStream(target, revision, { payload, jobId = null, startO
         if (data.tokens != null || data.percent != null) renderChatHeader();
         if (changed) renderComposerBar();
       } else if (eventName === 'status') {
-        const msg = data.status === 'running' ? '' : (data.message || '');
+        const st = data.status || 'running';
+        const msg = st === 'running' ? '' : (data.message || '');
         assistantMsg.statusText = msg;
         chatState.streamStatus = msg;
+        if (chatState.currentJobId) {
+          const cur = chatState.jobs.find((j) => j.id === chatState.currentJobId);
+          if (cur && (cur.status !== st || cur.status_message !== msg)) {
+            cur.status = st;
+            cur.status_message = msg;
+            renderSessionsPane();
+          }
+        }
         renderComposerBar();
         renderStream(true);
       } else if (eventName === 'delta') {
@@ -1770,15 +1952,16 @@ function applyDeltaBlock(msg, delta) {
   });
 }
 
-async function refreshSessions(target, revision) {
+async function refreshSessions(target, tRev = targetRevision) {
   const request = ++sessionsRequest;
   try {
     const { sessions } = await api.getSessions(target);
-    if (request !== sessionsRequest || viewRevision !== revision || chatState.currentTarget !== target) return;
+    if (request !== sessionsRequest || targetRevision !== tRev || chatState.currentTarget !== target) return;
     // Metadata can reach SSE before the new session appears in the index.
     const listed = new Set(sessions.map((s) => s.id));
     const pending = chatState.sessions.filter((s) => chatState.runningSids.has(s.id) && !listed.has(s.id));
     chatState.sessions = [...pending, ...sessions];
+    ensureRunningSessionsVisible(chatState.jobs);
     renderSessionsPane();
   } catch {}
 }
@@ -1816,12 +1999,16 @@ async function refreshJobs(target, revision) {
     const { jobs } = await api.getJobs(target);
     if (request !== pendingJobs || revision !== viewRevision || chatState.currentTarget !== target
         || chatState.abortController !== controller) return;
-    // A poll started before job/meta must not remove the live stream's SID.
+    // A poll started before job/meta must not remove the live stream's SID or prompt.
     const active = controller && chatState.jobs.find((j) => j.id === chatState.currentJobId);
     if (active) {
       const index = jobs.findIndex((j) => j.id === active.id);
       if (index < 0) jobs.unshift(active);
-      else if (jobs[index].state === 'running' && !jobs[index].sid) jobs[index].sid = active.sid;
+      else if (jobs[index].state === 'running') {
+        if (!jobs[index].sid && active.sid) jobs[index].sid = active.sid;
+        if (!jobs[index].prompt && active.prompt) jobs[index].prompt = active.prompt;
+        if (!jobs[index].status && active.status) jobs[index].status = active.status;
+      }
     }
     setJobs(jobs);
     renderSessionsPane();
@@ -1835,7 +2022,7 @@ async function refreshJobs(target, revision) {
 
 async function refreshAfterTurn(target, sid, revision, jobId, terminalState) {
   refreshTargets(false);
-  refreshSessions(target, revision);
+  refreshSessions(target, targetRevision);
   const jobs = refreshJobs(target, revision);
   if (!jobId || !sid) return;
   // A disconnected browser may have missed done. A still-running job is
@@ -1846,14 +2033,35 @@ async function refreshAfterTurn(target, sid, revision, jobId, terminalState) {
 
 async function syncCurrentTargetJobs() {
   if (chatState.loading) return;
-  const { currentTarget: target, currentSid: sid, runningSids } = chatState;
+  const { currentTarget: target, currentSid: sid, currentPendingJobId: pendingJobId, runningSids } = chatState;
   const revision = viewRevision;
+  const tRev = targetRevision;
+  const prevKey = jobsRefreshKey(chatState.jobs);
   const jobs = await refreshJobs(target, revision);
-  if (!jobs || !isCurrentView(target, sid, revision)) return;
+  if (!jobs || targetRevision !== tRev || chatState.currentTarget !== target) return;
+  const nextKey = jobsRefreshKey(jobs);
+  const addedSynth = ensureRunningSessionsVisible(jobs);
+  if (addedSynth) renderSessionsPane();
   const finished = [...runningSids].some((s) => !chatState.runningSids.has(s));
-  const missing = [...chatState.runningSids].some((s) => !chatState.sessions.some((row) => row.id === s));
-  if (finished || missing) refreshSessions(target, revision);
-  if (!sid || chatState.streaming) return;
+  const missing = [...chatState.runningSids].some((s) => !chatState.sessions.some((row) => row.id === s && !row._pending));
+  if (finished || missing || prevKey !== nextKey) {
+    refreshSessions(target, tRev);
+  }
+  if (!isCurrentView(target, sid, revision) || chatState.streaming) return;
+  if (pendingJobId && !sid) {
+    const pj = jobs.find((j) => j.id === pendingJobId);
+    if (pj?.sid) {
+      await loadSessionTranscript(pj.sid, { prefetchedJobs: jobs });
+    } else if (pj?.state === 'running') {
+      attachPendingJob(pj);
+    } else {
+      chatState.currentPendingJobId = null;
+      saveSelection(`pendingJob.${target}`, '');
+      renderSessionsPane();
+    }
+    return;
+  }
+  if (!sid) return;
   if (findRunningJobForSession(jobs, sid)) {
     await loadSessionTranscript(sid, { prefetchedJobs: jobs });
   } else if (runningSids.has(sid)) {
@@ -1882,6 +2090,16 @@ async function refreshTargets(toastOnErr = false) {
     if (!viewRevision && list.length && !list.some((t) => t.name === chatState.currentTarget)) {
       chatState.currentTarget = list[0].name;
     }
+    const cur = list.find((t) => t.name === chatState.currentTarget);
+    const latestMtime = Number(cur?.latest?.mtime || 0);
+    const maxKnownMtime = chatState.sessions.reduce((mx, s) => Math.max(mx, Number(s.mtime || 0)), 0);
+    const latestId = cur?.latest?.id || '';
+    if (viewRevision > 0 && !chatState.loading && cur && (
+      (latestId && !chatState.sessions.some((s) => s.id === latestId && !s._pending))
+      || (latestMtime > maxKnownMtime + 0.5)
+    )) {
+      refreshSessions(chatState.currentTarget, targetRevision);
+    }
     renderTargetsPane();
     renderChatHeader();
   } catch (err) {
@@ -1892,6 +2110,7 @@ async function refreshTargets(toastOnErr = false) {
 function isChatBusy() {
   return chatState.streaming
     || chatState.runningSids.size > 0
+    || chatState.jobs.some((j) => j.state === 'running')
     || chatState.targets.some((t) => t.running);
 }
 

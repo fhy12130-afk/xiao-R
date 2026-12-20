@@ -1,6 +1,6 @@
 /* 小r 集群工作台 Service Worker — 网络优先静态缓存 + API/SSE/反代直通网络 */
 const CACHE_PREFIX = 'xiaor-workbench-';
-const CACHE_NAME = CACHE_PREFIX + 'v9-stream-status';
+const CACHE_NAME = CACHE_PREFIX + 'v10-pending-jobs';
 
 const SHELL_ASSETS = [
   '/',
@@ -15,13 +15,13 @@ const SHELL_ASSETS = [
   '/icons/icon-192.png?v=20261209',
   '/icons/apple-touch-icon.png?v=20261209',
   '/icons/icon-512.png?v=20261209',
-  '/js/app.js?v=20261219a',
+  '/js/app.js?v=20261219b',
   '/js/api.js',
   '/js/state.js',
   '/js/utils.js',
   '/js/icons.js',
   '/js/tabs/overview.js',
-  '/js/tabs/chat.js',
+  '/js/tabs/chat.js?v=20261219b',
   '/js/tabs/mail.js',
   '/js/tabs/memory.js',
   '/js/tabs/skills.js',

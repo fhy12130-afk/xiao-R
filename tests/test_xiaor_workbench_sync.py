@@ -775,3 +775,126 @@ def test_overview_rejects_symlink_registry(bench, tmp_path):
     registry.unlink()
     registry.write_text("normal registry")
     assert bench.main.overview._read_agents_registry()["raw_md"] == "normal registry"
+
+
+def test_agentctl_jobs_reports_queued_pending_and_gemini_sid(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("XIAOR_HOME", str(tmp_path))
+    monkeypatch.setenv("AGENTS", str(tmp_path))
+    mod = runpy.run_path(str(CLUSTER / "control-plane/agentctl"))
+    jobs_dir = tmp_path / "jobs"
+
+    # 1. Running queued Gemini new session (no sid yet)
+    j_queued = "20261219-010201-aa0001"
+    d_q = jobs_dir / j_queued
+    d_q.mkdir(parents=True)
+    (d_q / "meta.json").write_text(json.dumps({
+        "id": j_queued, "target": "shop-ops", "started": 100.0,
+        "args": ["shop-ops", "--model", "gemini-4-neon-high"], "initiator": "user",
+    }))
+    (d_q / "pid").write_text(str(os.getpid()))
+    (d_q / "prompt.txt").write_text("测试   新站点\n多行提示词内容 " + "x" * 80, encoding="utf-8")
+    (d_q / "events.jsonl").write_bytes(_jsonl_bytes(
+        {"event": "status", "status": "queued", "holder": "shop-ops",
+         "message": "正在排队等待 agy 执行锁（当前占用：shop-ops）…"},
+    ))
+
+    # 2. Running Gemini new session after lock release (conversation_id emitted, no session_id file yet)
+    j_run = "20261219-010202-aa0002"
+    d_r = jobs_dir / j_run
+    d_r.mkdir(parents=True)
+    (d_r / "meta.json").write_text(json.dumps({
+        "id": j_run, "target": "shop-ops", "started": 101.0,
+        "args": ["shop-ops", "--model", "gemini-4-neon-high"], "initiator": "user",
+    }))
+    (d_r / "pid").write_text(str(os.getpid()))
+    (d_r / "prompt.txt").write_text("正在跑的 Gemini 对话", encoding="utf-8")
+    (d_r / "events.jsonl").write_bytes(_jsonl_bytes(
+        {"event": "status", "status": "queued", "message": "排队中"},
+        {"event": "status", "status": "running", "message": ""},
+        {"event": "init", "conversation_id": "11111111-2222-3333-4444-555555555555"},
+    ))
+
+    # 3. Fork job before new sid arrives must not leak parent --resume
+    j_fork = "20261219-010203-aa0003"
+    d_f = jobs_dir / j_fork
+    d_f.mkdir(parents=True)
+    (d_f / "meta.json").write_text(json.dumps({
+        "id": j_fork, "target": "shop-ops", "started": 102.0,
+        "args": ["shop-ops", "--resume", "parent-sid", "--fork"], "initiator": "user",
+    }))
+    (d_f / "pid").write_text(str(os.getpid()))
+
+    # 4. Finished new session retains session_id from session_id file
+    j_done = "20261219-010100-aa0000"
+    d_d = jobs_dir / j_done
+    d_d.mkdir(parents=True)
+    (d_d / "meta.json").write_text(json.dumps({
+        "id": j_done, "target": "shop-ops", "started": 90.0,
+        "args": ["shop-ops"], "initiator": "user",
+    }))
+    (d_d / "exit").write_text("0")
+    (d_d / "session_id").write_text("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\n")
+
+    assert mod["job_sid"](j_queued) == ""
+    assert mod["job_sid"](j_run) == "11111111-2222-3333-4444-555555555555"
+    assert mod["job_sid"](j_fork) == ""
+
+    assert mod["cmd_jobs"](["shop-ops"]) == 0
+    rows = {r["id"]: r for r in json.loads(capsys.readouterr().out)}
+
+    assert rows[j_queued]["state"] == "running"
+    assert rows[j_queued]["sid"] == ""
+    assert rows[j_queued]["status"] == "queued"
+    assert "agy 执行锁" in rows[j_queued]["status_message"]
+    assert rows[j_queued]["prompt"].startswith("测试 新站点 多行提示词内容 ")
+    assert len(rows[j_queued]["prompt"]) == 60
+
+    assert rows[j_run]["state"] == "running"
+    assert rows[j_run]["sid"] == "11111111-2222-3333-4444-555555555555"
+    assert rows[j_run]["status"] == "running"
+    assert "status_message" not in rows[j_run]
+
+    assert rows[j_fork]["sid"] == ""
+    assert rows[j_done]["state"] == "done"
+    assert rows[j_done]["sid"] == "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+
+
+def test_agy_concurrent_default_no_lock_and_dream_orphan_tree(tmp_path, monkeypatch):
+    monkeypatch.setenv("XIAOR_HOME", str(tmp_path))
+    monkeypatch.setenv("AGENTS", str(tmp_path))
+    monkeypatch.delenv("AGY_LOCK_ENABLED", raising=False)
+    monkeypatch.delenv("AGY_TASK_LOCK_ENABLED", raising=False)
+
+    agentctl_mod = runpy.run_path(str(CLUSTER / "control-plane/agentctl"))
+    agytask_mod = runpy.run_path(str(CLUSTER / "control-plane/agy-task"))
+    dream_mod = runpy.run_path(str(CLUSTER / "control-plane/dream-nightly"))
+
+    assert agentctl_mod["_agy_lock_enabled"]() is False
+    assert agytask_mod["_lock_enabled"]() is False
+    monkeypatch.setenv("AGY_LOCK_ENABLED", "1")
+    monkeypatch.setenv("AGY_TASK_LOCK_ENABLED", "1")
+    assert agentctl_mod["_agy_lock_enabled"]() is True
+    assert agytask_mod["_lock_enabled"]() is True
+
+    # Process tree: active concurrent agy (>2h) under agentctl -> sg -> agy must NOT be killed,
+    # while detached orphan (ppid=1, >2h) MUST be detected.
+    ps_out = "\n".join([
+        "  PID  PPID ELAPSED   UID COMMAND",
+        "  100     1    9000  1000 python3 /home/fhy/opt/bin/agentctl _run 20261219-010203-aa0001",
+        "  101   100    9000     0 sg codexnet -c exec /home/fhy/opt/agy/agy",
+        "  102   101    9000  1000 /home/fhy/opt/agy/agy -p active-worker",
+        "  200     1    9000  1000 python3 /home/fhy/opt/bin/agy-task --lane interactive",
+        "  201   200    9000  1000 /home/fhy/opt/agy/agy -p active-agytask",
+        "  300     1    9000  1000 /home/fhy/opt/agy/agy -p true-orphan",
+        "  301     1    1000  1000 /home/fhy/opt/agy/agy -p young-orphan",
+        "  400     1    9000  1000 /home/fhy/opt/agy/agy -p live-job-owned",
+    ])
+    orphans = dream_mod["_find_orphan_agy_pids"](ps_out, uid=1000, live_job_pids={400}, min_etimes=7200)
+    # pid 400 has ppid=1; live_job_pids tracks runner PIDs (ancestors). Verify runner PID in ancestry works too:
+    assert 102 not in orphans
+    assert 201 not in orphans
+    assert 300 in orphans
+    assert 301 not in orphans
+    ps_live = ps_out + "\n  401   400    9000  1000 /home/fhy/opt/agy/agy -p child-of-live-job"
+    orphans2 = dream_mod["_find_orphan_agy_pids"](ps_live, uid=1000, live_job_pids={400}, min_etimes=7200)
+    assert 401 not in orphans2

@@ -149,12 +149,20 @@ def open_run_log(name):
     return base
 
 
+def _lock_enabled():
+    """2026-12-19 默认关闭 agy-task 串行执行锁，支持并发运行；需串行时显式设 AGY_TASK_LOCK_ENABLED=1。"""
+    return os.environ.get("AGY_TASK_LOCK_ENABLED", "0").strip().lower() in ("1", "true", "yes")
+
+
 def append_usage(rec):
     os.makedirs(STATE, exist_ok=True)
     if CURRENT_RUN_LOG["base"] and "log" not in rec:
         rec["log"] = CURRENT_RUN_LOG["base"]
-    with open(USAGE_LOG, "a", encoding="utf-8") as f:
-        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    line = json.dumps(rec, ensure_ascii=False) + "\n"
+    with open(USAGE_LOG + ".lock", "a") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        with open(USAGE_LOG, "a", encoding="utf-8") as f:
+            f.write(line)
 
 
 def cooldown_record():
@@ -284,42 +292,52 @@ def fetch_quota():
     return q
 
 
+def _read_cached_quota():
+    try:
+        with open(QUOTA_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def _quota_needs_fetch(cached, now, force=False):
+    if force or not isinstance(cached, dict) or "gemini_weekly_fraction" not in cached:
+        return True
+    checked_ts = float(cached.get("checked_ts") or 0)
+    reset_ts = float(cached.get("gemini_weekly_reset_ts") or 0)
+    gw_frac = float(cached.get("gemini_weekly_fraction", 1.0))
+    cached["min_frac"] = WEEKLY_MIN_FRAC
+    cached["quota_guard_active"] = gw_frac <= WEEKLY_MIN_FRAC
+    if cached["quota_guard_active"]:
+        return bool((reset_ts and now >= reset_ts + 30) or (now - checked_ts >= QUOTA_LOW_RECHECK_SEC))
+    return (now - checked_ts) >= QUOTA_TTL_SEC
+
+
 def get_quota(force=False):
     """读取缓存的周额度；正常态按 TTL 刷新，触发 <=1% 保护后静默复用直至 reset_time 过后自动复检恢复。"""
     if not force and os.environ.get("AGY_QUOTA_GUARD_DISABLE", "").strip().lower() in ("1", "true", "yes"):
         return {"disabled": True, "quota_guard_active": False, "min_frac": WEEKLY_MIN_FRAC}
-    cached = None
-    try:
-        with open(QUOTA_FILE, encoding="utf-8") as f:
-            cached = json.load(f)
-    except (OSError, ValueError):
-        cached = None
+    cached = _read_cached_quota()
     now = time.time()
-    need_fetch = force or not isinstance(cached, dict) or "gemini_weekly_fraction" not in cached
-    if not need_fetch:
-        checked_ts = float(cached.get("checked_ts") or 0)
-        reset_ts = float(cached.get("gemini_weekly_reset_ts") or 0)
-        gw_frac = float(cached.get("gemini_weekly_fraction", 1.0))
-        cached["min_frac"] = WEEKLY_MIN_FRAC
-        cached["quota_guard_active"] = gw_frac <= WEEKLY_MIN_FRAC
-        if cached["quota_guard_active"]:
-            if (reset_ts and now >= reset_ts + 30) or (now - checked_ts >= QUOTA_LOW_RECHECK_SEC):
-                need_fetch = True
-        else:
-            if now - checked_ts >= QUOTA_TTL_SEC:
-                need_fetch = True
-    if not need_fetch:
+    if not _quota_needs_fetch(cached, now, force=force):
         return cached
-    try:
-        return fetch_quota()
-    except Exception as exc:
-        if isinstance(cached, dict) and "gemini_weekly_fraction" in cached:
-            checked_ts = float(cached.get("checked_ts") or 0)
-            reset_ts = float(cached.get("gemini_weekly_reset_ts") or 0)
-            if (cached.get("quota_guard_active") and reset_ts and now < reset_ts) or (now - checked_ts < 3600):
-                cached["stale_error"] = str(exc)[:120]
-                return cached
-        return {"error": str(exc)[:160], "quota_guard_active": False, "min_frac": WEEKLY_MIN_FRAC}
+    os.makedirs(STATE, exist_ok=True)
+    with open(QUOTA_FILE + ".lock", "a") as qlk:
+        fcntl.flock(qlk, fcntl.LOCK_EX)
+        cached = _read_cached_quota()
+        now = time.time()
+        if not _quota_needs_fetch(cached, now, force=force):
+            return cached
+        try:
+            return fetch_quota()
+        except Exception as exc:
+            if isinstance(cached, dict) and "gemini_weekly_fraction" in cached:
+                checked_ts = float(cached.get("checked_ts") or 0)
+                reset_ts = float(cached.get("gemini_weekly_reset_ts") or 0)
+                if (cached.get("quota_guard_active") and reset_ts and now < reset_ts) or (now - checked_ts < 3600):
+                    cached["stale_error"] = str(exc)[:120]
+                    return cached
+            return {"error": str(exc)[:160], "quota_guard_active": False, "min_frac": WEEKLY_MIN_FRAC}
 
 
 def quota_guard_message(q):
@@ -911,34 +929,43 @@ def main():
         return 0 if res.get("ok") else 1
 
     os.makedirs(STATE, exist_ok=True)
-    lk = open(lock_path, "a+", encoding="utf-8")
-    if a.lock_wait > 0:
-        deadline = time.time() + a.lock_wait
-        while True:
-            if a.force_interrupt_file and _read_signal(a.force_interrupt_file) != a.force_interrupt_baseline:
-                return finish({"ok": False, "preflight": True, "status": "force_interrupted", "model": model,
-                               "seconds": 0, "error": "主人主动打断本轮执行", "had_side_effect_tool": False})
-            if a.interrupt_file and _read_signal(a.interrupt_file) != a.interrupt_baseline:
-                return finish({"ok": False, "preflight": True, "status": "interrupted", "model": model,
-                               "seconds": 0, "error": "主人等待期间插话补充", "had_side_effect_tool": False})
-            try:
-                fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if time.time() >= deadline:
-                    res = {"ok": False, "preflight": True, "status": "busy", "model": model,
-                           "error": f"agy 锁({a.lane})等待超过 {a.lock_wait}s"}
-                    return finish(res)
-                time.sleep(0.3)
+    use_lock = _lock_enabled()
+    if use_lock:
+        lk = open(lock_path, "a+", encoding="utf-8")
+        if a.lock_wait > 0:
+            deadline = time.time() + a.lock_wait
+            while True:
+                if a.force_interrupt_file and _read_signal(a.force_interrupt_file) != a.force_interrupt_baseline:
+                    return finish({"ok": False, "preflight": True, "status": "force_interrupted", "model": model,
+                                   "seconds": 0, "error": "主人主动打断本轮执行", "had_side_effect_tool": False})
+                if a.interrupt_file and _read_signal(a.interrupt_file) != a.interrupt_baseline:
+                    return finish({"ok": False, "preflight": True, "status": "interrupted", "model": model,
+                                   "seconds": 0, "error": "主人等待期间插话补充", "had_side_effect_tool": False})
+                try:
+                    fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.time() >= deadline:
+                        res = {"ok": False, "preflight": True, "status": "busy", "model": model,
+                               "error": f"agy 锁({a.lane})等待超过 {a.lock_wait}s"}
+                        return finish(res)
+                    time.sleep(0.3)
+        else:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+        lock_acquired = True
+        try:
+            atomic_json(lock_owner_path, {"holder": a.name or f"agy-task:{a.lane}", "pid": os.getpid(), "started": time.time()})
+        except OSError:
+            pass
+        import atexit
+        atexit.register(_clear_lock_owner)
     else:
-        fcntl.flock(lk, fcntl.LOCK_EX)
-    lock_acquired = True
-    try:
-        atomic_json(lock_owner_path, {"holder": a.name or f"agy-task:{a.lane}", "pid": os.getpid(), "started": time.time()})
-    except OSError:
-        pass
-    import atexit
-    atexit.register(_clear_lock_owner)
+        if a.force_interrupt_file and _read_signal(a.force_interrupt_file) != a.force_interrupt_baseline:
+            return finish({"ok": False, "preflight": True, "status": "force_interrupted", "model": model,
+                           "seconds": 0, "error": "主人主动打断本轮执行", "had_side_effect_tool": False})
+        if a.interrupt_file and _read_signal(a.interrupt_file) != a.interrupt_baseline:
+            return finish({"ok": False, "preflight": True, "status": "interrupted", "model": model,
+                           "seconds": 0, "error": "主人等待期间插话补充", "had_side_effect_tool": False})
 
     agy_block_status = ""
     agy_block_msg = ""
@@ -983,8 +1010,8 @@ def main():
                       "status": agy_block_status, "seconds": 0, "error": agy_block_msg})
         return finish(res)
 
-    # 后台批量道：两次连续调用之间保持最小礼貌间隔（默认 3s），避免 cron 齐发紧贴刷请求
-    if a.lane == "batch" and BATCH_PACING_SEC > 0:
+    # 仅在显式开启串行锁时启用后台批处理礼貌间隔
+    if use_lock and a.lane == "batch" and BATCH_PACING_SEC > 0:
         try:
             prev_ts = float(open(LAST_BATCH_TS, encoding="utf-8").read().strip())
             wait_s = BATCH_PACING_SEC - (time.time() - prev_ts)
