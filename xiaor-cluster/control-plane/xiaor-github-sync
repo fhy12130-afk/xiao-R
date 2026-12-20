@@ -187,9 +187,21 @@ def _apply_and_push_local_repo(repo_dir: Path, payload: dict) -> dict:
         if default_key.is_file():
             ssh_key = str(default_key)
     if ssh_key and "GIT_SSH_COMMAND" not in git_env_base:
-        git_env_base["GIT_SSH_COMMAND"] = (
-            f"ssh -i {shlex.quote(ssh_key)} -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new"
-        )
+        ssh_parts = [
+            "ssh", "-i", shlex.quote(ssh_key),
+            "-o", "IdentitiesOnly=yes",
+            "-o", "BatchMode=yes",
+            "-o", "ConnectTimeout=15",
+            "-o", "StrictHostKeyChecking=accept-new",
+        ]
+        proxy_addr = os.environ.get("XIAOR_PUBLIC_GIT_PROXY", "127.0.0.1:7890").strip()
+        if proxy_addr and os.environ.get("XIAOR_PUBLIC_GIT_NO_PROXY", "") != "1" and shutil.which("nc"):
+            ssh_parts += [
+                "-o", "HostName=ssh.github.com",
+                "-o", "Port=443",
+                "-o", shlex.quote(f"ProxyCommand=nc -X connect -x {proxy_addr} %h %p"),
+            ]
+        git_env_base["GIT_SSH_COMMAND"] = " ".join(ssh_parts)
 
     def git(*args, cwd=repo_dir, env=None, check=True):
         eff_env = {**git_env_base, **(env or {})}
