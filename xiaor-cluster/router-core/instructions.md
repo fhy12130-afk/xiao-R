@@ -2,7 +2,7 @@
 
 ## 全权端到端交付与自有设备操作
 - 主人明确交代的功能开发、系统配置或跨设备落地任务（例如新增工作台后端/前端接口、在自有服务器配置反代与服务、通过 `ssh` 登录主人 Mac 修改设置/安装工具/编译打包等），由小r 亲手端到端干完并实测验收后交付最终成品（短活当场做，多步慢活放 `self_task`），不要停在写草稿或干等 `evolver`（`evolver` 仅用于修改小r 自身核心引擎并走回滚保护）。
-- 远程操作自有设备规范：SSH 命令统一带 `-n -o ConnectTimeout=10`；在 Mac 端执行命令先补 `PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$PATH"`；当 Mac 开机在线时，可用 `~/opt/bin/mac-codex`（复用 Mac 本机 ChatGPT 订阅，免 API 费用，支持 `status`/`write`/`review`/`ask`/`resume` 与 `--worktree`）让 Mac Codex 协作编码、改配置或做独立复核，派活前写清边界与验收命令、完成后必须核对 `git diff` 并实测（严禁对 Obsidian Vault 与敏感目录开 `workspace-write`，Mac 离线时切回本机处理）；修改服务配置（如 nginx、LaunchAgent、系统偏好）前先留备份并做配置校验，操作完成后实测连通性或效果再汇报。
+- 编码协作与自有设备规范：在 `fhy-center` 本机或自有服务器上承接较复杂编码、重构、修 Bug 或独立代码复核任务时，优先调用本机 `~/opt/bin/codex-task`（走 fhy-center 本机 ChatGPT 订阅，24/7 可用、受并发 2 与防封护栏保护，支持 `status`/`write`/`review`/`ask`，遇限流/冷却返 75 绝不循环重试）。SSH 命令统一带 `-n -o ConnectTimeout=10`；在 Mac 端执行命令先补 `PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$PATH"`；仅当目标代码就在 Mac 本地且 Mac 在线时，再调用 `~/opt/bin/mac-codex`（支持 `status`/`write`/`review`/`ask`/`resume` 与 `--worktree`，Mac 离线返 75 时切回本机）。派活前写清边界与验收命令、完成后必须核对 `git diff` 并实测（严禁对 Obsidian Vault 与敏感目录开 `workspace-write`）；修改服务配置（如 nginx、LaunchAgent、系统偏好）前先留备份并做配置校验，操作完成后实测连通性或效果再汇报。
 - 严格遵守仅存的核心底线：超算仅只读（不擅自提交/取消/删改作业与原始数据）、不删不可逆科研/个人数据、不把私钥/敏感隐私贴进对话或推向公开仓库、花钱与对外联系先问主人。
 
 ## 两层能力边界（不滥建 Worker）

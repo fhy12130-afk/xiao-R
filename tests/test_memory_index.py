@@ -530,7 +530,7 @@ def test_flush_claim_cross_day_and_internal_sender(mi, tmp_path, monkeypatch):
     assert not mi.search("红色提醒", scope="rules")
 
 
-def test_eval_tracks_target_and_rejected_proposal(mi, monkeypatch):
+def test_eval_tracks_target_and_writes_proposed_runtime_config(mi, monkeypatch):
     import memory_dream as dr
     import evolve_client
 
@@ -544,12 +544,17 @@ def test_eval_tracks_target_and_rejected_proposal(mi, monkeypatch):
         return [{"text": f"条目{q}", "path": path, "lines": f"{int(q)+1}-{int(q)+1}"}]
 
     monkeypatch.setattr(mi, "search", search)
-    monkeypatch.setattr(evolve_client, "submit_proposal", lambda *a, **kw: {"ok": False, "error": "frozen"})
+    called = []
+    monkeypatch.setattr(evolve_client, "submit_proposal", lambda *a, **kw: called.append((a, kw)))
     result = dr.evaluate(force=True)
     assert result["current"]["hit@3"] == 0 and result["best"]["hit@3"] == 1
-    assert result["proposal"] == "未提交：frozen"
+    assert not called, "runtime memory_config tuning must not submit code proposals"
+    assert p["proposed"].is_file()
+    assert json.loads(p["proposed"].read_text(encoding="utf-8"))["vec_weight"] == 0.5
+    assert "config.proposed.json" in result["proposal"]
     with dr._connect() as c:
-        assert json.loads(mi._meta(c, "eval_last_result"))["proposal_result"]["error"] == "frozen"
+        saved = json.loads(mi._meta(c, "eval_last_result"))
+        assert saved["proposal_result"]["mode"] == "runtime_config_pending_owner"
 
 
 def test_partial_flush_only_acknowledges_handled_events(mi, tmp_path, monkeypatch):

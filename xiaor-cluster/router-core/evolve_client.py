@@ -533,7 +533,12 @@ def _release_line(row):
     version = row.get("sha") or row.get("release") or row.get("to") or row.get("version") or ""
     if action == "rollback" and row.get("lkg"):
         version = f"{version} → {row['lkg']}"
-    return " ".join(str(x) for x in (action, version, row.get("reason")) if x)
+    pid = str(row.get("proposal_id") or "")
+    auto = bool(row.get("auto_evolved")) or (
+        action in ("deploy", "promote") and bool(pid) and not pid.startswith("manual-")
+    )
+    tag = "[小r自主迭代]" if auto else ""
+    return " ".join(str(x) for x in (tag, action, version, row.get("reason")) if x)
 
 
 def format_evolve_status(home):

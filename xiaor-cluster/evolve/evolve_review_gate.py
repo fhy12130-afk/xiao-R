@@ -19,6 +19,7 @@ from pathlib import Path, PurePosixPath
 import re
 import shlex
 import shutil
+import signal
 import socket
 import stat
 import subprocess
@@ -37,7 +38,7 @@ BUCKETS = {"3p-weekly", "3p-5h"}
 SCHEMA = {"type": "object", "properties": {
     "verdict": {"type": "string", "enum": sorted(VERDICTS)},
     "reason": {"type": "string"},
-}, "required": ["verdict", "reason"]}
+}, "required": ["verdict", "reason"], "additionalProperties": False}
 SECRETS = re.compile(
     r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----|"
     r"\b(?:sk-(?:ant-)?[a-zA-Z0-9_-]{16,}|gh[pousr]_[a-zA-Z0-9_]{20,}|"
@@ -104,13 +105,17 @@ def choose_blind_engine(usage_data, min_remaining=0.30):
     return "claude-api"
 
 
-def decide_verdict(primary_res, blind_res):
+def decide_verdict(primary_res, blind_res, third_res=None):
     def verdict(result):
         return result.get("verdict") if isinstance(result, dict) else result
 
-    if verdict(primary_res) == verdict(blind_res) == "pass":
-        return "approved"
-    return "pending_user"
+    if verdict(primary_res) != "pass" or verdict(blind_res) != "pass":
+        return "pending_user"
+    if third_res is not None:
+        tv = verdict(third_res)
+        if tv not in (None, "skipped") and tv != "pass":
+            return "pending_user"
+    return "approved"
 
 
 class StaticBlock(ValueError):
@@ -634,7 +639,7 @@ def _claude_api(home, prompt):
     base = (config.get("ANTHROPIC_BASE_URL") or "https://api.anthropic.com").rstrip("/")
     if not base.startswith("https://"):
         raise ValueError("Claude API requires HTTPS")
-    data = {"model": os.environ.get("XIAOR_CLAUDE_MODEL", "claude-opus-5-5"), "max_tokens": 1200,
+    data = {"model": os.environ.get("XIAOR_CLAUDE_MODEL", "claude-opus-5-5"), "max_tokens": 8192,
             "messages": [{"role": "user", "content": prompt}]}
     req = urllib.request.Request(base + "/v1/messages", data=json.dumps(data).encode(),
                                  headers={"Content-Type": "application/json",
@@ -642,7 +647,87 @@ def _claude_api(home, prompt):
     with urllib.request.build_opener(_NoRedirect()).open(req, timeout=180) as response:
         message = json.load(response)
     content = "".join(item["text"] for item in message["content"] if item.get("type") == "text")
-    return json.loads(content.strip().removeprefix("```json").removesuffix("```").strip())
+    cleaned = content.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned).strip()
+    try:
+        return json.loads(cleaned)
+    except ValueError:
+        decoder = json.JSONDecoder()
+        for match in re.finditer(r"\{", cleaned):
+            try:
+                obj, _ = decoder.raw_decode(cleaned[match.start():])
+            except ValueError:
+                continue
+            if isinstance(obj, dict) and "verdict" in obj:
+                return obj
+        raise
+
+
+CODEX_SAFE_SKIP_STATUSES = frozenset({"not_logged_in", "busy", "cooldown", "quota_cap"})
+
+
+def _run_subprocess_pg(cmd, *, input_text, cwd, timeout):
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(cwd),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(input=input_text, timeout=timeout)
+        return proc.returncode, stdout, stderr
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            proc.wait(timeout=5)
+        raise
+
+
+def _codex_review(prompt):
+    binary = _bin("XIAOR_CODEX_TASK_BIN", "codex-task")
+    if not os.path.isfile(binary) or not os.access(binary, os.X_OK):
+        return {"engine": "codex-sub", "verdict": "skipped", "reason": "codex_task_unavailable"}
+    with tempfile.TemporaryDirectory(prefix="xiaor-codex-review-") as tmp:
+        schema = Path(tmp) / "schema.json"
+        release_mgr.atomic_write_json(schema, SCHEMA)
+        cmd = [binary, "review", "-C", tmp, "--name", "evolve-skill-codex",
+               "--schema", str(schema), "--timeout", "600", "--lock-wait", "120", "--json"]
+        try:
+            rc, stdout, _stderr = _run_subprocess_pg(cmd, input_text=prompt, cwd=tmp, timeout=840)
+        except (OSError, subprocess.SubprocessError) as error:
+            return {"engine": "codex-sub", "verdict": "unavailable", "reason": type(error).__name__}
+        envelope = None
+        lines = [ln for ln in stdout.strip().splitlines() if ln.strip()]
+        if lines:
+            try:
+                envelope = json.loads(lines[-1])
+            except ValueError:
+                envelope = None
+        if not isinstance(envelope, dict):
+            return {"engine": "codex-sub", "verdict": "unavailable", "reason": "malformed_codex_response"}
+        status = str(envelope.get("status") or "")
+        if rc == 75 and envelope.get("ok") is False and status in CODEX_SAFE_SKIP_STATUSES:
+            return {"engine": "codex-sub", "verdict": "skipped", "reason": status}
+        if rc != 0 or envelope.get("ok") is not True or status in CODEX_SAFE_SKIP_STATUSES:
+            return {"engine": "codex-sub", "verdict": "unavailable", "reason": status or "codex_review_failed"}
+        data = envelope.get("data")
+        if not isinstance(data, dict) or data.get("verdict") not in VERDICTS:
+            return {"engine": "codex-sub", "verdict": "unavailable", "reason": "invalid_verdict"}
+        return {"engine": "codex-sub", "verdict": data["verdict"], "reason": str(data.get("reason", ""))}
 
 
 def _review(engine, home, evidence):
@@ -682,7 +767,8 @@ def _review_lock(directory, dry_run):
         yield
 
 
-def run_review(home, kind, review_dir=None, target=None, *, dry_run=False, mock_verdicts=None):
+def run_review(home, kind, review_dir=None, target=None, *, dry_run=False, mock_verdicts=None,
+               suppress_pending_alert=False):
     home = Path(home).expanduser().resolve()
     root = home / "router/evolve/reviews"
     if kind not in {"code", "skill"} or (kind == "code" and not review_dir) or (kind == "skill" and not target):
@@ -701,6 +787,7 @@ def run_review(home, kind, review_dir=None, target=None, *, dry_run=False, mock_
     policy = release_mgr.load_policy(home)
     with _review_lock(directory, dry_run):
         primary = blind = {"verdict": "skipped"}
+        third = None
         if not dry_run:
             # A crash during a repeated review invalidates the preceding decision.
             with release_mgr.layout_lock(home):
@@ -736,9 +823,12 @@ def run_review(home, kind, review_dir=None, target=None, *, dry_run=False, mock_
                 primary = _review("gemini-agy", home, primary_data)
                 engine = choose_blind_engine(_usage(), policy["review"]["agy_claude_min_remaining_fraction"])
                 blind = _review(engine, home, blind_data)
-            result["decision"] = decide_verdict(primary, blind)
+                if kind == "skill" and policy["review"].get("skill_codex_review", True):
+                    third = _codex_review(_prompt(blind_data, False))
+            result["decision"] = decide_verdict(primary, blind, third)
             if not simulated:
-                result["reviewed_engines"] = [r["engine"] for r in (primary, blind) if r["verdict"] in VERDICTS]
+                reviewers = [primary, blind] + ([third] if third is not None else [])
+                result["reviewed_engines"] = [r["engine"] for r in reviewers if r.get("verdict") in VERDICTS]
             result["publishable"] = bool(result["decision"] == "approved" and target is not None
                                          and not simulated and result["tested_on"])
         except (ValueError, OSError, TypeError) as error:
@@ -759,11 +849,18 @@ def run_review(home, kind, review_dir=None, target=None, *, dry_run=False, mock_
                     except (ValueError, OSError, TypeError):
                         result.update(decision="block", verdict="block", publishable=False,
                                       reason="candidate or evidence changed during review")
-                for file, data in (("gemini.json", primary), ("claude.json", blind), ("decision.json", result)):
+                emit_pending = bool(result["decision"] == "pending_user" and not suppress_pending_alert)
+                if emit_pending:
+                    summary = f"{review_id} simulated={simulated} Gemini={primary['verdict']}, Claude={blind['verdict']}"
+                    if third is not None and third.get("verdict") != "skipped":
+                        summary += f", Codex={third['verdict']}"
+                    release_mgr.append_alert(home, "warning", "review_pending", "复核待确认", summary)
+                result["alert_emitted"] = emit_pending
+                outputs = [("gemini.json", primary), ("claude.json", blind), ("decision.json", result)]
+                if third is not None:
+                    outputs.append(("codex.json", third))
+                for file, data in outputs:
                     release_mgr.atomic_write_json(directory / file, data)
-                if result["decision"] == "pending_user":
-                    release_mgr.append_alert(home, "warning", "review_pending", "复核待确认",
-                                             f"{review_id} simulated={simulated} Gemini={primary['verdict']}, Claude={blind['verdict']}")
     return result
 
 

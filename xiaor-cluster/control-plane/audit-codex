@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""audit-codex：用 Codex（经 codex-task 统一防封守卫底座）做独立只读盲审。
+
+与 audit-gemini 保持完全相同的输入/输出协议（读取盲审题目与 evidence/，输出结构化 JSON），
+让以 Gemini 为执行方、Claude 为验证方的科研/工程任务获得真正的第三方异构独立盲审。
+"""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+CODEX_TASK = os.environ.get("AUDIT_CODEX_TASK_BIN") or os.path.expanduser("~/opt/bin/codex-task")
+MODEL = os.environ.get("AUDIT_CODEX_MODEL", "gpt-6.3-astra")
+EFFORT = os.environ.get("AUDIT_CODEX_EFFORT", "high")
+TIMEOUT = int(os.environ.get("AUDIT_CODEX_TIMEOUT", "1200"))
+
+SCHEMA = {
+    "type": "object",
+    "properties": {
+        "verdict": {"type": "string", "enum": ["pass", "warn", "block"]},
+        "answer": {"type": "string", "enum": ["yes", "no", "inconclusive", "n/a"]},
+        "confidence": {"type": "string", "enum": ["low", "medium", "high"]},
+        "issues": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "severity": {"type": "string", "enum": ["info", "warn", "block"]},
+                    "what": {"type": "string"},
+                    "evidence": {"type": "string"},
+                },
+                "required": ["severity", "what", "evidence"],
+                "additionalProperties": False,
+            },
+        },
+        "evidence_used": {"type": "array", "items": {"type": "string"}},
+        "summary": {"type": "string"},
+    },
+    "required": ["verdict", "answer", "confidence", "issues", "evidence_used", "summary"],
+    "additionalProperties": False,
+}
+
+PREAMBLE = """你是独立审计员（Codex），与执行方（Gemini）和验证方（Claude）均非同一家族模型，职责是挑错，不是附和。
+规则：
+1. 只依据本目录 evidence/ 下的原始文件（额外获准证据在 evidence/extra/ 内）下判断；没有证据就写 inconclusive，严禁猜测。
+2. 你看不到执行方与验证方的结论（盲审）。请独立回答题目中的问题，answer 只能是 yes / no / inconclusive / n/a。
+3. 重点核查：数据泄漏、种子数不足、基线对比缺失或口径不一致、差异在噪声内、参数与实验名不符、代码改动静默改变默认行为。
+4. verdict 只评价「证据与方法论是否足以得出可信答案」：pass = 证据充分可靠；warn = 小瑕疵不影响结论；block = 存在硬伤或数据泄漏不能定案。
+5. issues 每条写明依据（文件名 + 关键数字或代码行）。全部用中文。严格只读，不要修改任何文件。
+"""
+
+
+def write_json(path: str | Path, obj: dict) -> None:
+    path = Path(path)
+    if path.is_symlink():
+        raise ValueError(f"拒绝写入软链输出: {path}")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    tmp = Path(tmp_name)
+    try:
+        os.chmod(tmp, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def stage_evidence(src: Path, dest: Path) -> None:
+    if src.is_symlink() or not src.is_dir():
+        raise ValueError(f"证据目录无效：{src}")
+    shutil.copytree(src, dest, symlinks=True)
+    for p in dest.rglob("*"):
+        if p.is_symlink() or p.name in {"req.json", "decision.json", "claude.json", "gemini.json", "user.txt"}:
+            raise ValueError(f"证据包含未获准的文件：{p.relative_to(dest)}")
+
+
+def audit(review: Path, workspace: Path, schema_path: Path) -> subprocess.CompletedProcess:
+    question = review / "codex_task.md"
+    if not question.exists():
+        question = review / "gemini_task.md"
+    if question.is_symlink() or not question.is_file():
+        raise ValueError("缺少独立盲审题目 codex_task.md / gemini_task.md 或题目是符号链接")
+    staged_question = workspace / question.name
+    shutil.copyfile(question, staged_question)
+    evidence = review / "evidence"
+    if evidence.exists() or evidence.is_symlink():
+        stage_evidence(evidence, workspace / "evidence")
+
+    extra = review / "codex_dirs.txt"
+    if not extra.exists():
+        extra = review / "gemini_dirs.txt"
+    if extra.is_symlink():
+        raise ValueError("证据清单不能是符号链接")
+    if extra.exists():
+        for i, line in enumerate(extra.read_text(encoding="utf-8").splitlines()):
+            if not line.strip():
+                continue
+            src = Path(line.strip())
+            if not src.is_absolute():
+                src = review / src
+            resolved = src.resolve()
+            if (
+                resolved == review
+                or resolved in review.parents
+                or (review in resolved.parents and not resolved.is_relative_to(evidence))
+                or resolved in workspace.parents
+            ):
+                raise ValueError("额外证据目录包含复核材料或审计工作区")
+            stage_evidence(src, workspace / "evidence" / "extra" / f"{i}-{src.name}")
+
+    write_json(schema_path, SCHEMA)
+    prompt = PREAMBLE + "\n---\n" + staged_question.read_text(encoding="utf-8")
+    cmd = [
+        CODEX_TASK, "review",
+        "-C", str(workspace),
+        "--name", "audit-codex",
+        "--model", MODEL,
+        "--effort", EFFORT,
+        "--schema", str(schema_path),
+        "--timeout", str(TIMEOUT),
+        "--raw-log", str(review / "codex_raw.log"),
+        "--json",
+    ]
+    return subprocess.run(cmd, input=prompt, capture_output=True, text=True, cwd=workspace)
+
+
+def _validate_review_dir(raw_review: Path) -> Path:
+    if raw_review.is_symlink() or not raw_review.is_dir():
+        raise ValueError("复核目录无效或为符号链接")
+    resolved = raw_review.resolve()
+    home = Path.home().resolve()
+    xhome = Path(os.environ.get("XIAOR_HOME") or os.environ.get("AGENTS") or "/data/agents").expanduser().resolve()
+    codex_home = Path(os.environ.get("CODEX_TASK_HOME") or "~/.codex").expanduser().resolve()
+    codex_state = Path(os.environ.get("CODEX_TASK_STATE") or "~/.local/state/codex-task").expanduser().resolve()
+    if any(part.casefold() == "obsidian vault" for part in resolved.parts):
+        raise ValueError(f"禁止将复核输出写入 Obsidian Vault: {resolved}")
+    protected = [
+        codex_home, codex_state,
+        home / ".ssh", home / ".codex", home / ".gemini/antigravity-cli", home / ".ai-memory",
+        xhome / "secrets", xhome / "router/protected", xhome / "router/releases",
+        xhome / "router/current", xhome / "router/lkg", xhome / "router/core-repo",
+    ]
+    for p in protected:
+        pr = p.resolve() if p.exists() else p
+        try:
+            resolved.relative_to(pr)
+            raise ValueError(f"复核目录位于受保护路径内: {resolved}")
+        except ValueError as exc:
+            if "受保护路径" in str(exc):
+                raise
+        try:
+            pr.relative_to(resolved)
+            raise ValueError(f"复核目录覆盖受保护路径: {resolved}")
+        except ValueError as exc:
+            if "受保护路径" in str(exc):
+                raise
+    return resolved
+
+
+def main() -> int:
+    if len(sys.argv) > 1 and sys.argv[1] in ("--status", "status"):
+        return subprocess.run([CODEX_TASK, "status"]).returncode
+    if len(sys.argv) < 2:
+        print("用法：audit-codex <复核目录> | --status")
+        return 2
+    try:
+        review = _validate_review_dir(Path(sys.argv[1]))
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    out = review / "codex.json"
+    if out.is_symlink() or (review / "codex_raw.log").is_symlink():
+        print("复核输出文件不能是符号链接", file=sys.stderr)
+        return 1
+    try:
+        with tempfile.TemporaryDirectory(prefix="blind-audit-codex-") as temp:
+            workspace = Path(temp) / "task"
+            workspace.mkdir()
+            p = audit(review, workspace, Path(temp) / "schema.json")
+    except (ValueError, OSError) as exc:
+        write_json(out, {"verdict": "unavailable", "reason": str(exc)})
+        return 1
+    env = None
+    try:
+        env = json.loads(p.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        pass
+    if not env or not env.get("ok") or not isinstance(env.get("data"), dict):
+        reason = (env or {}).get("error") or p.stderr.strip()[-300:] or "codex-task 执行失败"
+        write_json(out, {"verdict": "unavailable", "reason": reason, "model": MODEL, "status": (env or {}).get("status")})
+        return 0
+    res = dict(env["data"])
+    res.update(
+        engine="codex-sub",
+        model=env.get("model", MODEL),
+        seconds=env.get("seconds"),
+        thread_id=env.get("thread_id"),
+        usage=env.get("usage"),
+    )
+    write_json(out, res)
+    print(json.dumps({"verdict": res.get("verdict"), "answer": res.get("answer")}, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

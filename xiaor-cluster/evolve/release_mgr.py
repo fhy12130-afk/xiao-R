@@ -28,7 +28,7 @@ FLAGS = {"frozen": False, "frozen_at": "", "frozen_reason": "",
 OBSERVE = {"active": False, "sha": "", "prev_lkg": "", "proposal_id": "",
            "modules": [], "started_at": 0, "deadline_at": 0, "consecutive_ping_fails": 0,
            "initial_restarts": 0, "checks": 0, "last_check_at": 0, "deploy_epoch": 0}
-ALERT_KINDS = {"rollback", "health_fail", "review_pending", "circuit_open", "evolve_done"}
+ALERT_KINDS = {"rollback", "health_fail", "review_pending", "circuit_open", "evolve_done", "codex_guard"}
 HELD = threading.local()
 
 
@@ -135,7 +135,11 @@ def load_policy(home):
     path = _home(home) / "router/protected/policy.json"
     for candidate in (path, path.with_name("policy.default.json"), DEFAULT_POLICY):
         try:
-            return json.loads(candidate.read_text(encoding="utf-8"))
+            policy = json.loads(candidate.read_text(encoding="utf-8"))
+            review = policy.setdefault("review", {})
+            review.setdefault("max_review_rounds", 3)
+            review.setdefault("skill_codex_review", True)
+            return policy
         except FileNotFoundError:
             continue
     raise FileNotFoundError("missing release policy")
@@ -350,6 +354,13 @@ def count_releases_today(home):
         return count
 
 
+COMPANION_TEST_RE = re.compile(r"^tests/(?:__init__|test_[A-Za-z0-9_]+)\.py\Z")
+
+
+def is_companion_test_path(module):
+    return isinstance(module, str) and bool(COMPANION_TEST_RE.fullmatch(module))
+
+
 def check_stage_allows_modules(policy, modules):
     stage = policy["stage"]
     if stage not in {"P3", "P4", "P5"} or not modules or isinstance(modules, str):
@@ -357,6 +368,7 @@ def check_stage_allows_modules(policy, modules):
     allowed = policy["stages_allowed_modules"][stage]
     protected = {*policy["protected_paths"], "workers/evolver", "worker-roles/evolver", "router/evolve",
                  "router/state", "router/worktrees", ".config/opencode"}
+    has_non_test = False
     for module in modules:
         if (not isinstance(module, str) or "\\" in module or any(ord(c) < 32 for c in module) or
                 any(part in {"", ".", "..", ".git"} for part in module.split("/"))):
@@ -365,8 +377,13 @@ def check_stage_allows_modules(policy, modules):
         if any(Path(p) == name or Path(p) in name.parents
                for p in protected for name in (relative, Path("router") / relative)):
             return False
+        if is_companion_test_path(module):
+            continue
+        has_non_test = True
         if "*" not in allowed and module not in allowed:
             return False
+    if "*" not in allowed and not has_non_test:
+        return False
     return True
 
 
@@ -538,7 +555,16 @@ def verify_review_decision(home, path, tree_sha256, *, kind="code", proposal_id=
     if data.get("tree_sha256") != tree_sha256:
         raise ValueError("review tree_sha256 mismatch")
     engines = data.get("reviewed_engines")
-    if engines not in (["gemini-agy", "agy-claude"], ["gemini-agy", "claude-api"]):
+    valid_engines = {
+        ("gemini-agy", "agy-claude"),
+        ("gemini-agy", "claude-api"),
+    }
+    if kind == "skill":
+        valid_engines.update({
+            ("gemini-agy", "agy-claude", "codex-sub"),
+            ("gemini-agy", "claude-api", "codex-sub"),
+        })
+    if not isinstance(engines, list) or tuple(engines) not in valid_engines:
         raise ValueError("invalid review engines")
     if not isinstance(data.get("tested_on"), str) or not re.fullmatch(r"[\w.@-]{1,255}", data["tested_on"]):
         raise ValueError("review is missing a valid test host")
@@ -926,7 +952,16 @@ def deploy(home, source_dir, sha, proposal_id="", modules=None, observe_minutes=
             after = _tree_entries(staged)
             changed = sorted(path for path in before.keys() | after.keys() if before.get(path) != after.get(path))
             digest = _tree_digest(after)
-            if not allow_unreviewed and not check_stage_allows_modules(policy, changed):
+            stage_checked = [
+                path for path in changed
+                if not (
+                    path == "tests"
+                    and before.get(path) in (None, b"D")
+                    and after.get(path) in (None, b"D")
+                    and any(is_companion_test_path(c) for c in changed)
+                )
+            ]
+            if not allow_unreviewed and not check_stage_allows_modules(policy, stage_checked):
                 raise ValueError("stage policy rejects actual changed paths")
             if not bypass_freeze and any(is_module_circuit_open(home, path) for path in changed):
                 raise ValueError("module is frozen")
@@ -1031,6 +1066,78 @@ def rollback(home, reason="", modules=None, force=False, *, expected_sha=None, e
         return record
 
 
+def is_autonomous_evolve(proposal_id):
+    pid = str(proposal_id or "").strip()
+    return bool(pid) and not pid.startswith("manual-")
+
+
+def _proposal_title(home, proposal_id):
+    if not proposal_id:
+        return ""
+    for folder in ("inbox", "inbox_archive"):
+        p = _evolve(home) / folder / f"{proposal_id}.md"
+        if p.is_file() and not p.is_symlink():
+            try:
+                for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+                    m = re.match(r'^title\s*:\s*"?(.+?)"?\s*$', line.strip())
+                    if m:
+                        return m.group(1).strip()
+                    if line.startswith("# "):
+                        return line[2:].strip()
+            except OSError:
+                pass
+    return str(proposal_id)
+
+
+def _write_auto_evolve_artifacts(home, current, obs, meta, commit):
+    """Write a clear '小r自主迭代' report and queue a sanitized GitHub public-repo sync item."""
+    evolve = _evolve(home)
+    pid = str(obs.get("proposal_id") or current)
+    title = _proposal_title(home, pid)
+    day = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
+    engines = meta.get("reviewed_engines") or []
+    tested_on = meta.get("tested_on") or ""
+    modules = list(obs.get("modules") or [])
+    report_name = f"auto-evolve-{day}-{pid}.md"
+    reports_dir = evolve / "reports"
+    reports_dir.mkdir(parents=True, exist_ok=True)
+    report_text = "\n".join([
+        f"# 【小r自主迭代】{title}",
+        "",
+        "> 🤖 **自主迭代声明**：本次变更、测试与提交报告均由 **小r（Xiao-R）自迭代闭环（`evolver` + 独立双审 + 30 分钟生产健康观测）** 自主完成，非人工手写。",
+        "",
+        f"- **迭代来源**：小r 自主迭代（`auto_evolved: true`）",
+        f"- **日期**：{day}",
+        f"- **提案 ID**：`{pid}`",
+        f"- **发布版本 SHA**：`{current}`",
+        f"- **内部基线提交**：`{commit or ''}`",
+        f"- **涉及文件**：{', '.join(f'`{m}`' for m in modules) if modules else '无'}",
+        f"- **独立复核引擎**：{', '.join(engines) if engines else '人工核准'}",
+        f"- **沙箱验证主机**：`{tested_on or 'unknown'}`",
+        "- **健康观测结论**：已通过观测并正式晋升为 `lkg`（稳定基线）",
+        "",
+    ])
+    atomic_write_text(reports_dir / report_name, report_text)
+    queue_dir = evolve / "public_queue"
+    queue_dir.mkdir(parents=True, exist_ok=True)
+    queue_item = {
+        "status": "pending",
+        "auto_evolved": True,
+        "sha": current,
+        "proposal_id": pid,
+        "proposal_title": title,
+        "day": day,
+        "modules": modules,
+        "reviewed_engines": engines,
+        "tested_on": tested_on,
+        "commit": commit or "",
+        "report_name": report_name,
+        "created_at": _stamp(),
+    }
+    atomic_write_json(queue_dir / f"{current}.json", queue_item)
+    return report_name
+
+
 def promote(home, review_meta=None, *, expected_sha=None, expected_started_at=None):
     router = _home(home) / "router"
     with layout_lock(home):
@@ -1047,12 +1154,25 @@ def promote(home, review_meta=None, *, expected_sha=None, expected_started_at=No
         meta = _json(release / ".release_meta.json")
         git_update = _prepare_commit(router, release, meta["proposal_id"])
         commit = git_update[1] if git_update else None
+        auto_evolved = is_autonomous_evolve(obs.get("proposal_id"))
         record = _event("promote", sha=current, lkg=current, proposal_id=obs["proposal_id"],
                         modules=obs["modules"], commit=commit, deploy_epoch=obs["deploy_epoch"],
-                        reviewed_engines=meta.get("reviewed_engines", []), tested_on=meta.get("tested_on", ""))
+                        reviewed_engines=meta.get("reviewed_engines", []), tested_on=meta.get("tested_on", ""),
+                        auto_evolved=auto_evolved)
+        if auto_evolved:
+            alert_title = "【小r自主迭代】新版本已自动晋升"
+            alert_body = (
+                f"由小r自主迭代完成并自动晋升：{current}（提案 {obs['proposal_id']}，"
+                f"模块：{', '.join(obs.get('modules') or [])}）"
+            )
+        else:
+            alert_title = "Release promoted"
+            alert_body = current
         _transaction(home, links={"lkg": current}, git_update=git_update, observe=dict(obs, active=False),
                      releases=[record],
-                     alerts=[_alert("info", "evolve_done", "Release promoted", current)])
+                     alerts=[_alert("info", "evolve_done", alert_title, alert_body)])
+        if auto_evolved:
+            record["report_name"] = _write_auto_evolve_artifacts(home, current, obs, meta, commit)
         return record
 
 

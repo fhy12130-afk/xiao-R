@@ -931,6 +931,336 @@ class EvolverRunnerTests(IsolatedHome):
         self.assertEqual(instruction.read_text(), "List pending work.\n")
         self.assertFalse((skills / "digest").exists())
 
+    def test_review_block_feeds_back_companion_tests_and_deploys_on_revision(self):
+        self.set_stage("P3")
+        self.submit("loop-fix", "stickers.py")
+        seen_feedback = []
+        calls = {"n": 0}
+
+        def implement(tree, proposal, feedback):
+            seen_feedback.append(feedback)
+            calls["n"] += 1
+            (tree / "tests").mkdir(exist_ok=True)
+            if calls["n"] == 1:
+                (tree / "stickers.py").write_text("enabled = True\n", encoding="utf-8")
+                (tree / "tests/test_stickers.py").write_text(
+                    "import unittest, stickers\n"
+                    "class T(unittest.TestCase):\n"
+                    " def test_ok(self): self.assertTrue(stickers.enabled)\n",
+                    encoding="utf-8",
+                )
+            else:
+                (tree / "stickers.py").write_text("enabled = True\nVERSION = 2\n", encoding="utf-8")
+                (tree / "tests/test_stickers.py").write_text(
+                    "import unittest, stickers\n"
+                    "class T(unittest.TestCase):\n"
+                    " def test_v2(self): self.assertEqual(stickers.VERSION, 2)\n",
+                    encoding="utf-8",
+                )
+
+        round_verdicts = iter([
+            ({"verdict": "block", "reason": "Missing VERSION=2 constant"},
+             {"verdict": "block", "reason": "Need unit test asserting VERSION==2"}),
+            ({"verdict": "pass", "reason": "All fixed"},
+             {"verdict": "pass", "reason": "Verified"}),
+        ])
+        current_pair = {}
+
+        def fake_agy(prompt, primary):
+            if primary:
+                g, c = next(round_verdicts)
+                current_pair["g"], current_pair["c"] = g, c
+                return g
+            return current_pair["c"]
+
+        def run_real_unittest(tree):
+            p = subprocess.run(
+                [sys.executable, "-m", "unittest", "discover", "-s", "tests"],
+                cwd=tree, capture_output=True, text=True, timeout=30,
+            )
+            return {"ok": p.returncode == 0, "output": (p.stdout + "\n" + p.stderr).strip()}
+
+        with (
+            mock.patch.object(review_gate, "_usage", return_value={}),
+            mock.patch.object(review_gate, "_agy_review", side_effect=fake_agy),
+            mock.patch.object(review_gate, "_claude_api", side_effect=lambda home, prompt: current_pair["c"]),
+        ):
+            res = runner.run_once(self.home, ignore_window=True, executor=implement, tester=run_real_unittest)
+        (item,) = res["results"]
+        self.assertEqual(item["status"], "deployed", item)
+        self.assertEqual(item["review_rounds"], 2)
+        self.assertEqual(len(seen_feedback), 2)
+        self.assertIn("Missing VERSION=2 constant", seen_feedback[1])
+        self.assertIn("Need unit test asserting VERSION==2", seen_feedback[1])
+        self.assertTrue((self.evolve / "reviews/loop-fix/round-1/gemini.json").is_file())
+        self.assertTrue((self.evolve / "reviews/loop-fix/round-2/decision.json").is_file())
+        self.assertEqual((self.router / "core/stickers.py").read_text(), "enabled = True\nVERSION = 2\n")
+        self.assertTrue((self.router / "core/tests/test_stickers.py").is_file())
+        # No pending_user alert emitted when revision ultimately succeeded.
+        alerts_file = self.evolve / "alerts.jsonl"
+        if alerts_file.exists():
+            self.assertNotIn("review_pending", alerts_file.read_text(encoding="utf-8"))
+
+    def test_review_exhausting_max_rounds_alerts_once_and_stops(self):
+        self.set_stage("P3")
+        self.submit("always-blocked", "stickers.py")
+        n = {"i": 0}
+
+        def implement(tree, proposal, feedback):
+            n["i"] += 1
+            (tree / "stickers.py").write_text(f"attempt = {n['i']}\n", encoding="utf-8")
+
+        with (
+            mock.patch.object(review_gate, "_usage", return_value={}),
+            mock.patch.object(review_gate, "_agy_review", return_value={"verdict": "block", "reason": "still broken"}),
+            mock.patch.object(review_gate, "_claude_api", return_value={"verdict": "block", "reason": "no tests"}),
+        ):
+            res = runner.run_once(
+                self.home,
+                ignore_window=True,
+                executor=implement,
+                tester=lambda tree: {"ok": True, "output": "ok"},
+            )
+        (item,) = res["results"]
+        self.assertEqual(item["status"], "pending_user")
+        self.assertEqual(item["review_rounds"], 3)
+        self.assertEqual(n["i"], 3)
+        for r in (1, 2, 3):
+            self.assertTrue((self.evolve / f"reviews/always-blocked/round-{r}/decision.json").is_file())
+        alerts = [json.loads(l) for l in (self.evolve / "alerts.jsonl").read_text().splitlines() if l.strip()]
+        pending_alerts = [a for a in alerts if a["kind"] == "review_pending"]
+        self.assertEqual(len(pending_alerts), 1)
+
+    def test_review_stall_identical_sha_stops_early_with_alert(self):
+        self.set_stage("P3")
+        self.submit("stalled", "stickers.py")
+
+        def implement(tree, proposal, feedback):
+            (tree / "stickers.py").write_text("unchanged = 1\n", encoding="utf-8")
+
+        with (
+            mock.patch.object(review_gate, "_usage", return_value={}),
+            mock.patch.object(review_gate, "_agy_review", return_value={"verdict": "block", "reason": "fix me"}),
+            mock.patch.object(review_gate, "_claude_api", return_value={"verdict": "block", "reason": "fix me"}),
+        ):
+            res = runner.run_once(
+                self.home,
+                ignore_window=True,
+                executor=implement,
+                tester=lambda tree: {"ok": True, "output": "ok"},
+            )
+        (item,) = res["results"]
+        self.assertEqual(item["status"], "pending_user")
+        self.assertEqual(item["reason"], "stalled_identical_sha")
+        self.assertEqual(item["review_rounds"], 1)
+        alerts = [json.loads(l) for l in (self.evolve / "alerts.jsonl").read_text().splitlines() if l.strip()]
+        self.assertEqual(len([a for a in alerts if a["kind"] == "review_pending"]), 1)
+
+    def test_codex_guard_paused_and_review_unavailable_stay_retry_ready(self):
+        self.set_stage("P3")
+        self.submit("paused-prop", "stickers.py")
+
+        def paused_exec(tree, proposal, feedback):
+            raise runner.CodexGuardPaused("cooldown active")
+
+        res = runner.run_once(
+            self.home,
+            ignore_window=True,
+            executor=paused_exec,
+            tester=lambda tree: {"ok": True, "output": "ok"},
+        )
+        self.assertEqual(res["status"], "codex_paused")
+        plan = json.loads((self.evolve / "plans/paused-prop.json").read_text(encoding="utf-8"))
+        self.assertEqual(plan["status"], "retry_ready")
+
+        # Now let executor succeed but both review providers fail (unavailable)
+        def ok_exec(tree, proposal, feedback):
+            (tree / "stickers.py").write_text("ok = True\n", encoding="utf-8")
+
+        with (
+            mock.patch.object(review_gate, "_usage", return_value={}),
+            mock.patch.object(review_gate, "_agy_review", side_effect=OSError("down")),
+            mock.patch.object(review_gate, "_claude_api", side_effect=OSError("down")),
+        ):
+            res2 = runner.run_once(
+                self.home,
+                ignore_window=True,
+                executor=ok_exec,
+                tester=lambda tree: {"ok": True, "output": "ok"},
+            )
+        (item2,) = res2["results"]
+        self.assertEqual(item2["status"], "review_unavailable")
+        plan2 = json.loads((self.evolve / "plans/paused-prop.json").read_text(encoding="utf-8"))
+        self.assertEqual(plan2["status"], "retry_ready")
+
+    def test_companion_test_whitelist_rejects_arbitrary_files_under_tests(self):
+        self.set_stage("P3")
+        self.submit("bad-test", "stickers.py")
+
+        def bad_exec(tree, proposal, feedback):
+            (tree / "stickers.py").write_text("ok = True\n", encoding="utf-8")
+            (tree / "tests").mkdir(exist_ok=True)
+            (tree / "tests/evil_helper.py").write_text("x = 1\n", encoding="utf-8")
+
+        res = runner.run_once(
+            self.home,
+            ignore_window=True,
+            executor=bad_exec,
+            tester=lambda tree: {"ok": True, "output": "ok"},
+        )
+        (item,) = res["results"]
+        self.assertEqual(item["status"], "stage_gated")
+
+    def test_skill_three_way_codex_review_approve_and_block(self):
+        self.set_stage("P2")
+        skills = self.router / "skills"
+        draft_ok = skills / "_draft/tri_ok"
+        draft_ok.mkdir(parents=True)
+        (draft_ok / "SKILL.md").write_text("Safe skill.\n", encoding="utf-8")
+
+        with (
+            mock.patch.object(review_gate, "_usage", return_value={}),
+            mock.patch.object(review_gate, "_agy_review", return_value={"verdict": "pass", "reason": "ok"}),
+            mock.patch.object(review_gate, "_claude_api", return_value={"verdict": "pass", "reason": "ok"}),
+            mock.patch.object(
+                review_gate, "_codex_review",
+                return_value={"engine": "codex-sub", "verdict": "pass", "reason": "codex verified"},
+            ),
+        ):
+            res = runner.process_skill_drafts(self.home, ignore_window=True)
+        self.assertEqual(res["results"], [{"id": "tri_ok", "status": "activated"}])
+        self.assertTrue((skills / "tri_ok/SKILL.md").is_file())
+        rev_dirs = list((self.evolve / "reviews").glob("skill-tri_ok-*"))
+        self.assertEqual(len(rev_dirs), 1)
+        dec = json.loads((rev_dirs[0] / "decision.json").read_text(encoding="utf-8"))
+        self.assertEqual(dec["reviewed_engines"], ["gemini-agy", "claude-api", "codex-sub"])
+        self.assertTrue((rev_dirs[0] / "codex.json").is_file())
+
+        # Codex block must veto activation even when Gemini + Claude pass
+        draft_blk = skills / "_draft/tri_blk"
+        draft_blk.mkdir(parents=True)
+        (draft_blk / "SKILL.md").write_text("Risky skill.\n", encoding="utf-8")
+        with (
+            mock.patch.object(review_gate, "_usage", return_value={}),
+            mock.patch.object(review_gate, "_agy_review", return_value={"verdict": "pass", "reason": "ok"}),
+            mock.patch.object(review_gate, "_claude_api", return_value={"verdict": "pass", "reason": "ok"}),
+            mock.patch.object(
+                review_gate, "_codex_review",
+                return_value={"engine": "codex-sub", "verdict": "block", "reason": "unsafe shell"},
+            ),
+        ):
+            res2 = runner.process_skill_drafts(self.home, ignore_window=True)
+        self.assertEqual(res2["results"], [{"id": "tri_blk", "status": "pending_user"}])
+        self.assertFalse((skills / "tri_blk").exists())
+        alerts_text = (self.evolve / "alerts.jsonl").read_text(encoding="utf-8")
+        self.assertIn("Codex=block", alerts_text)
+
+        # Code review must still forbid codex-sub in reviewed_engines (Codex never reviews own code)
+        code_rev = self.evolve / "reviews/code-self"
+        code_rev.mkdir(parents=True)
+        (code_rev / "decision.json").write_text(json.dumps({
+            "kind": "code", "id": "code-self", "verdict": "approved", "decision": "approved",
+            "publishable": True, "mock": False, "simulated": False,
+            "tree_sha256": "a" * 64, "tested_on": "fhy-center",
+            "reviewed_engines": ["gemini-agy", "claude-api", "codex-sub"],
+        }), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "invalid review engines"):
+            release_mgr.verify_review_decision(self.home, code_rev / "decision.json", "a" * 64, kind="code")
+
+    def test_single_side_unavailable_and_test_only_or_deletion_guards(self):
+        self.set_stage("P3")
+        # 1) Modifying ONLY companion tests without touching declared source must be rejected
+        self.submit("tests-only", "stickers.py")
+
+        def tests_only_exec(tree, proposal, feedback):
+            (tree / "tests").mkdir(exist_ok=True)
+            (tree / "tests/test_stickers.py").write_text("x = 1\n", encoding="utf-8")
+
+        res2 = runner.run_once(
+            self.home, ignore_window=True, executor=tests_only_exec,
+            tester=lambda tree: {"ok": True, "output": "ok"},
+        )
+        (item2,) = res2["results"]
+        self.assertEqual(item2["status"], "stage_gated")
+        (self.evolve / "inbox/tests-only.md").unlink()
+
+        # 2) Single-side pass + unavailable must return review_unavailable (retry_ready) without revising code
+        self.submit("one-down", "stickers.py")
+        exec_count = {"n": 0}
+
+        def ok_exec(tree, proposal, feedback):
+            exec_count["n"] += 1
+            (tree / "stickers.py").write_text("enabled = True\n", encoding="utf-8")
+
+        with (
+            mock.patch.object(review_gate, "_usage", return_value={}),
+            mock.patch.object(review_gate, "_agy_review", return_value={"verdict": "pass", "reason": "ok"}),
+            mock.patch.object(review_gate, "_claude_api", side_effect=OSError("down")),
+        ):
+            res = runner.run_once(
+                self.home, ignore_window=True, executor=ok_exec,
+                tester=lambda tree: {"ok": True, "output": "ok"},
+            )
+        (item,) = res["results"]
+        self.assertEqual(item["status"], "review_unavailable")
+        self.assertEqual(exec_count["n"], 1)
+
+        # Resuming after review_unavailable must re-review existing candidate WITHOUT re-running executor!
+        with (
+            mock.patch.object(review_gate, "_usage", return_value={}),
+            mock.patch.object(review_gate, "_agy_review", return_value={"verdict": "pass", "reason": "ok"}),
+            mock.patch.object(review_gate, "_claude_api", return_value={"verdict": "pass", "reason": "ok"}),
+        ):
+            res_resume = runner.run_once(
+                self.home, ignore_window=True, executor=ok_exec,
+                tester=lambda tree: {"ok": True, "output": "ok"},
+            )
+        (item_resume,) = res_resume["results"]
+        self.assertEqual(item_resume["status"], "deployed", item_resume)
+        self.assertEqual(exec_count["n"], 1, "resumed review_unavailable must not re-invoke executor")
+
+        # 3) Interrupted intermediate round (alert_emitted=False) recovers to retry_ready, then alerts on final failure
+        plans = self.evolve / "plans"
+        plans.mkdir(exist_ok=True)
+        rev = self.evolve / "reviews/crash-mid"
+        rev.mkdir(parents=True)
+        (rev / "decision.json").write_text(json.dumps({
+            "decision": "pending_user", "simulated": False, "alert_emitted": False,
+        }), encoding="utf-8")
+        records = {"crash-mid": {"id": "crash-mid", "status": "processing", "interruptions": 0}}
+        runner.recover_claims(self.home, plans, records, dry_run=False)
+        self.assertEqual(records["crash-mid"]["status"], "retry_ready")
+
+        records2 = {"crash-mid": {"id": "crash-mid", "status": "processing", "interruptions": 2}}
+        runner.recover_claims(self.home, plans, records2, dry_run=False)
+        self.assertEqual(records2["crash-mid"]["status"], "pending_user")
+        alerts_text = (self.evolve / "alerts.jsonl").read_text(encoding="utf-8")
+        self.assertIn("recovered_after_interrupted_revision", alerts_text)
+
+        # 4) Malformed, auth_or_challenge, or contradictory rc=0/status=busy responses must be unavailable (NOT skipped)
+        fake_bad_bin = self.home / "bad-codex-task"
+        fake_bad_bin.write_text("#!/bin/sh\necho '{\"ok\":false,\"status\":\"auth_or_challenge\"}'\nexit 75\n")
+        fake_bad_bin.chmod(0o755)
+        with mock.patch.dict(os.environ, XIAOR_CODEX_TASK_BIN=str(fake_bad_bin)):
+            r_auth = review_gate._codex_review("prompt")
+        self.assertEqual(r_auth["verdict"], "unavailable")
+        self.assertEqual(r_auth["reason"], "auth_or_challenge")
+
+        fake_contradict = self.home / "contradict-codex-task"
+        fake_contradict.write_text(
+            "#!/bin/sh\necho '{\"ok\":true,\"status\":\"busy\",\"data\":{\"verdict\":\"block\",\"reason\":\"bad\"}}'\nexit 0\n"
+        )
+        fake_contradict.chmod(0o755)
+        with mock.patch.dict(os.environ, XIAOR_CODEX_TASK_BIN=str(fake_contradict)):
+            r_contra = review_gate._codex_review("prompt")
+        self.assertEqual(r_contra["verdict"], "unavailable")
+
+        # 5) Default guarded evolver refuses unguarded codex when codex-task is absent
+        with mock.patch.dict(os.environ, {"XIAOR_CODEX_TASK_BIN": str(self.home / "missing-codex-task")}, clear=False):
+            with mock.patch.object(shutil, "which", return_value=None):
+                with self.assertRaises(runner.CodexGuardPaused):
+                    runner.codex(self.home, "hi", "low", home=self.home)
+
     def test_diagnose_cli_creates_one_proposal_without_publication(self):
         rollback = {
             "event": "rollback",

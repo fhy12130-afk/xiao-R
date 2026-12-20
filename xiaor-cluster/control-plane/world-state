@@ -34,6 +34,7 @@ JOBS_DIR = f"{ROOT}/jobs"
 ROUTER_CORE = f"{ROOT}/router/core"
 CLEARML_PY = os.path.expanduser("~/clearml-sdk/bin/python")
 AGY_TASK = os.path.expanduser("~/opt/bin/agy-task")
+CODEX_TASK = os.path.expanduser("~/opt/bin/codex-task")
 FAILOVER_LOG = f"{ROOT}/secrets/key_failover.log"
 STALE_SEC = 180
 
@@ -435,6 +436,41 @@ def probe_models():
     except Exception as e:
         agy = {"error": str(e)[:60]}
 
+    codex_sub = {}
+    if os.path.isfile(CODEX_TASK) and os.access(CODEX_TASK, os.X_OK):
+        try:
+            p = subprocess.run([CODEX_TASK, "status"], capture_output=True, text=True, timeout=6)
+            if p.returncode == 0:
+                cd = json.loads(p.stdout)
+                conc = cd.get("concurrency") or {}
+                auth = cd.get("auth") or {}
+                egress = cd.get("egress_guard") or {}
+                cool = cd.get("cooldown") or None
+                cool_summary = None
+                if isinstance(cool, dict):
+                    cool_summary = f"{cool.get('category', 'cooldown')} 至 {cool.get('until_iso', '?')}"
+                issue_code = ""
+                if cool_summary:
+                    issue_code = "冷却中"
+                elif not auth.get("auth_present"):
+                    issue_code = "未登录"
+                elif not auth.get("ready"):
+                    issue_code = "认证配置异常"
+                elif not egress.get("ok", True):
+                    issue_code = "代理隔离异常"
+                codex_sub = {
+                    "ready": bool(cd.get("ok")),
+                    "active": f"{conc.get('active', 0)}/{conc.get('max', 2)}",
+                    "last_5h": f"{cd.get('last_5h', 0)}/{cd.get('max_5h', 12)}",
+                    "last_24h": f"{cd.get('last_24h', 0)}/{cd.get('max_day', 30)}",
+                    "cooldown": cool_summary,
+                    "issue": issue_code,
+                }
+            else:
+                codex_sub = {"error": (p.stderr or "codex-task status failed").strip()[:80]}
+        except Exception as e:
+            codex_sub = {"error": str(e)[:60]}
+
     # 近 6h jobs 简要统计
     cutoff = time.time() - 6 * 3600
     c_cnt, c_cost, x_cnt, fail_cnt = 0, 0.0, 0, 0
@@ -475,6 +511,7 @@ def probe_models():
             pass
     return {
         "agy_gemini": agy,
+        "codex_sub": codex_sub,
         "jobs_6h": {"claude_runs": c_cnt, "claude_cost_usd": round(c_cost, 2), "codex_runs": x_cnt, "claude_errors": fail_cnt},
         "gateway_alerts_2h": recent_failover,
     }
@@ -599,11 +636,18 @@ def render_md(state, scope="all"):
         m = state.get("models") or {}
         out.append("\n6. 三路模型健康")
         ag = m.get("agy_gemini") or {}
+        cx = m.get("codex_sub") or {}
         j6 = m.get("jobs_6h") or {}
         if "error" in ag:
             out.append(f"• Gemini 探针异常：{ag['error']}")
         else:
             out.append(f"• Gemini(Ultra)：交互 5h {ag.get('interactive_5h','?')}/24h {ag.get('interactive_24h','?')} | 自办 5h {ag.get('selftask_5h','?')}/24h {ag.get('selftask_24h','?')} | 小r后台 5h {ag.get('xiaor_bg_5h','?')}/24h {ag.get('xiaor_bg_24h','?')} | Worker 5h {ag.get('last_5h','?')}/24h {ag.get('last_24h','?')}，冷却 {ag.get('cooldown') or '无'}")
+        if cx:
+            if "error" in cx:
+                out.append(f"• Codex(订阅) 探针异常：{cx['error']}")
+            else:
+                state_tag = "就绪" if cx.get("ready") else f"未就绪({cx.get('issue','')[:40]})"
+                out.append(f"• Codex(订阅)：{state_tag} | 活跃槽位 {cx.get('active','0/2')} | 5h {cx.get('last_5h','?')} / 24h {cx.get('last_24h','?')}，冷却 {cx.get('cooldown') or '无'}")
         out.append(f"• 近 6h 任务：Codex {j6.get('codex_runs',0)} 次 | Claude {j6.get('claude_runs',0)} 次(${j6.get('claude_cost_usd',0)}) | 报错 {j6.get('claude_errors',0)}")
         ga = m.get("gateway_alerts_2h") or []
         out.append(f"• 近 2h 网关异常：{'无' if not ga else str(len(ga)) + '条（最新：' + ga[-1][:70] + '）'}")

@@ -587,18 +587,17 @@ def evaluate(*, home: Path | None = None, state: Path | None = None, force: bool
         out["alert"] = f"检索命中率下降：hit@6 {current['hit@6']}，基线 {baseline.get('hit@6')}"
     if best["hit@3"] - current["hit@3"] >= 0.05:
         _atomic(p["proposed"], json.dumps(best_conf, ensure_ascii=False, indent=2) + "\n")
-        try:
-            import evolve_client
-            result = evolve_client.submit_proposal(
-                xc.xiaor_home() if home is None else home,
-                title="记忆检索参数调优", source=f"memory-eval/{_today().isoformat()}",
-                expected=f"把 memory_config.json 调整为 {out['best_conf']}（见 config.proposed.json）",
-                modules=["memory_index.py"], acceptance=f"周评估 hit@3 从 {current['hit@3']} 提升到 ≥ {best['hit@3']}",
-                risk="low")
-        except Exception as exc:
-            result = {"ok": False, "error": str(exc)}
-        out["proposal_result"] = result
-        out["proposal"] = (f"已提交 {result['id']}" if result.get("ok") else f"未提交：{result.get('error')}")
+        # memory_config.json 是运行态参数（位于 router/longterm/，不在 core-repo 代码仓内），
+        # 仅写入 config.proposed.json 并在日记/简报中提示主人拍板，不再误投代码自迭代收件箱。
+        out["proposal_result"] = {
+            "ok": True,
+            "mode": "runtime_config_pending_owner",
+            "proposed_path": str(p["proposed"]),
+        }
+        out["proposal"] = (
+            f"已生成 config.proposed.json（vec_weight={out['best_conf']['vec_weight']}, "
+            f"half_life_days={out['best_conf']['half_life_days']}，运行态参数待主人确认）"
+        )
     with contextlib.closing(_connect(state)) as conn:
         _set_meta(conn, "eval_last_result", json.dumps(out, ensure_ascii=False))
         _set_meta(conn, "eval_cases", json.dumps([{"question": q, "expect": e, "path": src["path"],
@@ -685,6 +684,8 @@ def morning_summary(home: Path | None = None, max_items: int = 5) -> str:
         lines.append("· 待你确认的矛盾：" + str(c.get("note", ""))[:80])
     if (s.get("eval") or {}).get("alert"):
         lines.append("· " + s["eval"]["alert"])
+    if (s.get("eval") or {}).get("proposal"):
+        lines.append("· 记忆调参建议：" + s["eval"]["proposal"])
     return "\n".join(lines)
 
 

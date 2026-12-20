@@ -1,0 +1,1385 @@
+#!/usr/bin/env python3
+"""codex-task：fhy-center 本机 ChatGPT/Codex 订阅统一防封守卫底座。
+
+服务于三类低频高价值场景：
+  1. 小r 端到端写代码/重构/修 Bug（`codex-task write`）
+  2. 自迭代 evolver 写代码与多轮返工（`codex-task write --allow-evolver-worktree`）
+  3. 三方独立只读复核（`codex-task review --schema ...` / `audit-codex`）
+
+防封号与稳定性护栏（对标 agy-task）：
+  1. 唯一登录源：复用 fhy-center 本机独立 ChatGPT OAuth 登录态 `~/.codex/auth.json`（不拷贝、不接受纯 API Key 伪装）。
+  2. 防火墙强制代理：固定 127.0.0.1:7890（Clash 🤖AI网站 固定出口）+ Linux `codexnet` 组出站防火墙，无法确认隔离时拒绝启动（exit 75）。
+  3. 槽位并发控制 + 错峰启动锁 + 原子额度预占：默认最大并发 = 2（slot-0/slot-1），任意两次启动间隔 ≥ 60s（launch.lock），
+     在状态锁内原子预占 inflight 额度，防止双槽并发越过 5h/24h 上限或同刻刷新 OAuth token。
+  4. 保守配额红线：默认 5h ≤ 12 次、24h ≤ 30 次；遇 429/401/403/挑战拦截或连续 3 错，原子记账并触发全局 cooldown.json，
+     同时按 `evolve_client`/`release_mgr` 共享锁与格式写入 `evolve/alerts.jsonl`；冷却解除或过期后推进断路器游标防死循环。
+  5. 强制 OS 沙箱（read-only / workspace-write），禁用 `--dangerously-bypass-approvals-and-sandbox`，
+     全模式校验写路径与输出路径（防软链覆写、防排队期目录替换、Evolver 模式严格锁定至指定 worktree）。
+  6. 子进程独立进程组运行，捕获 SIGTERM/超时并整组回收，防止外层超时后残留孤儿进程。
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+from datetime import datetime, timezone
+import errno
+import fcntl
+import grp
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shlex
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+EX_TEMPFAIL = 75
+SKIP_STATUSES = frozenset({"busy", "cooldown", "quota_cap", "not_logged_in", "config_error", "guard_error"})
+
+RATE_LIMIT_RE = re.compile(
+    r"(?i)\b429\b|rate[_\s-]?limit|usage[_\s-]?limit|too many requests|quota\s+exceeded|"
+    r"limit\s+reached|try again in\s+\d+"
+)
+AUTH_CHALLENGE_RE = re.compile(
+    r"(?i)\b401\b|\b403\b|unauthorized|invalid_grant|refresh[_\s-]?token|token\s+expired|"
+    r"account[_\s-]?(?:suspended|deactivated|banned|disabled)|access\s+denied|"
+    r"cloudflare|just a moment|attention required|verify you are human|captcha"
+)
+WAIT_HINT_RE = re.compile(
+    r"(?i)(?:try again in|retry after|wait|reset(?:s)? in)\s*(?:about\s*)?"
+    r"(\d+(?:\.\d+)?)\s*(hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b"
+)
+PROVIDER_RE = re.compile(r'^\s*model_provider\s*=\s*["\']([^"\']+)["\']', re.MULTILINE)
+SECRET_RE = re.compile(
+    r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----|"
+    r"(?i:\b(?:bearer|basic)\s+[a-z0-9+/=_.-]{8,})|"
+    r"\b(?:sk-(?:ant-)?[a-zA-Z0-9_-]{16,}|gh[pousr]_[a-zA-Z0-9_]{20,}|"
+    r"github_pat_[a-zA-Z0-9_]{30,}|(?:AKIA|ASIA)[A-Z0-9]{16}|AIza[a-zA-Z0-9_-]{35})\b|"
+    r"""(?i:(?:api[_-]?key|secret|password|access[_-]?token|refresh[_-]?token|id[_-]?token)['"]?\s*[:=]\s*['"]?[\w/+=.-]{8,}['"]?)"""
+)
+
+
+def _redact(text: str) -> str:
+    return SECRET_RE.sub("[redacted]", str(text or ""))
+
+
+def _env_int(name: str, default: int, lo: int = 0, hi: int = 100000) -> int:
+    try:
+        val = int(os.environ.get(name, str(default)))
+    except ValueError:
+        val = default
+    return max(lo, min(hi, val))
+
+
+def _env_float(name: str, default: float, lo: float = 0.0, hi: float = 86400.0) -> float:
+    try:
+        val = float(os.environ.get(name, str(default)))
+    except ValueError:
+        val = default
+    return max(lo, min(hi, val))
+
+
+def _xiaor_home() -> Path:
+    env = os.environ.get("XIAOR_HOME") or os.environ.get("AGENTS")
+    if env:
+        return Path(env).expanduser().resolve()
+    if Path("/data/agents/router/evolve").is_dir():
+        return Path("/data/agents")
+    return Path("~/.xiaor").expanduser().resolve()
+
+
+def _state_dir() -> Path:
+    raw = os.environ.get("CODEX_TASK_STATE") or "~/.local/state/codex-task"
+    return Path(raw).expanduser().resolve()
+
+
+def _codex_home() -> Path:
+    raw = os.environ.get("CODEX_TASK_HOME") or "~/.codex"
+    return Path(raw).expanduser().resolve()
+
+
+def _find_codex_bin() -> str:
+    env_bin = os.environ.get("CODEX_TASK_BIN", "").strip()
+    if env_bin:
+        return env_bin
+    for candidate in (
+        Path.home() / ".npm-global/bin/codex",
+        Path("/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex"),
+    ):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    found = shutil.which("codex")
+    return found or str(Path.home() / ".npm-global/bin/codex")
+
+
+def _cfg() -> dict:
+    return {
+        "max_concurrency": _env_int("CODEX_TASK_MAX_CONCURRENCY", 2, lo=1, hi=4),
+        "pacing_sec": _env_float("CODEX_TASK_PACING_SEC", 60.0, lo=0.0, hi=3600.0),
+        "max_5h": _env_int("CODEX_TASK_MAX_5H", 12, lo=1, hi=200),
+        "max_day": _env_int("CODEX_TASK_MAX_DAY", 30, lo=1, hi=500),
+        "consec_fail_limit": _env_int("CODEX_TASK_CONSEC_FAIL", 3, lo=2, hi=20),
+        "rate_cooldown_sec": _env_int("CODEX_TASK_RATE_COOLDOWN_SEC", 1800, lo=300, hi=21600),
+        "auth_cooldown_sec": _env_int("CODEX_TASK_AUTH_COOLDOWN_SEC", 21600, lo=600, hi=86400),
+        "consec_cooldown_sec": _env_int("CODEX_TASK_CONSEC_COOLDOWN_SEC", 1800, lo=300, hi=21600),
+        "default_model": os.environ.get("CODEX_TASK_MODEL", "gpt-6.3-astra").strip() or "gpt-6.3-astra",
+        "default_effort": os.environ.get("CODEX_TASK_EFFORT", "high").strip() or "high",
+        "proxy": os.environ.get("CODEX_TASK_PROXY", "http://127.0.0.1:7890").strip(),
+        "no_proxy": os.environ.get(
+            "CODEX_TASK_NO_PROXY_LIST",
+            "127.0.0.1,localhost,100.64.0.0/10,192.168.0.0/16,10.0.0.0/8",
+        ).strip(),
+        "disable_proxy": os.environ.get("CODEX_TASK_NO_PROXY", "") == "1",
+        "disable_sg": os.environ.get("CODEX_TASK_NO_SG", "") == "1",
+        "skip_auth_check": os.environ.get("CODEX_TASK_SKIP_AUTH_CHECK", "") == "1",
+        "allow_api_provider": os.environ.get("CODEX_TASK_ALLOW_API_PROVIDER", "") == "1",
+        "provider_override": os.environ.get("CODEX_TASK_PROVIDER", "").strip(),
+    }
+
+
+def _atomic_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink():
+        raise ValueError(f"拒绝写入软链目标: {path}")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    tmp = Path(tmp_name)
+    try:
+        os.chmod(tmp, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _atomic_json(path: Path, data: dict) -> None:
+    payload = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    _atomic_bytes(path, payload)
+
+
+@contextlib.contextmanager
+def _state_lock(state: Path):
+    state.mkdir(parents=True, exist_ok=True)
+    lock_path = state / ".state.lock"
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _read_json(path: Path) -> dict | None:
+    try:
+        if path.is_symlink():
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError as exc:
+        return exc.errno != errno.ESRCH
+
+
+def _read_inflight_unlocked(state: Path, now: float | None = None) -> dict[str, dict]:
+    now = time.time() if now is None else now
+    raw = _read_json(state / "inflight.json") or {}
+    live: dict[str, dict] = {}
+    changed = False
+    for run_id, info in raw.items():
+        if not isinstance(info, dict):
+            changed = True
+            continue
+        pid = int(info.get("pid") or 0)
+        ts = float(info.get("ts") or 0.0)
+        expires_at = float(info.get("expires_at") or (ts + 4 * 3600))
+        if _pid_alive(pid) and now < expires_at:
+            live[run_id] = info
+        else:
+            changed = True
+    if changed:
+        _atomic_json(state / "inflight.json", live)
+    return live
+
+
+def _read_breaker_reset_ts(state: Path) -> float:
+    data = _read_json(state / "breaker.json") or {}
+    return float(data.get("reset_ts") or 0.0)
+
+
+def _advance_breaker_reset_unlocked(state: Path, ts: float) -> None:
+    cur = _read_breaker_reset_ts(state)
+    if ts > cur:
+        _atomic_json(state / "breaker.json", {"reset_ts": ts})
+
+
+def _read_cooldown(state: Path, now: float | None = None) -> dict | None:
+    now = time.time() if now is None else now
+    cd = _read_json(state / "cooldown.json")
+    if not cd:
+        return None
+    until = float(cd.get("until") or 0)
+    if until <= now:
+        return None
+    return {
+        **cd,
+        "remaining_sec": int(round(until - now)),
+        "until_iso": datetime.fromtimestamp(until, tz=timezone.utc).isoformat(timespec="seconds"),
+    }
+
+
+def _reconcile_expired_cooldown_unlocked(state: Path, now: float) -> dict | None:
+    cd = _read_json(state / "cooldown.json")
+    if not cd:
+        return None
+    until = float(cd.get("until") or 0)
+    if until <= now:
+        # Cooldown elapsed: advance consecutive-failure baseline past the cooled window.
+        _advance_breaker_reset_unlocked(state, until)
+        (state / "cooldown.json").unlink(missing_ok=True)
+        return None
+    return {
+        **cd,
+        "remaining_sec": int(round(until - now)),
+        "until_iso": datetime.fromtimestamp(until, tz=timezone.utc).isoformat(timespec="seconds"),
+    }
+
+
+def _append_evolve_alert(level: str, kind: str, title: str, body: str) -> None:
+    """Append alert using the exact shared evolve lock & schema of release_mgr/evolve_client."""
+    if os.environ.get("CODEX_TASK_NO_ALERT") == "1":
+        return
+    evolve_dir = _xiaor_home() / "router/evolve"
+    if not evolve_dir.is_dir() or evolve_dir.is_symlink():
+        return
+    alert = {
+        "id": f"alrt-{time.time_ns()}-{secrets.token_hex(3)}",
+        "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "level": level,
+        "kind": kind,
+        "title": str(title or "").strip()[:160],
+        "body": str(body or "").strip()[:1000],
+        "acked": False,
+        "acked_at": "",
+    }
+    encoded = (json.dumps(alert, ensure_ascii=False) + "\n").encode("utf-8")
+    try:
+        fd_lock = os.open(evolve_dir / ".evolve.lock", os.O_CREAT | os.O_NOFOLLOW | os.O_RDONLY, 0o600)
+        try:
+            fcntl.flock(fd_lock, fcntl.LOCK_EX)
+            dir_fd = os.open(evolve_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                fcntl.flock(dir_fd, fcntl.LOCK_EX)
+                alerts_path = evolve_dir / "alerts.jsonl"
+                if alerts_path.is_symlink():
+                    return
+                existing = alerts_path.read_bytes() if alerts_path.exists() else b""
+                sep = b"\n" if existing and not existing.endswith(b"\n") else b""
+                _atomic_bytes(alerts_path, existing + sep + encoded)
+                os.fsync(dir_fd)
+            finally:
+                fcntl.flock(dir_fd, fcntl.LOCK_UN)
+                os.close(dir_fd)
+        finally:
+            fcntl.flock(fd_lock, fcntl.LOCK_UN)
+            os.close(fd_lock)
+    except (OSError, ValueError):
+        pass
+
+
+def _set_cooldown_unlocked(state: Path, seconds: int, category: str, reason: str, *, now: float | None = None) -> tuple[dict, bool]:
+    now = time.time() if now is None else now
+    until = now + seconds
+    payload = {
+        "category": category,
+        "reason": reason[:300],
+        "set_at": datetime.fromtimestamp(now, tz=timezone.utc).isoformat(timespec="seconds"),
+        "until": until,
+        "until_iso": datetime.fromtimestamp(until, tz=timezone.utc).isoformat(timespec="seconds"),
+        "seconds": int(seconds),
+    }
+    existing = _read_cooldown(state, now)
+    if existing and float(existing.get("until") or 0) >= until:
+        return existing, False
+    _atomic_json(state / "cooldown.json", payload)
+    if category == "consec_fail":
+        _advance_breaker_reset_unlocked(state, now)
+    return {**payload, "remaining_sec": int(seconds)}, True
+
+
+def _read_usage(state: Path, since_sec: float | None = None) -> list[dict]:
+    path = state / "usage.jsonl"
+    if not path.is_file() or path.is_symlink():
+        return []
+    cutoff = (time.time() - since_sec) if since_sec is not None else None
+    out: list[dict] = []
+    try:
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            if cutoff is not None and float(rec.get("ts") or 0) < cutoff:
+                continue
+            out.append(rec)
+    except OSError:
+        return []
+    return out
+
+
+def _append_usage_unlocked(state: Path, rec: dict) -> None:
+    state.mkdir(parents=True, exist_ok=True)
+    path = state / "usage.jsonl"
+    if path.is_symlink():
+        raise ValueError("usage.jsonl cannot be a symlink")
+    line = (json.dumps(rec, ensure_ascii=False) + "\n").encode("utf-8")
+    fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+    try:
+        os.write(fd, line)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _usage_stats_unlocked(state: Path, cfg: dict, now: float | None = None) -> dict:
+    now = time.time() if now is None else now
+    rows = _read_usage(state, since_sec=24 * 3600)
+    real = [r for r in rows if r.get("status") not in SKIP_STATUSES]
+    inflight = _read_inflight_unlocked(state, now)
+    inflight_count = len(inflight)
+    last_5h = sum(1 for r in real if float(r.get("ts") or 0) >= now - 5 * 3600) + inflight_count
+    last_24h = len(real) + inflight_count
+    reset_ts = _read_breaker_reset_ts(state)
+    fail_cutoff = max(now - 2 * 3600, reset_ts)
+    recent = [r for r in real if float(r.get("ts") or 0) > fail_cutoff]
+    consec_fail = 0
+    for r in reversed(recent):
+        if r.get("ok") is True:
+            break
+        consec_fail += 1
+    return {
+        "last_5h": last_5h,
+        "max_5h": cfg["max_5h"],
+        "last_24h": last_24h,
+        "max_day": cfg["max_day"],
+        "inflight": inflight_count,
+        "consec_fail": consec_fail,
+        "consec_fail_limit": cfg["consec_fail_limit"],
+        "last_run": real[-1] if real else None,
+    }
+
+
+def _check_auth(codex_home: Path, cfg: dict) -> dict:
+    auth_path = codex_home / "auth.json"
+    cfg_path = codex_home / "config.toml"
+    info = {
+        "codex_home": str(codex_home),
+        "auth_present": False,
+        "auth_mode": None,
+        "config_provider": None,
+        "ready": False,
+        "issue": "",
+    }
+    if cfg_path.is_file() and not cfg_path.is_symlink():
+        try:
+            text = cfg_path.read_text(encoding="utf-8", errors="replace")
+            m = PROVIDER_RE.search(text)
+            if m:
+                info["config_provider"] = m.group(1)
+        except OSError:
+            pass
+    if cfg["skip_auth_check"]:
+        info["auth_present"] = True
+        info["auth_mode"] = "test-bypass"
+        info["ready"] = True
+        return info
+    if not auth_path.is_file() or auth_path.is_symlink():
+        info["issue"] = f"缺少订阅登录凭据 {auth_path}，请在主机运行 `codex login --device-auth`"
+        return info
+    try:
+        raw = json.loads(auth_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict) or not raw:
+            raise ValueError("empty auth.json")
+        info["auth_present"] = True
+        mode = str(raw.get("auth_mode") or "").strip().lower()
+        tokens = raw.get("tokens")
+        has_oauth_tokens = isinstance(tokens, dict) and any(
+            isinstance(tokens.get(k), str) and len(tokens.get(k, "").strip()) > 0
+            for k in ("access_token", "refresh_token", "id_token")
+        )
+        info["auth_mode"] = mode or ("oauth_tokens" if has_oauth_tokens else "unknown")
+        if not cfg["allow_api_provider"]:
+            if not has_oauth_tokens:
+                info["issue"] = "auth.json 缺少有效的 ChatGPT 订阅 OAuth token，请运行 `codex login --device-auth`"
+                return info
+            if mode and mode not in {"chatgpt", "chatgpt_oauth", "oauth"}:
+                info["issue"] = f"不支持的非订阅 auth_mode={mode!r}"
+                return info
+    except (OSError, ValueError) as exc:
+        info["issue"] = f"无法读取 {auth_path}: {type(exc).__name__}"
+        return info
+    if (
+        info["config_provider"]
+        and info["config_provider"].lower() in {"aaaapi", "aaaapishop"}
+        and not cfg["allow_api_provider"]
+        and not cfg["provider_override"]
+    ):
+        info["issue"] = (
+            f"{cfg_path} 仍配置 model_provider={info['config_provider']!r}（中转 API），"
+            "请先移除该行以使用 ChatGPT 订阅"
+        )
+        return info
+    info["ready"] = True
+    return info
+
+
+def _check_egress_guard(cfg: dict) -> tuple[bool, bool, str]:
+    """Return (ok, need_sg, error_message). Fail-closed on Linux when proxy/codexnet cannot be guaranteed."""
+    if not cfg["disable_proxy"]:
+        proxy = cfg["proxy"]
+        if not proxy or not proxy.startswith(("http://", "https://", "socks5://", "socks5h://")):
+            return False, False, "未配置合法代理地址 CODEX_TASK_PROXY，禁止裸连"
+    if cfg["disable_sg"]:
+        return True, False, ""
+    if not sys.platform.startswith("linux"):
+        return True, False, ""
+    try:
+        target_gid = grp.getgrnam("codexnet").gr_gid
+    except KeyError:
+        return False, False, "Linux 主机缺少 codexnet 防火墙隔离组，拒绝无隔离启动"
+    if os.getegid() == target_gid:
+        return True, False, ""
+    if target_gid not in set(os.getgroups()):
+        return False, False, "当前用户不在 codexnet 组内，无法强制走代理防火墙"
+    if not shutil.which("sg"):
+        return False, False, "缺少 sg 命令，无法切换到 codexnet 组"
+    return True, True, ""
+
+
+def _probe_active_slots(state: Path, max_concurrency: int) -> list[int]:
+    active: list[int] = []
+    if not state.is_dir():
+        return active
+    for idx in range(max_concurrency):
+        path = state / f"slot-{idx}.lock"
+        if not path.exists() or path.is_symlink():
+            continue
+        fd = -1
+        try:
+            fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except BlockingIOError:
+                active.append(idx)
+        except OSError:
+            pass
+        finally:
+            if fd >= 0:
+                os.close(fd)
+    return active
+
+
+def _acquire_slot(state: Path, cfg: dict, deadline: float) -> tuple[int | None, int | None, str, dict | None]:
+    state.mkdir(parents=True, exist_ok=True)
+    while True:
+        cd = _read_cooldown(state)
+        if cd:
+            return None, None, "cooldown", cd
+        for idx in range(cfg["max_concurrency"]):
+            path = state / f"slot-{idx}.lock"
+            fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                os.ftruncate(fd, 0)
+                os.lseek(fd, 0, os.SEEK_SET)
+                os.write(fd, f"{os.getpid()} {int(time.time())}\n".encode("ascii"))
+                return fd, idx, "", None
+            except BlockingIOError:
+                os.close(fd)
+        if time.monotonic() >= deadline:
+            return None, None, "busy", {"reason": f"并发槽位已满 ({cfg['max_concurrency']}/{cfg['max_concurrency']})"}
+        time.sleep(min(0.25, max(0.05, deadline - time.monotonic())))
+
+
+def _release_slot(fd: int | None) -> None:
+    if fd is None:
+        return
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
+@contextlib.contextmanager
+def _launch_gate(
+    state: Path,
+    cfg: dict,
+    run_id: str,
+    deadline: float,
+    lock_wait: float,
+    timeout_sec: int,
+):
+    """Hold launch.lock through pacing, atomic quota reservation, AND actual subprocess Popen."""
+    state.mkdir(parents=True, exist_ok=True)
+    lock_path = state / "launch.lock"
+    ts_path = state / ".last-launch-ts"
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                cd = _read_cooldown(state)
+                if cd:
+                    yield False, "cooldown", cd, None
+                    return
+                if time.monotonic() >= deadline:
+                    yield False, "busy", {"reason": "等待错峰启动锁超时"}, None
+                    return
+                time.sleep(min(0.25, max(0.05, deadline - time.monotonic())))
+
+        pacing = cfg["pacing_sec"]
+        if pacing > 0:
+            last_ts = 0.0
+            try:
+                if not ts_path.is_symlink():
+                    last_ts = float(ts_path.read_text(encoding="utf-8").strip())
+            except (OSError, ValueError):
+                last_ts = 0.0
+            while True:
+                cd = _read_cooldown(state)
+                if cd:
+                    yield False, "cooldown", cd, None
+                    return
+                rem = (last_ts + pacing) - time.time()
+                if rem <= 0:
+                    break
+                if lock_wait <= 0 or (time.monotonic() + rem) > deadline + 0.5:
+                    yield False, "busy", {"reason": f"错峰间隔保护中（还需 {int(rem) + 1}s）"}, None
+                    return
+                time.sleep(min(0.5, rem))
+
+        alert_to_send = None
+        cd_trip = None
+        with _state_lock(state):
+            now = time.time()
+            cd = _reconcile_expired_cooldown_unlocked(state, now)
+            if cd:
+                yield False, "cooldown", cd, None
+                return
+            stats = _usage_stats_unlocked(state, cfg, now)
+            if stats["last_5h"] >= cfg["max_5h"]:
+                yield False, "quota_cap", {"reason": f"5h 达本地保守上限 {stats['last_5h']}/{cfg['max_5h']}"}, None
+                return
+            if stats["last_24h"] >= cfg["max_day"]:
+                yield False, "quota_cap", {"reason": f"24h 达本地保守上限 {stats['last_24h']}/{cfg['max_day']}"}, None
+                return
+            if stats["consec_fail"] >= cfg["consec_fail_limit"]:
+                cd_trip, is_new = _set_cooldown_unlocked(
+                    state,
+                    cfg["consec_cooldown_sec"],
+                    "consec_fail",
+                    f"近 2h 连续失败 {stats['consec_fail']} 次，自动冷静退避",
+                    now=now,
+                )
+                if is_new:
+                    alert_to_send = (
+                        "Codex 订阅守卫已熔断 (consec_fail)",
+                        f"冷却 {int(cfg['consec_cooldown_sec'] // 60)} 分钟至 {cd_trip['until_iso']}：{cd_trip['reason']}",
+                    )
+            else:
+                inflight = _read_inflight_unlocked(state, now)
+                inflight[run_id] = {
+                    "pid": os.getpid(),
+                    "ts": now,
+                    "expires_at": now + max(int(timeout_sec), 3600) + 600,
+                }
+                _atomic_json(state / "inflight.json", inflight)
+
+        if cd_trip is not None:
+            if alert_to_send:
+                _append_evolve_alert("warning", "codex_guard", alert_to_send[0], alert_to_send[1])
+            yield False, "cooldown", cd_trip, None
+            return
+
+        def mark_launched() -> None:
+            _atomic_bytes(ts_path, f"{time.time():.3f}\n".encode("ascii"))
+
+        yield True, "", None, mark_launched
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(fd)
+
+
+def _release_inflight_and_record(
+    state: Path,
+    cfg: dict,
+    run_id: str,
+    rec: dict | None,
+    *,
+    cooldown_args: tuple[int, str, str] | None = None,
+) -> dict | None:
+    """Atomically release inflight reservation, append usage record, and update breaker/cooldown."""
+    cooldown_info = None
+    alert_to_send = None
+    with _state_lock(state):
+        now = time.time()
+        inflight = _read_inflight_unlocked(state, now)
+        if run_id in inflight:
+            del inflight[run_id]
+            _atomic_json(state / "inflight.json", inflight)
+        if rec is not None:
+            _append_usage_unlocked(state, rec)
+        if cooldown_args is not None:
+            cd_sec, category, reason = cooldown_args
+            cooldown_info, is_new = _set_cooldown_unlocked(state, cd_sec, category, reason, now=now)
+            if is_new:
+                alert_to_send = (
+                    f"Codex 订阅守卫已熔断 ({category})",
+                    f"冷却 {int(cd_sec // 60)} 分钟至 {cooldown_info['until_iso']}：{reason[:200]}",
+                )
+        elif rec is not None and not rec.get("ok"):
+            stats = _usage_stats_unlocked(state, cfg, now)
+            if stats["consec_fail"] >= cfg["consec_fail_limit"]:
+                reason = f"连续失败 {stats['consec_fail']} 次（最近：{rec.get('error', '')}）"
+                cooldown_info, is_new = _set_cooldown_unlocked(
+                    state, cfg["consec_cooldown_sec"], "consec_fail", reason, now=now
+                )
+                if is_new:
+                    alert_to_send = (
+                        "Codex 订阅守卫已熔断 (consec_fail)",
+                        f"冷却 {int(cfg['consec_cooldown_sec'] // 60)} 分钟至 {cooldown_info['until_iso']}：{reason[:200]}",
+                    )
+    if alert_to_send:
+        _append_evolve_alert("warning", "codex_guard", alert_to_send[0], alert_to_send[1])
+    return cooldown_info
+
+
+def _is_under(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+def _has_symlink_component(path: Path) -> bool:
+    cur = Path("/") if path.is_absolute() else Path(".")
+    for part in path.parts:
+        if part in ("/", ""):
+            continue
+        cur = cur / part
+        if cur.is_symlink():
+            return True
+    return False
+
+
+def _evolver_worktree_root() -> Path:
+    xhome = _xiaor_home()
+    core_repo = xhome / "router/core-repo"
+    if core_repo.exists():
+        core_repo = core_repo.resolve()
+    return core_repo / "worktrees"
+
+
+def validate_write_path(
+    target: Path,
+    *,
+    allow_evolver_worktree: bool = False,
+    expected_worktree: Path | None = None,
+    allow_existing_symlink: bool = False,
+) -> str | None:
+    """Return error message if target overlaps a protected/sensitive path or violates evolver boundary."""
+    expanded = target.expanduser()
+    if not allow_existing_symlink and expanded.is_symlink():
+        return f"拒绝写入符号链接目标: {expanded}"
+    resolved = expanded.resolve()
+    home = Path.home().resolve()
+    xhome = _xiaor_home()
+
+    if allow_evolver_worktree:
+        wt_root = _evolver_worktree_root()
+        if not (_is_under(resolved, wt_root) and resolved != wt_root):
+            return f"--allow-evolver-worktree 仅允许写入 {wt_root}/<branch> 内: {resolved}"
+        if expected_worktree is not None and not _is_under(resolved, expected_worktree):
+            return f"--allow-evolver-worktree 禁止越出本次 worktree ({expected_worktree}): {resolved}"
+        return None
+
+    if any(part.casefold() == "obsidian vault" for part in resolved.parts):
+        return f"禁止对 Obsidian Vault 目录开启写入: {resolved}"
+
+    protected = [
+        _state_dir(),
+        _codex_home(),
+        home / "Documents/Obsidian Vault",
+        home / ".ssh",
+        home / ".codex",
+        home / ".gemini/antigravity-cli",
+        home / ".ai-memory",
+        home / ".config/aaaapi",
+        home / ".config/opencode",
+        xhome / "secrets",
+        xhome / "router/protected",
+        xhome / "router/releases",
+        xhome / "router/current",
+        xhome / "router/lkg",
+        xhome / "router/state",
+        xhome / "router/longterm",
+        xhome / "router/evolve",
+        xhome / "router/core-repo",
+    ]
+    for p in protected:
+        pr = p.resolve() if p.exists() else p
+        if resolved == pr or _is_under(resolved, pr) or _is_under(pr, resolved):
+            return f"写目录触及受保护路径 ({pr}): {resolved}"
+    return None
+
+
+def _pin_dir_identity(path: Path) -> tuple[Path, int, int]:
+    resolved = path.expanduser().resolve()
+    st = os.stat(resolved)
+    if not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"目标不是有效目录: {resolved}")
+    return resolved, st.st_dev, st.st_ino
+
+
+def _verify_dir_identity(raw_path: Path, pinned: tuple[Path, int, int]) -> bool:
+    try:
+        resolved = raw_path.expanduser().resolve()
+        st = os.stat(resolved)
+        return resolved == pinned[0] and st.st_dev == pinned[1] and st.st_ino == pinned[2]
+    except OSError:
+        return False
+
+
+def _read_prompt(prompt: str | None, brief: str | None) -> str:
+    parts: list[str] = []
+    if brief:
+        p = Path(brief).expanduser().resolve()
+        if not p.is_file() or p.is_symlink():
+            raise ValueError(f"任务书文件无效: {p}")
+        parts.append(p.read_text(encoding="utf-8").strip())
+    if prompt is not None:
+        if prompt == "-":
+            parts.append(sys.stdin.read().strip())
+        elif prompt.strip():
+            parts.append(prompt.strip())
+    elif not brief and not sys.stdin.isatty():
+        piped = sys.stdin.read().strip()
+        if piped:
+            parts.append(piped)
+    text = "\n\n".join(x for x in parts if x).strip()
+    if not text:
+        raise ValueError("缺少任务 prompt（请传 --prompt、--brief 或从 stdin 输入）")
+    return text
+
+
+def _build_env(codex_home: Path, cfg: dict) -> dict[str, str]:
+    env = dict(os.environ)
+    env["CODEX_HOME"] = str(codex_home)
+    if not cfg["allow_api_provider"]:
+        env.pop("AAAAPI_CODEX_KEY", None)
+        env.pop("OPENAI_API_KEY", None)
+    if not cfg["disable_proxy"] and cfg["proxy"]:
+        for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+            env[key] = cfg["proxy"]
+        env["NO_PROXY"] = cfg["no_proxy"]
+        env["no_proxy"] = cfg["no_proxy"]
+    extra_bins = [
+        str(Path.home() / "opt/bin"),
+        str(Path.home() / "opt/node/bin"),
+        str(Path.home() / ".npm-global/bin"),
+    ]
+    existing = env.get("PATH", "")
+    parts = [p for p in extra_bins if p not in existing.split(":")]
+    if parts:
+        env["PATH"] = ":".join(parts + ([existing] if existing else []))
+    return env
+
+
+def _parse_events(events_path: Path) -> dict:
+    thread_id = None
+    usage = None
+    errors: list[str] = []
+    messages: list[str] = []
+    if not events_path.is_file():
+        return {"thread_id": None, "usage": None, "errors": [], "final_message": ""}
+    for line in events_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            evt = json.loads(line)
+        except ValueError:
+            continue
+        etype = evt.get("type", "")
+        if etype == "thread.started" and evt.get("thread_id"):
+            thread_id = str(evt["thread_id"])
+        elif etype == "turn.completed" and isinstance(evt.get("usage"), dict):
+            usage = evt["usage"]
+        elif etype in ("error", "turn.failed"):
+            msg = evt.get("message") or evt.get("error") or json.dumps(evt, ensure_ascii=False)
+            errors.append(str(msg))
+        elif etype == "item.completed":
+            item = evt.get("item") or {}
+            if item.get("type") == "agent_message" and item.get("text"):
+                messages.append(str(item["text"]))
+    return {
+        "thread_id": thread_id,
+        "usage": usage,
+        "errors": errors,
+        "final_message": messages[-1] if messages else "",
+    }
+
+
+def _extract_json_payload(text: str) -> object | None:
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    try:
+        return json.loads(cleaned)
+    except ValueError:
+        pass
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start >= 0 and end > start:
+        try:
+            return json.loads(cleaned[start : end + 1])
+        except ValueError:
+            return None
+    return None
+
+
+def _parse_wait_seconds(text: str, default_sec: int, max_sec: int = 21600) -> int:
+    m = WAIT_HINT_RE.search(text)
+    if not m:
+        return default_sec
+    val = float(m.group(1))
+    unit = m.group(2).lower()
+    if unit.startswith("h"):
+        sec = int(val * 3600)
+    elif unit.startswith("m"):
+        sec = int(val * 60)
+    else:
+        sec = int(val)
+    return max(default_sec, min(max_sec, sec))
+
+
+def _classify_failure(rc: int, stderr_text: str, errors: list[str], final_text: str, cfg: dict) -> tuple[str, int, str]:
+    blob = "\n".join([stderr_text, *errors, final_text if rc != 0 else ""])
+    if AUTH_CHALLENGE_RE.search(blob):
+        snippet = next((line.strip() for line in blob.splitlines() if AUTH_CHALLENGE_RE.search(line)), "auth/challenge")
+        return "auth_or_challenge", cfg["auth_cooldown_sec"], _redact(snippet)[:200]
+    if RATE_LIMIT_RE.search(blob):
+        snippet = next((line.strip() for line in blob.splitlines() if RATE_LIMIT_RE.search(line)), "rate_limit")
+        wait_sec = _parse_wait_seconds(blob, cfg["rate_cooldown_sec"])
+        return "rate_limit", wait_sec, _redact(snippet)[:200]
+    if rc == 124:
+        return "timeout", 0, "execution timed out"
+    if rc in (130, 143):
+        return "terminated", 0, "terminated by signal"
+    raw = errors[-1] if errors else (stderr_text.strip().splitlines()[-1] if stderr_text.strip() else f"exit {rc}")
+    return "error", 0, _redact(raw)[:200]
+
+
+def _kill_pg(pid: int) -> None:
+    try:
+        os.killpg(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    except OSError:
+        return
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(pid, 0)
+            time.sleep(0.1)
+        except ProcessLookupError:
+            return
+        except OSError:
+            return
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+def _open_excl_wb(path: Path):
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    return os.fdopen(fd, "wb")
+
+
+def _wait_subprocess(proc: subprocess.Popen, prompt: str, timeout_sec: int, t0: float) -> tuple[int, float]:
+    terminated_by_signal = {"sig": 0}
+
+    def _on_term(signum, _frame):
+        terminated_by_signal["sig"] = signum
+        _kill_pg(proc.pid)
+
+    prev_term = signal.signal(signal.SIGTERM, _on_term)
+    try:
+        try:
+            proc.communicate(input=prompt.encode("utf-8"), timeout=timeout_sec)
+            rc = proc.returncode
+        except subprocess.TimeoutExpired:
+            _kill_pg(proc.pid)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+            rc = 124
+        except KeyboardInterrupt:
+            _kill_pg(proc.pid)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+            rc = 130
+        if terminated_by_signal["sig"]:
+            rc = 128 + terminated_by_signal["sig"]
+    finally:
+        signal.signal(signal.SIGTERM, prev_term)
+        if proc.poll() is None:
+            _kill_pg(proc.pid)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+    return int(rc), round(time.monotonic() - t0, 2)
+
+
+def _safe_copy_raw_log(events_path: Path, dest: Path) -> None:
+    if dest.is_symlink():
+        raise ValueError(f"拒绝写入软链 raw_log: {dest}")
+    data = events_path.read_bytes()
+    _atomic_bytes(dest, data)
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    state = _state_dir()
+    codex_home = _codex_home()
+    cfg = _cfg()
+    auth = _check_auth(codex_home, cfg)
+    egress_ok, _, egress_err = _check_egress_guard(cfg)
+    with _state_lock(state):
+        now = time.time()
+        cd = _reconcile_expired_cooldown_unlocked(state, now)
+        stats = _usage_stats_unlocked(state, cfg, now)
+    active = _probe_active_slots(state, cfg["max_concurrency"])
+    last_launch = None
+    try:
+        ts_path = state / ".last-launch-ts"
+        if not ts_path.is_symlink():
+            last_launch = float(ts_path.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        pass
+    pacing_rem = max(0, int(round((last_launch + cfg["pacing_sec"]) - time.time()))) if last_launch else 0
+    payload = {
+        "ok": auth["ready"] and egress_ok and cd is None,
+        "codex_bin": _find_codex_bin(),
+        "default_model": cfg["default_model"],
+        "default_effort": cfg["default_effort"],
+        "auth": auth,
+        "egress_guard": {"ok": egress_ok, "issue": egress_err},
+        "concurrency": {
+            "active": len(active),
+            "max": cfg["max_concurrency"],
+            "active_slots": active,
+        },
+        "pacing_sec": cfg["pacing_sec"],
+        "pacing_remaining_sec": pacing_rem,
+        "last_5h": stats["last_5h"],
+        "max_5h": stats["max_5h"],
+        "last_24h": stats["last_24h"],
+        "max_day": stats["max_day"],
+        "inflight": stats["inflight"],
+        "consec_fail": stats["consec_fail"],
+        "consec_fail_limit": stats["consec_fail_limit"],
+        "cooldown": cd,
+        "last_run": stats["last_run"],
+    }
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_clear_cooldown(args: argparse.Namespace) -> int:
+    state = _state_dir()
+    with _state_lock(state):
+        (state / "cooldown.json").unlink(missing_ok=True)
+        _advance_breaker_reset_unlocked(state, time.time())
+    print(json.dumps({"ok": True, "cleared": True}, ensure_ascii=False))
+    return 0
+
+
+def cmd_execute(mode: str, args: argparse.Namespace) -> int:
+    state = _state_dir()
+    codex_home = _codex_home()
+    cfg = _cfg()
+    raw_cwd = Path(args.cwd).expanduser()
+    if raw_cwd.is_symlink():
+        print(json.dumps({"ok": False, "status": "forbidden_path", "error": f"工作目录不能是符号链接: {raw_cwd}"}, ensure_ascii=False))
+        return 2
+    try:
+        pinned_cwd = _pin_dir_identity(raw_cwd)
+    except (OSError, ValueError) as exc:
+        print(json.dumps({"ok": False, "status": "invalid_args", "error": str(exc)}, ensure_ascii=False))
+        return 2
+    cwd = pinned_cwd[0]
+
+    allow_wt = bool(getattr(args, "allow_evolver_worktree", False))
+    pinned_add_dirs: list[tuple[Path, tuple[Path, int, int]]] = []
+    if mode == "write":
+        bad = validate_write_path(raw_cwd, allow_evolver_worktree=allow_wt, expected_worktree=cwd if allow_wt else None)
+        if bad:
+            print(json.dumps({"ok": False, "status": "forbidden_path", "error": bad}, ensure_ascii=False))
+            return 2
+        for extra in getattr(args, "add_dir", None) or []:
+            raw_extra = Path(extra).expanduser()
+            bad = validate_write_path(
+                raw_extra,
+                allow_evolver_worktree=allow_wt,
+                expected_worktree=cwd if allow_wt else None,
+            )
+            if bad:
+                print(json.dumps({"ok": False, "status": "forbidden_path", "error": bad}, ensure_ascii=False))
+                return 2
+            try:
+                pinned_add_dirs.append((raw_extra, _pin_dir_identity(raw_extra)))
+            except (OSError, ValueError) as exc:
+                print(json.dumps({"ok": False, "status": "invalid_args", "error": str(exc)}, ensure_ascii=False))
+                return 2
+
+    # Validate output paths in ALL modes (including read-only review/ask) to prevent protected-path overwrite/symlink attacks.
+    out_dir_explicit: Path | None = None
+    if args.out_dir:
+        raw_out = Path(args.out_dir).expanduser()
+        bad = validate_write_path(raw_out, allow_evolver_worktree=False)
+        if bad:
+            print(json.dumps({"ok": False, "status": "forbidden_path", "error": bad}, ensure_ascii=False))
+            return 2
+        out_dir_explicit = raw_out.resolve()
+
+    raw_log_path: Path | None = None
+    if args.raw_log:
+        raw_log_candidate = Path(args.raw_log).expanduser()
+        bad = validate_write_path(raw_log_candidate, allow_evolver_worktree=False)
+        if bad:
+            print(json.dumps({"ok": False, "status": "forbidden_path", "error": bad}, ensure_ascii=False))
+            return 2
+        raw_log_path = raw_log_candidate.resolve()
+
+    try:
+        prompt = _read_prompt(args.prompt, args.brief)
+    except ValueError as exc:
+        print(json.dumps({"ok": False, "status": "invalid_args", "error": str(exc)}, ensure_ascii=False))
+        return 2
+
+    auth = _check_auth(codex_home, cfg)
+    if not auth["ready"]:
+        status = "config_error" if auth["auth_present"] else "not_logged_in"
+        print(json.dumps({"ok": False, "status": status, "error": auth["issue"], "auth": auth}, ensure_ascii=False))
+        return EX_TEMPFAIL
+
+    egress_ok, use_sg, egress_err = _check_egress_guard(cfg)
+    if not egress_ok:
+        print(json.dumps({"ok": False, "status": "guard_error", "error": egress_err}, ensure_ascii=False))
+        return EX_TEMPFAIL
+
+    with _state_lock(state):
+        cd = _reconcile_expired_cooldown_unlocked(state, time.time())
+    if cd:
+        print(json.dumps({"ok": False, "status": "cooldown", "error": cd.get("reason", "冷却中"), "cooldown": cd}, ensure_ascii=False))
+        return EX_TEMPFAIL
+
+    queue_deadline = time.monotonic() + max(0.0, args.lock_wait)
+    slot_fd, slot_idx, slot_err, slot_detail = _acquire_slot(state, cfg, queue_deadline)
+    if slot_fd is None:
+        detail = slot_detail or {"reason": slot_err}
+        print(json.dumps({"ok": False, "status": slot_err, "error": detail.get("reason", slot_err), "detail": detail}, ensure_ascii=False))
+        return EX_TEMPFAIL
+
+    model = (args.model or cfg["default_model"]).strip()
+    effort = (args.effort or cfg["default_effort"]).strip()
+    name = re.sub(r"[^A-Za-z0-9._-]+", "-", (args.name or mode)).strip("-")[:48] or mode
+    sandbox = "workspace-write" if mode == "write" else "read-only"
+    run_id = f"{datetime.now().strftime('%H%M%S')}-{name}-{secrets.token_hex(4)}"
+    reserved = False
+
+    try:
+        # Prepare exclusive per-run output directory BEFORE launch.lock so launch pacing covers actual Popen.
+        day = datetime.now().strftime("%Y%m%d")
+        if out_dir_explicit is not None:
+            if out_dir_explicit.exists() or out_dir_explicit.is_symlink():
+                print(json.dumps({"ok": False, "status": "forbidden_path", "error": f"--out-dir 必须是尚不存在的独占新目录: {out_dir_explicit}"}, ensure_ascii=False))
+                return 2
+            out_dir_explicit.parent.mkdir(parents=True, exist_ok=True)
+            out_dir = out_dir_explicit
+        else:
+            runs_day = state / "runs" / day
+            runs_day.mkdir(parents=True, exist_ok=True)
+            out_dir = runs_day / run_id
+        try:
+            out_dir.mkdir(mode=0o700, exist_ok=False)
+        except OSError as exc:
+            print(json.dumps({"ok": False, "status": "forbidden_path", "error": f"无法创建独占输出目录 {out_dir}: {exc}"}, ensure_ascii=False))
+            return 2
+
+        events_path = out_dir / "events.jsonl"
+        stderr_path = out_dir / "stderr.log"
+        last_path = out_dir / "last.md"
+
+        codex_bin = _find_codex_bin()
+        inner_cmd = [
+            codex_bin, "exec",
+            "-m", model,
+            "-s", sandbox,
+            "-c", 'approval_policy="never"',
+            "-c", f'model_reasoning_effort="{effort}"',
+            "--skip-git-repo-check",
+            "--json",
+            "-o", str(last_path),
+        ]
+        if cfg["provider_override"]:
+            inner_cmd += ["-c", f'model_provider="{cfg["provider_override"]}"']
+        if mode != "write":
+            inner_cmd.append("--ephemeral")
+        if getattr(args, "schema", None):
+            inner_cmd += ["--output-schema", str(Path(args.schema).expanduser().resolve())]
+        for _, pinned_extra in pinned_add_dirs:
+            inner_cmd += ["--add-dir", str(pinned_extra[0])]
+        inner_cmd.append("-")
+
+        cmd = ["sg", "codexnet", "-c", "exec " + shlex.join(inner_cmd)] if use_sg else inner_cmd
+        env = _build_env(codex_home, cfg)
+
+        proc = None
+        t0 = 0.0
+        with _launch_gate(state, cfg, run_id, queue_deadline, args.lock_wait, args.timeout) as (
+            ok_launch, gate_status, gate_info, mark_launched
+        ):
+            if not ok_launch:
+                shutil.rmtree(out_dir, ignore_errors=True)
+                print(json.dumps({
+                    "ok": False,
+                    "status": gate_status,
+                    "error": (gate_info or {}).get("reason", gate_status),
+                    "detail": gate_info,
+                }, ensure_ascii=False))
+                return EX_TEMPFAIL
+            reserved = True
+
+            # Re-verify directory identities right before Popen to prevent TOCTOU symlink swaps.
+            if not _verify_dir_identity(raw_cwd, pinned_cwd) or any(
+                not _verify_dir_identity(r, p) for r, p in pinned_add_dirs
+            ):
+                _release_inflight_and_record(state, cfg, run_id, None)
+                reserved = False
+                shutil.rmtree(out_dir, ignore_errors=True)
+                print(json.dumps({"ok": False, "status": "forbidden_path", "error": "排队期间工作目录或附加写目录发生变化"}, ensure_ascii=False))
+                return 2
+
+            with _open_excl_wb(events_path) as f_out, _open_excl_wb(stderr_path) as f_err:
+                t0 = time.monotonic()
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=str(cwd),
+                    env=env,
+                    stdin=subprocess.PIPE,
+                    stdout=f_out,
+                    stderr=f_err,
+                    start_new_session=True,
+                )
+            mark_launched()
+
+        rc, elapsed = _wait_subprocess(proc, prompt, args.timeout, t0)
+        parsed = _parse_events(events_path)
+        stderr_text = stderr_path.read_text(encoding="utf-8", errors="replace") if stderr_path.is_file() else ""
+        last_text = last_path.read_text(encoding="utf-8", errors="replace").strip() if last_path.is_file() else ""
+        final_text = last_text or parsed["final_message"]
+
+        data_payload = None
+        schema_err = ""
+        if rc == 0 and getattr(args, "schema", None):
+            data_payload = _extract_json_payload(final_text)
+            if not isinstance(data_payload, dict):
+                schema_err = "输出不符合 JSON Schema 对象格式"
+                rc = 1
+
+        if raw_log_path is not None:
+            try:
+                _safe_copy_raw_log(events_path, raw_log_path)
+            except (OSError, ValueError):
+                pass
+
+        if rc == 0:
+            rec = {
+                "ts": time.time(),
+                "name": name,
+                "mode": mode,
+                "model": model,
+                "effort": effort,
+                "ok": True,
+                "status": "ok",
+                "seconds": elapsed,
+                "slot": slot_idx,
+                "thread_id": parsed["thread_id"],
+                "usage": parsed["usage"],
+            }
+            _release_inflight_and_record(state, cfg, run_id, rec)
+            reserved = False
+            out = {
+                "ok": True,
+                "status": "ok",
+                "mode": mode,
+                "model": model,
+                "effort": effort,
+                "seconds": elapsed,
+                "slot": slot_idx,
+                "thread_id": parsed["thread_id"],
+                "usage": parsed["usage"],
+                "out_dir": str(out_dir),
+                "text": final_text,
+            }
+            if data_payload is not None:
+                out["data"] = data_payload
+            if args.json:
+                print(json.dumps(out, ensure_ascii=False))
+            else:
+                print(final_text)
+            return 0
+
+        category, cd_sec, reason = _classify_failure(rc, stderr_text, parsed["errors"], final_text, cfg)
+        if schema_err:
+            category, reason = "schema_error", schema_err
+        rec = {
+            "ts": time.time(),
+            "name": name,
+            "mode": mode,
+            "model": model,
+            "effort": effort,
+            "ok": False,
+            "status": category,
+            "seconds": elapsed,
+            "slot": slot_idx,
+            "thread_id": parsed["thread_id"],
+            "error": reason,
+        }
+        cooldown_info = _release_inflight_and_record(
+            state,
+            cfg,
+            run_id,
+            rec,
+            cooldown_args=(cd_sec, category, reason) if cd_sec > 0 else None,
+        )
+        reserved = False
+        err_out = {
+            "ok": False,
+            "status": category,
+            "mode": mode,
+            "model": model,
+            "seconds": elapsed,
+            "slot": slot_idx,
+            "out_dir": str(out_dir),
+            "error": reason,
+            "cooldown": cooldown_info,
+        }
+        print(json.dumps(err_out, ensure_ascii=False))
+        return EX_TEMPFAIL if category in ("rate_limit", "auth_or_challenge") else (124 if rc == 124 else 1)
+    finally:
+        if reserved:
+            _release_inflight_and_record(state, cfg, run_id, None)
+        _release_slot(slot_fd)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="fhy-center 本机 ChatGPT/Codex 订阅防封守卫底座")
+    sub = p.add_subparsers(dest="subcommand", required=True)
+
+    sp_status = sub.add_parser("status", help="查看并发槽位、5h/24h 用量、错峰与冷却状态")
+    sp_status.set_defaults(func=cmd_status)
+
+    sp_clear = sub.add_parser("clear-cooldown", help="手动解除全局熔断冷却并重置连续失败计数")
+    sp_clear.set_defaults(func=cmd_clear_cooldown)
+
+    def add_exec_flags(sp: argparse.ArgumentParser, *, writable: bool, default_timeout: int, default_json: bool) -> None:
+        sp.add_argument("-C", "--cwd", default=".", help="工作目录")
+        sp.add_argument("--name", default="", help="任务标签（用于审计与日志命名）")
+        sp.add_argument("--model", default="", help="覆盖默认模型（默认 gpt-6.3-astra）")
+        sp.add_argument("--effort", default="", help="推理强度（默认 high）")
+        sp.add_argument("--prompt", default=None, help="任务提示词（'-' 表示从 stdin 读取）")
+        sp.add_argument("--brief", default=None, help="从文件读取任务书")
+        sp.add_argument("--schema", default=None, help="JSON Schema 文件路径（强制结构化输出）")
+        sp.add_argument("--timeout", type=int, default=default_timeout, help="单次执行超时秒数")
+        sp.add_argument("--lock-wait", type=float, default=600.0, help="等待槽位/错峰的最大秒数")
+        sp.add_argument("--out-dir", default=None, help="自定义日志产物目录")
+        sp.add_argument("--raw-log", default=None, help="额外拷贝原始事件流 JSONL 到指定路径")
+        sp.add_argument("--json", dest="json", action="store_true", default=default_json, help="输出结构化 JSON 信封")
+        sp.add_argument("--text", dest="json", action="store_false", help="仅输出纯文本最终回复")
+        if writable:
+            sp.add_argument("--add-dir", action="append", default=[], help="额外允许写入目录")
+            sp.add_argument("--allow-evolver-worktree", action="store_true", help="仅允许 evolver 写入 core-repo/worktrees/<branch>")
+
+    sp_write = sub.add_parser("write", help="受沙箱与护栏保护的编码/修改模式")
+    add_exec_flags(sp_write, writable=True, default_timeout=1800, default_json=True)
+    sp_write.set_defaults(func=lambda a: cmd_execute("write", a))
+
+    sp_review = sub.add_parser("review", help="严格只读独立复核模式")
+    add_exec_flags(sp_review, writable=False, default_timeout=900, default_json=True)
+    sp_review.set_defaults(func=lambda a: cmd_execute("review", a))
+
+    sp_ask = sub.add_parser("ask", help="严格只读诊断/咨询模式")
+    add_exec_flags(sp_ask, writable=False, default_timeout=900, default_json=True)
+    sp_ask.set_defaults(func=lambda a: cmd_execute("ask", a))
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw = list(sys.argv[1:] if argv is None else argv)
+    if raw == ["--status"]:
+        raw = ["status"]
+    parser = build_parser()
+    args = parser.parse_args(raw)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

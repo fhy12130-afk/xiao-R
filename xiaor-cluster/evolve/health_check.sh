@@ -213,7 +213,21 @@ if active:
         rm.update_observe(home, {"checks": int(obs.get("checks", 0)) + 1,
                                  "last_check_at": int(now), "consecutive_ping_fails": streak}, **expected)
         if not failures and not awaiting_heartbeat and ping_ok and not args.force and not args.no_rollback and now >= obs["deadline_at"]:
-            rm.promote(home, **expected)
+            promoted = rm.promote(home, **expected)
+            sync_bin = Path(os.environ.get("XIAOR_GITHUB_SYNC_BIN") or (Path.home() / "opt/bin/xiaor-github-sync"))
+            if (isinstance(promoted, dict) and promoted.get("auto_evolved")
+                    and os.environ.get("XIAOR_DISABLE_GITHUB_SYNC") != "1"
+                    and sync_bin.is_file() and os.access(sync_bin, os.X_OK)):
+                try:
+                    subprocess.Popen(
+                        [str(sync_bin), "--home", str(home), "--quiet"],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+                except OSError:
+                    pass
             report("promoted", sha=obs["sha"])
             sys.exit(0)
 if failures:

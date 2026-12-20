@@ -1,0 +1,407 @@
+#!/usr/bin/env python3
+"""xiaor-github-sync：将小r 自主迭代晋升后的通用代码与报告脱敏同步到公开 GitHub 仓库。
+
+设计原则：
+  1. 只处理 `router/evolve/public_queue/*.json` 中 `status == "pending"` 且 `auto_evolved == True` 的晋升记录。
+  2. 严格公开文件白名单：仅同步 `*.py`、`tests/__init__.py`、`tests/test_*.py`，绝不同步
+     `persona.md`、`xiaor.yaml`、`state/`、`longterm/`、`person/`、`secrets/`、`.env` 等任何私有数据。
+  3. 推送前强制密钥与隐私正则扫描：命中私钥、API Key、Bearer、本机用户路径或私密邮箱即刻拦截并标 `blocked_privacy`。
+  4. 自动标注「小r 自主迭代」：
+     - Git Author：`Xiao-R Auto-Evolve <xiaor-auto-evolve@users.noreply.github.com>`
+     - Commit 标题：`feat(xiaor-auto-evolve): [小r自主迭代] <title> (<proposal_id>)`
+     - Commit 正文与仓库内 `xiaor-cluster/evolve/auto-reports/YYYY-MM-DD-<proposal_id>.md` 均显式标注由小r 自主迭代完成并自动提交。
+  5. 推送通道（零 GitHub 个人密钥落盘中枢服务器）：
+     - 若设置 `XIAOR_PUBLIC_GIT_DIR`（本地克隆或单测模式），在隔离临时 worktree 中提交并推送；
+     - 默认通过免密 SSH 连接 `XIAOR_MAC_HOST`（默认 `fhy-mac`），在 Mac 端从 `origin/main` 建隔离临时 worktree 提交并推送，
+       绝不碰主人正在开发的主工作树；Mac 离线时条目留在队列，由定时任务自动补推。
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+from datetime import datetime, timezone
+import fcntl
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ALLOWED_PUBLIC_RE = re.compile(
+    r"^(?:[A-Za-z0-9_][A-Za-z0-9_.-]*\.py|tests/(?:__init__|test_[A-Za-z0-9_]+)\.py)\Z"
+)
+FORBIDDEN_NAMES = frozenset({
+    "persona.md", "xiaor.yaml", ".env", ".release_meta.json",
+})
+PRIVACY_SECRET_RE = re.compile(
+    r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----|"
+    r"(?i:\b(?:bearer|basic)\s+[a-z0-9+/=_.-]{12,})|"
+    r"\b(?:sk-(?:ant-)?[a-zA-Z0-9_-]{16,}|gh[pousr]_[a-zA-Z0-9_]{20,}|"
+    r"github_pat_[a-zA-Z0-9_]{30,}|(?:AKIA|ASIA)[A-Z0-9]{16}|"
+    r"xox[baprs]-[a-zA-Z0-9-]{20,}|AIza[a-zA-Z0-9_-]{35})\b|"
+    r"""(?i:(?:api[_-]?key|secret|password|access[_-]?token|refresh[_-]?token)['"]?\s*[:=]\s*['"][\w/+=.-]{12,}['"])|"""
+    r"/Users/[A-Za-z0-9._-]+/|/home/fhy/"
+)
+
+BOT_NAME = "Xiao-R Auto-Evolve"
+BOT_EMAIL = "xiaor-auto-evolve@users.noreply.github.com"
+
+
+def _default_home() -> Path:
+    raw = os.environ.get("XIAOR_HOME") or os.environ.get("AGENTS")
+    if raw:
+        return Path(raw).expanduser().resolve()
+    if Path("/data/agents/router/evolve").is_dir():
+        return Path("/data/agents")
+    return Path("~/.xiaor").expanduser().resolve()
+
+
+def _atomic_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    tmp = Path(tmp_name)
+    try:
+        os.chmod(tmp, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def is_public_whitelisted(rel_path: str) -> bool:
+    if not isinstance(rel_path, str) or not rel_path or "\\" in rel_path:
+        return False
+    parts = PurePosixPath(rel_path).parts
+    if not parts or any(p in ("", ".", "..", ".git", "state", "secrets", "longterm", "person") for p in parts):
+        return False
+    if parts[-1] in FORBIDDEN_NAMES:
+        return False
+    return bool(ALLOWED_PUBLIC_RE.fullmatch(rel_path))
+
+
+def scan_privacy_or_secret(text: str) -> str | None:
+    m = PRIVACY_SECRET_RE.search(text)
+    if not m:
+        return None
+    snippet = m.group(0)
+    return f"matched pattern ({snippet[:12]}...)"
+
+
+def build_public_report(item: dict, exported_files: list[str]) -> tuple[str, str, str]:
+    """Return (report_rel_path, report_markdown, commit_message)."""
+    pid = str(item.get("proposal_id") or item.get("sha") or "unknown")
+    title = " ".join(str(item.get("proposal_title") or pid).split())[:80]
+    day = str(item.get("day") or datetime.now(timezone.utc).date().isoformat())
+    sha = str(item.get("sha") or "")
+    engines = item.get("reviewed_engines") or []
+    tested_on = str(item.get("tested_on") or "center")
+    safe_pid = re.sub(r"[^A-Za-z0-9._-]+", "-", pid).strip("-") or "evolve"
+    report_rel = f"xiaor-cluster/evolve/auto-reports/{day}-{safe_pid}.md"
+
+    report_md = "\n".join([
+        f"# 【小r自主迭代】{title}",
+        "",
+        "> 🤖 **自主迭代声明**：本次代码改动、测试验证与自动提交报告均由 **小r（Xiao-R）自迭代闭环** 自主完成并自动提交至 GitHub，非人工手写代码。",
+        "",
+        f"- **迭代来源**：小r 自主迭代（`auto_evolved: true`）",
+        f"- **日期**：{day}",
+        f"- **提案 ID**：`{pid}`",
+        f"- **发布版本 SHA**：`{sha}`",
+        f"- **同步文件**：{', '.join(f'`{f}`' for f in exported_files)}",
+        f"- **独立复核引擎**：{', '.join(engines) if engines else '人工核准'}",
+        f"- **沙箱验证**：通过隔离回归与新增单测（host=`{tested_on}`）",
+        "- **生产观测**：已通过观测并晋升为稳定基线（`lkg`）",
+        "",
+    ])
+
+    commit_subject = f"feat(xiaor-auto-evolve): [小r自主迭代] {title} ({pid})"
+    commit_body = "\n".join([
+        commit_subject,
+        "",
+        "【小r自主迭代报告】",
+        "本次提交由小r（Xiao-R）自迭代闭环自主完成、经独立多模型复核与沙箱测试通过后自动提交。",
+        f"- 提案 ID: {pid}",
+        f"- 发布 SHA: {sha}",
+        f"- 涉及模块: {', '.join(exported_files)}",
+        f"- 独立复核: {', '.join(engines) if engines else 'owner-approved'}",
+        f"- 报告存档: {report_rel}",
+        "",
+        "Auto-Evolved-By: Xiao-R (小r自主迭代)",
+    ])
+    return report_rel, report_md, commit_body
+
+
+def collect_bundle(home: Path, item: dict) -> tuple[dict[str, str], str, str]:
+    """Read whitelisted files from release snapshot and validate privacy/secrets."""
+    sha = str(item.get("sha") or "").strip()
+    if not sha or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{1,63}", sha):
+        raise ValueError(f"invalid release sha: {sha!r}")
+    release_dir = home / "router/releases" / sha
+    if release_dir.is_symlink() or not release_dir.is_dir():
+        raise ValueError(f"release directory missing: {release_dir}")
+
+    modules = [m for m in (item.get("modules") or []) if is_public_whitelisted(m)]
+    if not modules:
+        raise ValueError("no public-whitelisted files to sync")
+
+    files_map: dict[str, str] = {}
+    for rel in sorted(set(modules)):
+        src = release_dir / rel
+        if src.is_symlink() or not src.is_file():
+            raise ValueError(f"whitelisted module missing or symlink: {rel}")
+        text = src.read_text(encoding="utf-8")
+        hit = scan_privacy_or_secret(text)
+        if hit:
+            raise PermissionError(f"privacy/secret blocked in {rel}: {hit}")
+        files_map[f"xiaor-cluster/router-core/{rel}"] = text
+
+    report_rel, report_md, commit_msg = build_public_report(item, sorted(set(modules)))
+    for label, blob in (("report", report_md), ("commit_msg", commit_msg)):
+        hit = scan_privacy_or_secret(blob)
+        if hit:
+            raise PermissionError(f"privacy/secret blocked in {label}: {hit}")
+    files_map[report_rel] = report_md
+    return files_map, report_rel, commit_msg
+
+
+def _apply_and_push_local_repo(repo_dir: Path, payload: dict) -> dict:
+    """Apply files in an isolated temporary git worktree off origin/main and push."""
+    branch = str(payload.get("branch") or "main")
+    remote = str(payload.get("remote") or "origin")
+    dry_run = bool(payload.get("dry_run"))
+    files_map: dict[str, str] = payload["files"]
+    commit_msg: str = payload["commit_msg"]
+
+    def git(*args, cwd=repo_dir, env=None, check=True):
+        return subprocess.run(
+            ["git", "-C", str(cwd), *args],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=120,
+            check=check,
+        )
+
+    git("fetch", remote, branch)
+    base_ref = f"{remote}/{branch}"
+    with tempfile.TemporaryDirectory(prefix="xiaor-public-sync-") as tmp:
+        wt = Path(tmp) / "wt"
+        git("worktree", "add", "--detach", str(wt), base_ref)
+        try:
+            for rel, content in files_map.items():
+                dest = (wt / rel).resolve()
+                if not dest.is_relative_to(wt.resolve()):
+                    raise ValueError(f"unsafe target path: {rel}")
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_text(content, encoding="utf-8")
+            git("add", "--", *sorted(files_map.keys()), cwd=wt)
+            st = git("diff", "--cached", "--name-only", cwd=wt).stdout.strip()
+            if not st:
+                return {"ok": True, "noop": True, "commit": ""}
+            env = {
+                **os.environ,
+                "GIT_AUTHOR_NAME": BOT_NAME,
+                "GIT_AUTHOR_EMAIL": BOT_EMAIL,
+                "GIT_COMMITTER_NAME": BOT_NAME,
+                "GIT_COMMITTER_EMAIL": BOT_EMAIL,
+            }
+            git("commit", "-m", commit_msg, cwd=wt, env=env)
+            new_sha = git("rev-parse", "HEAD", cwd=wt).stdout.strip()
+            if not dry_run:
+                git("push", remote, f"HEAD:refs/heads/{branch}", cwd=wt)
+                # Fast-forward main worktree only if clean and currently on target branch.
+                cur_branch = git("rev-parse", "--abbrev-ref", "HEAD", check=False).stdout.strip()
+                dirty = git("status", "--porcelain", check=False).stdout.strip()
+                if cur_branch == branch and not dirty:
+                    git("pull", "--ff-only", remote, branch, check=False)
+            return {"ok": True, "noop": False, "commit": new_sha, "dry_run": dry_run}
+        finally:
+            git("worktree", "remove", "--force", str(wt), check=False)
+
+
+REMOTE_APPLY_SCRIPT = r"""
+import base64, json, os, subprocess, sys, tempfile
+from pathlib import Path
+
+payload = json.loads(base64.b64decode(sys.stdin.read()).decode("utf-8"))
+repo_dir = Path(payload["repo_dir"]).expanduser().resolve()
+branch = payload.get("branch") or "main"
+remote = payload.get("remote") or "origin"
+dry_run = bool(payload.get("dry_run"))
+files_map = payload["files"]
+commit_msg = payload["commit_msg"]
+bot_name = payload["bot_name"]
+bot_email = payload["bot_email"]
+
+def git(*args, cwd=repo_dir, env=None, check=True):
+    p = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, env=env, timeout=120)
+    if check and p.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)} failed: {(p.stderr or p.stdout).strip()[:300]}")
+    return p
+
+git("fetch", remote, branch)
+with tempfile.TemporaryDirectory(prefix="xiaor-public-sync-") as tmp:
+    wt = Path(tmp) / "wt"
+    git("worktree", "add", "--detach", str(wt), f"{remote}/{branch}")
+    try:
+        for rel, content in files_map.items():
+            dest = (wt / rel).resolve()
+            if not dest.is_relative_to(wt.resolve()):
+                raise ValueError(f"unsafe path: {rel}")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(content, encoding="utf-8")
+        git("add", "--", *sorted(files_map.keys()), cwd=wt)
+        if not git("diff", "--cached", "--name-only", cwd=wt).stdout.strip():
+            print(json.dumps({"ok": True, "noop": True, "commit": ""}))
+            sys.exit(0)
+        env = {**os.environ, "GIT_AUTHOR_NAME": bot_name, "GIT_AUTHOR_EMAIL": bot_email,
+               "GIT_COMMITTER_NAME": bot_name, "GIT_COMMITTER_EMAIL": bot_email}
+        git("commit", "-m", commit_msg, cwd=wt, env=env)
+        new_sha = git("rev-parse", "HEAD", cwd=wt).stdout.strip()
+        if not dry_run:
+            git("push", remote, f"HEAD:refs/heads/{branch}", cwd=wt)
+            cur_branch = git("rev-parse", "--abbrev-ref", "HEAD", check=False).stdout.strip()
+            dirty = git("status", "--porcelain", check=False).stdout.strip()
+            if cur_branch == branch and not dirty:
+                git("pull", "--ff-only", remote, branch, check=False)
+        print(json.dumps({"ok": True, "noop": False, "commit": new_sha, "dry_run": dry_run}))
+    finally:
+        git("worktree", "remove", "--force", str(wt), check=False)
+"""
+
+
+def _push_via_mac(mac_host: str, mac_repo: str, payload: dict) -> dict:
+    ssh_base = ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", mac_host]
+    probe = subprocess.run([*ssh_base, "true"], capture_output=True, text=True, timeout=12)
+    if probe.returncode != 0:
+        return {"ok": False, "deferred": True, "reason": f"{mac_host} offline"}
+    wire = base64.b64encode(json.dumps({
+        **payload,
+        "repo_dir": mac_repo,
+        "bot_name": BOT_NAME,
+        "bot_email": BOT_EMAIL,
+    }, ensure_ascii=False).encode("utf-8")).decode("ascii")
+    proc = subprocess.run(
+        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", mac_host,
+         f"python3 -c {shlex.quote(REMOTE_APPLY_SCRIPT)}"],
+        input=wire,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    if proc.returncode != 0:
+        return {"ok": False, "deferred": False, "reason": (proc.stderr or proc.stdout).strip()[:300]}
+    lines = [ln for ln in proc.stdout.strip().splitlines() if ln.strip()]
+    return json.loads(lines[-1]) if lines else {"ok": False, "reason": "empty remote output"}
+
+
+def sync_queue(home: Path, *, dry_run: bool = False) -> dict:
+    queue_dir = home / "router/evolve/public_queue"
+    if not queue_dir.is_dir():
+        return {"ok": True, "processed": []}
+    lock_fd = os.open(queue_dir / ".sync.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        local_git = os.environ.get("XIAOR_PUBLIC_GIT_DIR", "").strip()
+        mac_host = os.environ.get("XIAOR_MAC_HOST", "fhy-mac").strip()
+        mac_repo = os.environ.get(
+            "XIAOR_MAC_PUBLIC_REPO",
+            "~/Documents/GitHub/ai-background-secretary",
+        ).strip()
+        branch = os.environ.get("XIAOR_PUBLIC_GIT_BRANCH", "main").strip() or "main"
+        remote = os.environ.get("XIAOR_PUBLIC_GIT_REMOTE", "origin").strip() or "origin"
+
+        results = []
+        for qpath in sorted(queue_dir.glob("*.json")):
+            if qpath.is_symlink():
+                continue
+            try:
+                item = json.loads(qpath.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(item, dict) or item.get("status") != "pending" or item.get("auto_evolved") is not True:
+                continue
+            try:
+                files_map, report_rel, commit_msg = collect_bundle(home, item)
+            except PermissionError as exc:
+                item.update(status="blocked_privacy", error=str(exc), updated_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+                if not dry_run:
+                    _atomic_json(qpath, item)
+                results.append({"sha": item.get("sha"), "status": "blocked_privacy", "reason": str(exc)})
+                continue
+            except ValueError as exc:
+                item.update(status="skipped", error=str(exc), updated_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+                if not dry_run:
+                    _atomic_json(qpath, item)
+                results.append({"sha": item.get("sha"), "status": "skipped", "reason": str(exc)})
+                continue
+
+            payload = {
+                "files": files_map,
+                "commit_msg": commit_msg,
+                "branch": branch,
+                "remote": remote,
+                "dry_run": dry_run,
+            }
+            if local_git:
+                try:
+                    res = _apply_and_push_local_repo(Path(local_git).expanduser().resolve(), payload)
+                except Exception as exc:
+                    res = {"ok": False, "reason": str(exc)[:300]}
+            else:
+                res = _push_via_mac(mac_host, mac_repo, payload)
+
+            if res.get("ok"):
+                if not dry_run:
+                    item.update(
+                        status="pushed",
+                        github_commit=res.get("commit", ""),
+                        report_rel=report_rel,
+                        pushed_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    )
+                    _atomic_json(qpath, item)
+                results.append({
+                    "sha": item.get("sha"),
+                    "status": "dry_run_ok" if dry_run else "pushed",
+                    "commit": res.get("commit", ""),
+                    "report": report_rel,
+                })
+            elif res.get("deferred"):
+                results.append({"sha": item.get("sha"), "status": "deferred", "reason": res.get("reason", "")})
+                break
+            else:
+                item.update(last_error=res.get("reason", ""), updated_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+                if not dry_run:
+                    _atomic_json(qpath, item)
+                results.append({"sha": item.get("sha"), "status": "error", "reason": res.get("reason", "")})
+        return {"ok": True, "processed": results}
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description="将小r 自主迭代晋升版本脱敏自动同步至公开 GitHub 仓库")
+    p.add_argument("--home", default="", help="XIAOR_HOME 路径")
+    p.add_argument("--dry-run", action="store_true", help="仅验证脱敏与本地模拟提交，不执行 push")
+    p.add_argument("--quiet", action="store_true", help="无待同步任务时静默退出")
+    args = p.parse_args(argv)
+    home = Path(args.home).expanduser().resolve() if args.home else _default_home()
+    out = sync_queue(home, dry_run=args.dry_run)
+    if not (args.quiet and not out["processed"]):
+        print(json.dumps(out, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -12,7 +12,13 @@
     "max_new_errors": 5
   },
   "circuit_breaker": {"window_days": 7, "max_rollbacks_per_module": 2},
-  "review": {"primary_engine": "gemini-agy", "blind_engine": "claude-agy-or-api", "agy_claude_min_remaining_fraction": 0.30},
+  "review": {
+    "primary_engine": "gemini-agy",
+    "blind_engine": "claude-agy-or-api",
+    "agy_claude_min_remaining_fraction": 0.30,
+    "max_review_rounds": 3,
+    "skill_codex_review": true
+  },
   "stages_allowed_modules": {
     "P0": [],
     "P1": [],
