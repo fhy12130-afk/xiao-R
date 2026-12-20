@@ -172,17 +172,44 @@ def update_flag(home, key, val, reason=""):
     return flags
 
 
+def _append_failures(path, rows):
+    """Caller holds the evolve lock."""
+    with path.open("a", encoding="utf-8") as stream:
+        if os.fstat(stream.fileno()).st_nlink != 1:
+            raise ValueError("拒绝追加到硬链文件")
+        for row in rows:
+            stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
 def record_failure(home, source, summary, detail=""):
     now = _now()
     row = {"ts": now.timestamp(), "iso": now.isoformat(), "source": source,
            "summary": summary, "detail": detail}
     with _lock(home):
-        path = _data(home, "evolve", "failures.jsonl")
-        with path.open("a", encoding="utf-8") as stream:
-            if os.fstat(stream.fileno()).st_nlink != 1:
-                raise ValueError("拒绝追加到硬链文件")
-            stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+        _append_failures(_data(home, "evolve", "failures.jsonl"), [row])
     return row
+
+
+def record_daily_failures(home, source, findings):
+    """Log each finding once per rolling day, even across overlapping patrols."""
+    pending = {item["fingerprint"]: item for item in findings}
+    if not pending:
+        return
+    with _lock(home):
+        path = _data(home, "evolve", "failures.jsonl")
+        now = _now()
+        cutoff = now.timestamp() - 86400
+        for row in _rows(path):
+            key = row.get("fingerprint")
+            if (row.get("source") == source and isinstance(key, str)
+                    and isinstance(row.get("ts"), (int, float)) and row["ts"] > cutoff):
+                pending.pop(key, None)
+        if pending:
+            _append_failures(path, (
+                {"ts": now.timestamp(), "iso": now.isoformat(), "source": source,
+                 "fingerprint": key, "summary": item["summary"], "detail": item["detail"]}
+                for key, item in pending.items()
+            ))
 
 
 def _document(meta, title, sections):

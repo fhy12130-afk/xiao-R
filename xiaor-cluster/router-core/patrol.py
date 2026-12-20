@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+from contextlib import closing
 import datetime
 import fcntl
 import functools
@@ -38,6 +39,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 from pathlib import Path
 
 CORE_DIR = Path(__file__).resolve().parent
@@ -1046,6 +1048,136 @@ def _find_failed_selftasks(cfg: dict) -> list[dict]:
     return out
 
 
+_WARNING = re.compile(
+    r"告警|预警|警报|告急|不足|偏低|过低|低余额|余额低|余额仅|余额只剩|欠费|低于|超限|过高|异常|故障|失败|离线|宕机|超时|积压|即将到期"
+    r"|\b(?:alert|warning|low balance|offline|failed)\b|^(?:disk|service|backup|stalled_job):"
+)
+_COMPLETED = re.compile(
+    r"(?:已(?:经)?|刚)(?:处理|完成|解决|修复|恢复|结清|结案|消账|充值|充了|充过|到账|缴费|付款|续费|搞定)"
+    r"|(?:处理|充值|续费|修复|解决|搞定|充)(?:完毕|完成|完了|好了|过了|了)|\b(?:resolved|fixed|done)\b"
+)
+_UNSETTLED = re.compile(r"未|没|尚待|待处理|还需|计划|准备|需要|如果|是否|[?吗]|失败|处理中|not |pending")
+
+
+def _normalize_notice(text: str) -> str:
+    text = unicodedata.normalize("NFKC", text).casefold()
+    text = re.sub(r"\s+", " ", text).strip(" *•⚠\ufe0f🔴!。")
+    text = re.sub(r"^(?:主人|老大)[, ]*", "", text)
+    # Drop a delivery clock, never the measured values or object identifiers.
+    text = re.sub(r"^[【\[]?(?:\d{4}-\d\d-\d\d[ t])?\d{1,2}:\d\d(?::\d\d)?[】\]]?\s*", "", text)
+    text = re.sub(r" *([,:]) *", r"\1", text)
+    text = re.sub(r"(?<=[\u3400-\u9fff]) | (?=[\u3400-\u9fff])", "", text)
+    return re.sub(r"^(?:- *)?(?:【?外部巡检】?[:, ]*)?", "", text).strip()
+
+
+def _warning_line(raw: str) -> str:
+    line = _normalize_notice(raw)
+    if not _WARNING.search(line) or _WARNING.fullmatch(line) or _COMPLETED.search(line):
+        return ""
+    if re.search(r"无异常|无告警|无预警|告警解除|误报|正常运行|(?:告警|异常|失败)[: ]?0(?:条|次|$)", line):
+        return ""
+    # Ignore headings shared by otherwise unrelated multi-line reports.
+    if re.fullmatch(r"[【\[]?(?:巡检|低余额|余额不足)?(?:告警|预警|警报|alert|warning)[】\]]?:?", line):
+        return ""
+    # Normalize equivalent low-balance wording only when followed by a reading.
+    return re.sub(r"余额(?:仅剩|只剩|不足|偏低|过低|告急)[:,]?(?:仅剩|剩余)?(?=[¥$+\-\d])", "余额不足:", line)
+
+
+def _warning_topic(text: str) -> tuple[str, str] | None:
+    """Match the object and problem together. Bare numbers or a generic status don't identify either."""
+    text = re.sub(r"^(?:【?(?:巡检|告警|预警)】?[:, ]*)+", "", text)
+    text = re.sub(r"^【?(?:低余额|余额不足|余额)(?:告警|预警)[】:] *", "", text)
+    for kind, pattern in (
+        ("离线", r"离线|宕机|offline"),
+        ("失败", r"失败|failed"),
+        ("超时", r"超时"),
+        ("余额", r"低余额|余额|充值|欠费|low balance"),
+        ("到期", r"即将到期|到期|续费"),
+        ("磁盘", r"磁盘|disk:"),
+        ("异常", r"异常|故障"),
+        ("告警", r"告警|预警|警报"),
+    ):
+        match = re.search(pattern, text)
+        if match:
+            target = text[:match.start()].strip(" :,【】").removesuffix("的")
+            if kind == "磁盘":
+                mount = re.split(r"[:, (]|使用率|占用|空间|不足|预警|告警", text[match.end():].strip(": "))[0]
+                target = f"{target}:{mount}".strip(":")
+            if target and re.search(r"[a-z\u3400-\u9fff/]", target):
+                return kind, target
+            return None
+    return None
+
+
+def _confirmed_topics(cfg: dict, until: float) -> dict:
+    from alwayson import parse_ts_epoch
+
+    path = xc.resolve_state_dir(cfg, CORE_DIR) / "router.sqlite"
+    if not path.is_file():
+        return {}
+    tz = xc.get_tz(cfg)
+    latest = {}
+    try:
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as conn:
+            for fid, subject, quote, recorded in conn.execute(
+                "SELECT id, subject, quote, recorded FROM confirmed_facts"
+            ):
+                if not isinstance(subject, str) or not isinstance(quote, str):
+                    continue
+                stamp = parse_ts_epoch(recorded, tz=tz)
+                if stamp is None or stamp > until:
+                    continue
+                subject = _normalize_notice(subject)
+                quote = _normalize_notice(quote)
+                topic = _warning_topic(subject)
+                if not topic and subject and re.search(r"充值|充了|充过|充好了", quote):
+                    topic = ("余额", subject)
+                if topic and (stamp, fid) > latest.get(topic, (0, 0))[:2]:
+                    done = bool(_COMPLETED.search(quote) and not _UNSETTLED.search(quote))
+                    latest[topic] = (stamp, fid, done)
+    except (sqlite3.Error, OSError):
+        return {}
+    return latest
+
+
+def _check_proactive_alerts(cfg: dict) -> list[dict]:
+    from memory_index import redact
+    from session_history import proactive_wechat
+
+    now = time.time()
+    deliveries = collections.defaultdict(list)
+    for stamp, content in proactive_wechat(cfg, now - 86400, now):
+        # A digest can repeat a headline in its body. Count deliveries, not mentions.
+        for line in dict.fromkeys(_warning_line(s) for s in content.splitlines()):
+            if line and not re.search(r"[\ud800-\udfff]", line):
+                deliveries[line].append(stamp)
+    if not deliveries:
+        return []
+
+    facts = _confirmed_topics(cfg, now)
+    findings = []
+    for line, stamps in deliveries.items():
+        latest = max(stamps)
+        label = redact(line)[:96]
+        evidence = f"session_history proactive count={len(stamps)} first={min(stamps)} last={latest}"
+        if len(stamps) >= 2:
+            findings.append({
+                "fingerprint": hashlib.sha256(f"repeat|{line}".encode()).hexdigest(),
+                "summary": f"疑似脏数据源：24h 重复推送 {len(stamps)} 次 · {label}",
+                "detail": evidence,
+            })
+        fact = facts.get(_warning_topic(line))
+        if fact:
+            recorded, fid, done = fact
+            if done and latest - recorded >= ALERT_DEDUPE_SECONDS:
+                findings.append({
+                    "fingerprint": hashlib.sha256(f"conflict|{fid}|{line}".encode()).hexdigest(),
+                    "summary": f"疑似误报：confirmed_facts F{fid} 已处理，冷却后复发 · {label}",
+                    "detail": f"{evidence} recorded={recorded}",
+                })
+    return findings
+
+
 def _run_zero_token_checks(cfg: dict) -> dict:
     live_jobs = _active_job_targets(cfg)
     deadlocks = _find_deadlocks(cfg, live_jobs)
@@ -1122,6 +1254,12 @@ def _run_zero_token_checks(cfg: dict) -> dict:
     if wechat_fail:
         info_notes.append(f"wechat_push_failed:{wechat_fail['batch_id'][:8]}@{wechat_fail['failed_at']}({wechat_fail['detail']})")
 
+    try:
+        push_findings = _check_proactive_alerts(cfg)
+    except (OSError, ValueError, sqlite3.Error, RuntimeError) as exc:
+        print(f"[patrol] 主动推送自检失败：{exc}", file=sys.stderr)
+        push_findings = []
+
     return {
         "live_jobs_count": len(live_jobs),
         "deadlocks": deadlocks,
@@ -1143,6 +1281,7 @@ def _run_zero_token_checks(cfg: dict) -> dict:
         "high_issues": high_issues,
         "decision_issues": decision_issues,
         "info_notes": info_notes,
+        "push_findings": push_findings,
     }
 
 
@@ -1450,7 +1589,17 @@ def run_patrol(cfg: dict, *, dry: bool = False, if_due: bool = False, force: boo
             return 0
 
     checks = _run_zero_token_checks(cfg)
+    # Diagnostic evidence stays out of live alert signatures, verification and push text.
+    findings = checks.get("push_findings", [])
+    finding_note = " | " + "；".join(item["summary"] for item in findings[:3]) if findings else ""
+    if len(findings) > 3:
+        finding_note += f"（共 {len(findings)} 条线索）"
     if not dry:
+        if findings:
+            try:
+                evolve_client.record_daily_failures(xc.xiaor_home(), "patrol-proactive", findings)
+            except (ValueError, OSError, RuntimeError) as exc:
+                print(f"[patrol] 记录主动推送线索失败：{exc}", file=sys.stderr)
         for issue in checks["service_alerts"]:
             try:
                 evolve_client.record_failure(xc.xiaor_home(), "patrol", f"服务异常 {issue['service']}", issue["state"])
@@ -1476,12 +1625,18 @@ def run_patrol(cfg: dict, *, dry: bool = False, if_due: bool = False, force: boo
         f"磁盘告警 {len(checks['disk_alerts'])}",
         f"微信推送 {'异常' if checks['wechat_fail'] else '正常'}",
     ]
-    compact_summary = " · ".join(summary_parts)
+    health_summary = " · ".join(summary_parts)
+    compact_summary = health_summary + finding_note
 
-    # Tier 1: Clean (or only WeChat push failure note which must NOT loop-send WeChat)
+    # Tier 1: Clean or diagnostic only. Never loop-send a push about a push.
     if not high_issues and not decision_issues and not healed:
-        level = "warn" if info_notes else "info"
-        title = "0-token 守护巡检 · 正常" if not info_notes else "0-token 守护巡检 · 微信主动推送异常（待主人发一句激活）"
+        level = "warn" if info_notes or findings else "info"
+        if info_notes:
+            title = "0-token 守护巡检 · 微信主动推送异常（待主人发一句激活）"
+        elif findings:
+            title = "0-token 守护巡检 · 主动推送待核查"
+        else:
+            title = "0-token 守护巡检 · 正常"
         if not dry:
             state["last_patrol_ts"] = now_ts
             _save_state(cfg, state, merge_keys=("last_patrol_ts",))
@@ -1489,7 +1644,7 @@ def run_patrol(cfg: dict, *, dry: bool = False, if_due: bool = False, force: boo
             if info_notes:
                 _append_board(cfg, "patrol", f"{title}：{'; '.join(info_notes)}")
         res_obj = {
-            "ok": True, "enabled": True, "dry_run": dry, "tier": "clean" if not info_notes else "warn_no_push",
+            "ok": True, "enabled": True, "dry_run": dry, "tier": "clean" if level == "info" else "warn_no_push",
             "tokens_used": 0, "summary": compact_summary, "checks": checks, "wechat_sent": False,
         }
         if as_json:
@@ -1504,12 +1659,13 @@ def run_patrol(cfg: dict, *, dry: bool = False, if_due: bool = False, force: boo
     # Tier 2: Auto-heal only (silent!)
     if healed and not high_issues and not decision_issues:
         title = f"0-token 守护巡检 · 静默自愈 {len(healed)} 项"
-        detail = f"已静默清理真死锁：{', '.join(healed)} | {compact_summary}"
+        heal_summary = f"已静默清理真死锁：{', '.join(healed)} | {health_summary}"
+        detail = heal_summary + finding_note
         if not dry:
             state["last_patrol_ts"] = now_ts
             _save_state(cfg, state, merge_keys=("last_patrol_ts",))
             _append_history(cfg, "patrol", "info", title, detail)
-            _append_board(cfg, "patrol-heal", detail)
+            _append_board(cfg, "patrol-heal", heal_summary)
         res_obj = {
             "ok": True, "enabled": True, "dry_run": dry, "tier": "auto_heal_silent",
             "tokens_used": 0, "healed": healed, "summary": detail, "wechat_sent": False,
@@ -1556,7 +1712,7 @@ def run_patrol(cfg: dict, *, dry: bool = False, if_due: bool = False, force: boo
                     pushed = _push_via_alwayson(cfg, wtxt, urgent=bool(remediation.get("urgent")))
                 except Exception as exc:
                     pushed = f"error:{exc}"
-            _append_history(cfg, "patrol", "info", "自主自维护已恢复", f"{board_line} | push={pushed or 'silent'}")
+            _append_history(cfg, "patrol", "info", "自主自维护已恢复", f"{board_line} | push={pushed or 'silent'}{finding_note}")
             _append_board(cfg, "patrol-selfheal", board_line)
 
             # Do not let already-deduped unrelated decision items swallow a clean remediation outcome.
@@ -1576,7 +1732,9 @@ def run_patrol(cfg: dict, *, dry: bool = False, if_due: bool = False, force: boo
                     "resolved": True, "root_cause": rc_str, "actions_taken": remediation.get("actions_taken") or [],
                     "push": pushed, "board_line": board_line,
                 }
-                print(json.dumps(res_obj, ensure_ascii=False) if as_json else f"[patrol] tier=auto_remediated push={pushed or 'silent'} | {board_line}")
+                if findings:
+                    res_obj["push_findings"] = findings
+                print(json.dumps(res_obj, ensure_ascii=False) if as_json else f"[patrol] tier=auto_remediated push={pushed or 'silent'} | {board_line}{finding_note}")
                 return 0
 
     # Tier 3: High-severity or Owner-Decision issues
@@ -1674,10 +1832,13 @@ def run_patrol(cfg: dict, *, dry: bool = False, if_due: bool = False, force: boo
     state["last_alerts"] = {k: v for k, v in last_alerts.items() if now_ts - float(v) < 48 * 3600}
     _save_state(cfg, state, merge_keys=("last_patrol_ts", "last_alerts", "last_remediations", "remediate_runs"))
     _append_history(cfg, "patrol", "error" if high_issues else "warn",
-                    f"巡检告警（{notify_tier}）", f"{board_line} | push={pushed or 'silent'}")
+                    f"巡检告警（{notify_tier}）", f"{board_line} | push={pushed or 'silent'}{finding_note}")
     _append_board(cfg, "patrol", board_line)
-    out_msg = f"[patrol] tier={notify_tier} deduped={deduped} push={pushed or 'none'} | {board_line}"
-    print(json.dumps({"ok": True, "tier": notify_tier, "push": pushed, "board_line": board_line}, ensure_ascii=False) if as_json else out_msg)
+    out_msg = f"[patrol] tier={notify_tier} deduped={deduped} push={pushed or 'none'} | {board_line}{finding_note}"
+    res_obj = {"ok": True, "tier": notify_tier, "push": pushed, "board_line": board_line}
+    if findings:
+        res_obj["push_findings"] = findings
+    print(json.dumps(res_obj, ensure_ascii=False) if as_json else out_msg)
     return 0
 
 

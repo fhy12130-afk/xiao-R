@@ -7,7 +7,6 @@ import os
 from pathlib import Path
 import uuid
 
-from router_core import SESSION_DIR, db, lock, read_json
 import xiaor_config as xc
 
 NAMESPACE = uuid.UUID("767f7496-5a36-48b4-af31-babd059de7ba")
@@ -29,6 +28,8 @@ def message(role, content, stamp, key, model=None, usage=None):
 
 
 def append(sid, title, rows, *, historical=False):
+    from router_core import SESSION_DIR
+
     if not rows:
         return
     SESSION_DIR.mkdir(parents=True, exist_ok=True)
@@ -68,6 +69,8 @@ def append(sid, title, rows, *, historical=False):
 
 
 def label_auto(sid):
+    from router_core import SESSION_DIR
+
     file = SESSION_DIR.parent.parent / "session-initiators.json"
     with Path(str(file) + ".lock").open("a") as guard:
         fcntl.flock(guard, fcntl.LOCK_EX)
@@ -92,6 +95,46 @@ def owner_messages(record, owner):
         return []
     return [(role, record[key]) for role, key in fields
             if isinstance(record.get(key), str) and record[key].strip()]
+
+
+def proactive_wechat(cfg, since, until):
+    """Stream owner deliveries without the conversation prompt's size and turn limits."""
+    from alwayson import parse_ts_epoch
+
+    directory = xc.resolve_path(cfg, "weclaw_dir", "~/.weclaw")
+    try:
+        owner = json.loads((directory / "router-owner.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return
+    if not isinstance(owner, dict) or not owner.get("User") or not owner.get("Account"):
+        return
+
+    tz = xc.get_tz(cfg)
+    # Allow the gateway to rotate logs in a different timezone. Filter by event time.
+    day = dt.datetime.fromtimestamp(since, tz).date() - dt.timedelta(days=1)
+    last = dt.datetime.fromtimestamp(until, tz).date() + dt.timedelta(days=1)
+    while day <= last:
+        path = directory / "logs" / f"{day}.jsonl"
+        day += dt.timedelta(days=1)
+        try:
+            with path.open("rb") as stream:
+                for line in stream:
+                    if not line.endswith(b"\n"):
+                        continue
+                    try:
+                        record = json.loads(line)
+                    except (ValueError, RecursionError):
+                        continue
+                    if not isinstance(record, dict) or record.get("direction") != "proactive":
+                        continue
+                    if record.get("status") in ("failed", "error", "pending", "queued", "outbox"):
+                        continue
+                    stamp = parse_ts_epoch(record.get("ts"), tz=tz)
+                    if stamp is not None and since <= stamp <= until:
+                        for _, content in owner_messages(record, owner):
+                            yield stamp, content
+        except OSError:
+            continue
 
 
 def recent_wechat():
@@ -138,6 +181,8 @@ def recent_wechat():
 
 
 def sync_wechat(c):
+    from router_core import lock
+
     directory = xc.resolve_path(None, "weclaw_dir", "~/.weclaw")
     owner = json.loads((directory / "router-owner.json").read_text())
     with lock("wechat-history"):
@@ -268,6 +313,7 @@ def import_briefs(c):
 
 if __name__ == "__main__":
     import sys
+    from router_core import db
 
     conn = db()
     sync_wechat(conn)
@@ -318,4 +364,5 @@ def _model_post(url, headers, body, timeout):
         except (urllib.error.URLError, ConnectionError) as e:
             if not isinstance(getattr(e, "reason", e), (ConnectionRefusedError, ConnectionResetError, OSError)):
                 raise
+    from router_core import read_json
     return read_json(url, headers, body, timeout=timeout)
