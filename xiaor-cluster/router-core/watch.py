@@ -9,8 +9,10 @@ import evolve_client
 import json
 import time
 import re
+import subprocess
 import urllib.error
 from router_core import (
+    CFG,
     CORE,
     ROOT,
     STATE,
@@ -351,6 +353,55 @@ def send_verified(c, entries, message, shown, now):
         raise RuntimeError("微信网关未确认送达")
 
 
+INBOX_DEBOUNCE = 60
+
+
+def _inbox_service():
+    patrol = CFG.get("patrol") if isinstance(CFG, dict) else None
+    checks = patrol.get("checks") if isinstance(patrol, dict) else None
+    if not isinstance(checks, dict):
+        checks = {}
+    service = checks.get("inbox_service")
+    if not isinstance(service, str) or not service.strip():
+        services = checks.get("services")
+        if not isinstance(services, (list, tuple)):
+            services = ()
+        service = next(
+            (unit for unit in services if isinstance(unit, str) and "inbox" in unit),
+            "xiaor-router-inbox",
+        )
+    return service.strip().removesuffix(".timer").removesuffix(".service") + ".service"
+
+
+def wake_inbox(c):
+    # Only the inbox delivery mode owns worker notifications under this switch.
+    if not (STATE / "pause-proactive-wechat").exists():
+        return
+    import inbox_review
+
+    inbox_review.initialize(c)
+    inbox_review.collect(c)
+    if quiet_hours() or not setting(c, "wechat-ready"):
+        return
+    now = int(time.time())
+    # Anchor the window to the first queued receipt. A steady stream must not
+    # postpone a batch forever. The regular inbox timer remains a fallback.
+    if not c.execute(
+        """select 1 from inbox_queue where batch is null and queued_at<=?
+           union all select 1 from inbox_batch where state='ready' and tries<? limit 1""",
+        (now - INBOX_DEBOUNCE, inbox_review.MAX_REVIEW_TRIES),
+    ).fetchone():
+        return
+    last = int(setting(c, "inbox-last-wake", "0"))
+    if 0 <= now - last < INBOX_DEBOUNCE:
+        return
+    # Use the same user unit as patrol. A child of the watch oneshot would
+    # be killed on exit, and running model review inline would stall monitoring.
+    subprocess.run(["systemctl", "--user", "--no-block", "start", "--", _inbox_service()],
+                   check=True, timeout=5)
+    save(c, "inbox-last-wake", str(now))
+
+
 def run_watch(c):
     from session_history import sync_wechat
 
@@ -361,6 +412,7 @@ def run_watch(c):
         ("fire_due_timers", alwayson.fire_due_timers, (c, record_event)),
         ("completions", completions, (c,)),
         ("run_handoffs", casebook.run_handoffs, (c, dispatch, record_event)),
+        ("wake_inbox", wake_inbox, (c,)),
         ("deliver", deliver, (c,)),
         ("remind_wechat_window", alwayson.maybe_remind_wechat_window, (c,)),
     ):
