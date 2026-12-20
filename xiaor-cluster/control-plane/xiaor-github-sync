@@ -180,12 +180,24 @@ def _apply_and_push_local_repo(repo_dir: Path, payload: dict) -> dict:
     files_map: dict[str, str] = payload["files"]
     commit_msg: str = payload["commit_msg"]
 
+    git_env_base = dict(os.environ)
+    ssh_key = os.environ.get("XIAOR_PUBLIC_GIT_SSH_KEY", "").strip()
+    if not ssh_key:
+        default_key = Path.home() / ".ssh/id_ed25519_xiaor_deploy"
+        if default_key.is_file():
+            ssh_key = str(default_key)
+    if ssh_key and "GIT_SSH_COMMAND" not in git_env_base:
+        git_env_base["GIT_SSH_COMMAND"] = (
+            f"ssh -i {shlex.quote(ssh_key)} -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new"
+        )
+
     def git(*args, cwd=repo_dir, env=None, check=True):
+        eff_env = {**git_env_base, **(env or {})}
         return subprocess.run(
             ["git", "-C", str(cwd), *args],
             capture_output=True,
             text=True,
-            env=env,
+            env=eff_env,
             timeout=120,
             check=check,
         )
@@ -311,6 +323,10 @@ def sync_queue(home: Path, *, dry_run: bool = False) -> dict:
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
         local_git = os.environ.get("XIAOR_PUBLIC_GIT_DIR", "").strip()
+        if not local_git:
+            default_repo = home / "router/evolve/public-repo"
+            if (default_repo / ".git").is_dir():
+                local_git = str(default_repo)
         mac_host = os.environ.get("XIAOR_MAC_HOST", "fhy-mac").strip()
         mac_repo = os.environ.get(
             "XIAOR_MAC_PUBLIC_REPO",
