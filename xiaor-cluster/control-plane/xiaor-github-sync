@@ -111,7 +111,7 @@ def build_public_report(item: dict, exported_files: list[str]) -> tuple[str, str
         "",
         "> 🤖 **自主迭代声明**：本次代码改动、测试验证与自动提交报告均由 **小r（Xiao-R）自迭代闭环** 自主完成并自动提交至 GitHub，非人工手写代码。",
         "",
-        f"- **迭代来源**：小r 自主迭代（`auto_evolved: true`）",
+        "- **迭代来源**：小r 自主迭代（`auto_evolved: true`）",
         f"- **日期**：{day}",
         f"- **提案 ID**：`{pid}`",
         f"- **发布版本 SHA**：`{sha}`",

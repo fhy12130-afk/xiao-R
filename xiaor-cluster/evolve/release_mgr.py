@@ -1106,7 +1106,7 @@ def _write_auto_evolve_artifacts(home, current, obs, meta, commit):
         "",
         "> 🤖 **自主迭代声明**：本次变更、测试与提交报告均由 **小r（Xiao-R）自迭代闭环（`evolver` + 独立双审 + 30 分钟生产健康观测）** 自主完成，非人工手写。",
         "",
-        f"- **迭代来源**：小r 自主迭代（`auto_evolved: true`）",
+        "- **迭代来源**：小r 自主迭代（`auto_evolved: true`）",
         f"- **日期**：{day}",
         f"- **提案 ID**：`{pid}`",
         f"- **发布版本 SHA**：`{current}`",

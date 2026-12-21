@@ -4386,9 +4386,10 @@ def test_inbox_prompts_label_sent_and_deferred_batches(router_db, tmp_path, monk
     casebook.typed(c, "demo", "update", "notice", "新进展")
     inbox_review.collect(c)
     sid = inbox_review.next_batch(c)
+    sent_at = int(time.time()) - 60
     with c:
-        c.executemany("insert into inbox_batch(id,state,message) values(?,?,?)", [
-            ("a", "sent", "汇报甲"), ("b", "outbox", "汇报乙"),
+        c.executemany("insert into inbox_batch(id,state,message,sent_at) values(?,?,?,?)", [
+            ("a", "sent", "汇报甲", sent_at), ("b", "outbox", "汇报乙", None),
         ])
     monkeypatch.setattr(inbox_review, "CONF", tmp_path)
     (tmp_path / "model.json").write_text(json.dumps({"model": "demo", "token": "test"}))

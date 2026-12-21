@@ -56,7 +56,7 @@ jobs:
       - name: Lint cluster Python sources
         run: |
           ruff check --select F \
-            xiaor-cluster/control-plane/{agentctl,agy-task,audit-gemini,dream-nightly,world-state} \
+            xiaor-cluster/control-plane/{agentctl,agy-task,audit-codex,audit-gemini,codex-task,dream-nightly,world-state,xiaor-github-sync} \
             xiaor-cluster/{evolve,router-core,workbench/backend,worker-roles,mem-sync/mem-sync,skills-sync/skills-sync}
       - run: pytest -q tests/test_xiaor_cluster_core.py tests/test_xiaor_workbench_sync.py tests/test_xiaor_evolve.py tests/test_repo_tooling.py
       - name: Check Bash scripts
