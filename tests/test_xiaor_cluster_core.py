@@ -1016,7 +1016,7 @@ def test_patrol_auto_remediation_runs_and_verifies(router_db, tmp_path, monkeypa
 
     rem_calls = []
 
-    def fake_remediate(_cfg, prompt, schema):
+    def fake_remediate(_cfg, prompt, schema, **_kw):
         rem_calls.append(prompt)
         return {
             "resolved": True,
@@ -4109,7 +4109,7 @@ def test_patrol_backup_world_state_and_broad_auto_remediate(tmp_path, monkeypatc
     monkeypatch.setattr(
         patrol,
         "_call_agy_remediate",
-        lambda _c, prompt, _s: (prompts.append(prompt), {
+        lambda _c, prompt, _s, **_kw: (prompts.append(prompt), {
             "resolved": True,
             "root_cause": "/data/backups/ecs 缺少执行位",
             "actions_taken": ["chmod 0700 /data/backups/ecs", "pull-cloud-backups.sh"],
@@ -4142,16 +4142,26 @@ def test_call_agy_remediate_prefers_xiaor_bg_and_fallbacks_to_interactive(tmp_pa
     }
     seen_lanes = []
 
+    valid_report = {
+        "resolved": True,
+        "root_cause": "transient busy",
+        "actions_taken": ["checked status"],
+        "notify_owner": False,
+        "urgent": False,
+        "wechat_text": "",
+        "board_line": "recovered",
+    }
+
     def fake_run(cmd, **kw):
         lane = cmd[cmd.index("--lane") + 1]
         seen_lanes.append(lane)
         if lane == "xiaor-bg":
             return SimpleNamespace(returncode=1, stdout=json.dumps({"ok": False, "status": "busy", "error": "lock busy"}), stderr="")
-        return SimpleNamespace(returncode=0, stdout=json.dumps({"ok": True, "data": {"resolved": True}}), stderr="")
+        return SimpleNamespace(returncode=0, stdout=json.dumps({"ok": True, "data": valid_report}), stderr="")
 
     monkeypatch.setattr(patrol.subprocess, "run", fake_run)
     res = patrol._call_agy_remediate(cfg, "fix it", patrol.REMEDIATE_SCHEMA)
-    assert res == {"resolved": True}
+    assert res == valid_report
     assert seen_lanes == ["xiaor-bg", "interactive"]
 
 
@@ -5102,3 +5112,18 @@ def test_wechat_late_emit_compensation_survives_earlier_ack_completion(tmp_path,
     assert not alwayson._setting_get(db, "wechat_window_ack_pending_ids")
     assert evolve_client.unread_alert_count(tmp_path) == 0
     db.close()
+
+
+def test_agy_task_removes_blanket_60_tool_cap_and_dream_nightly_policy():
+    repo_root = Path(__file__).resolve().parents[1]
+    agy_src = (repo_root / "xiaor-cluster/control-plane/agy-task").read_text(encoding="utf-8")
+    assert "if tool_total > 60:" not in agy_src
+    assert "单回合工具调用超限" not in agy_src
+    # True loop guards remain intact.
+    assert "if consec_tool_err >= 6:" in agy_src
+    assert "_has_text_loop(text_acc)" in agy_src
+    assert "len(set(list(recent_tools)[-max_repeat:])) == 1" in agy_src
+
+    dream_src = (repo_root / "xiaor-cluster/control-plane/dream-nightly").read_text(encoding="utf-8")
+    assert "timeout=300" in dream_src
+    assert "并记录复核结果" not in dream_src

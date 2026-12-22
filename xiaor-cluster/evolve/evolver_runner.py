@@ -321,7 +321,10 @@ with tempfile.TemporaryDirectory(prefix="xiaor-stage-") as tmp:
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
         stdout = p.stdout.decode("utf-8", "replace")
         stderr = p.stderr.decode("utf-8", "replace")
-        print((stdout + "\n" + stderr)[-8000:], flush=True)
+        combined = stdout + "\n" + stderr
+        if len(combined) > 24000:
+            combined = combined[:12000] + "\n... [truncated] ...\n" + combined[-12000:]
+        print(combined, flush=True)
         if p.returncode and not (allow_empty and p.returncode == 5 and "NO TESTS RAN" in (stdout + stderr)):
             sys.exit(1)
         return stdout, stderr
@@ -398,8 +401,11 @@ def test_candidate(snapshot, expected_sha=None):
             raise StagingUnavailable(f"Staging target {host}: {type(error).__name__}") from error
         if host != "local" and result.returncode == 255:
             raise StagingUnavailable(f"Staging target {host} is unreachable")
+        out_text = result.stdout.decode("utf-8", "replace")
+        if len(out_text) > 36000:
+            out_text = out_text[:18000] + "\n... [truncated] ...\n" + out_text[-18000:]
         return {"ok": result.returncode == 0, "host": socket.gethostname() if host == "local" else host,
-                "output": result.stdout.decode("utf-8", "replace")[-12000:]}
+                "output": out_text}
 
 
 def matches_release(baseline, release):
@@ -698,6 +704,24 @@ def process_code(home, proposal, review, worktree, policy, ignore_window, execut
         git(repo, "worktree", "remove", "--force", str(worktree))
 
 
+def _archive_inbox_proposal(ev, identifier):
+    """Move a deployed proposal out of inbox/ into inbox_archive/ without overwriting existing files."""
+    src = ev / "inbox" / (identifier + ".md")
+    if not src.is_file() or src.is_symlink():
+        return
+    archive_dir = ev / "inbox_archive"
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    if archive_dir.is_symlink() or archive_dir.resolve() != archive_dir:
+        return
+    dest = archive_dir / src.name
+    if dest.exists() or dest.is_symlink():
+        dest = archive_dir / f"{identifier}.{uuid.uuid4().hex[:6]}.md"
+    try:
+        os.replace(src, dest)
+    except OSError:
+        pass
+
+
 def recover_claims(home, plans, records, dry_run):
     """Resolve claims left by an interrupted worker before consuming another quota slot."""
     claimed = [r for r in records.values() if r.get("status") == "processing"]
@@ -740,6 +764,8 @@ def recover_claims(home, plans, records, dry_run):
                 record.update(status="failed", reason="worker interrupted three times")
         if not dry_run:
             releases.atomic_write_json(plans / (identifier + ".json"), record)
+            if record["status"] == "deployed":
+                _archive_inbox_proposal(plans.parent, identifier)
             if record["status"] == "failed":
                 releases.record_proposal_failure(home, identifier, record["reason"])
 
@@ -840,6 +866,8 @@ def run_once(home, *, dry_run=False, ignore_window=False, executor=None, tester=
                              "review_unavailable", "codex_paused"}
                 saved = dict(result, status="retry_ready", reason=result["status"]) if result["status"] in transient else result
                 releases.atomic_write_json(plans / (identifier + ".json"), saved)
+                if result["status"] == "deployed":
+                    _archive_inbox_proposal(ev, identifier)
             results.append(result)
         return {"status": "done", "results": results}
 

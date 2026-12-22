@@ -621,10 +621,7 @@ def run_via_opencode(a, prompt, orig_model, timeout, cwd, fallback_reason=""):
                                     abort_status = "loop"
                                     abort_reason = f"检测到连续 {max_repeat} 次相同工具调用死循环（{tname}）"
                                     break
-                                if tool_total > 60:
-                                    abort_status = "loop"
-                                    abort_reason = f"单回合工具调用超限（{tool_total} 次），疑似死循环"
-                                    break
+                                # 不再使用一刀切的 60 次工具调用总次数上限；保留重复调用/连续报错/重复文本/卡死护栏。
                             elif etype == "step_finish":
                                 tk = part.get("tokens") or {}
                                 in_tok += int(tk.get("input") or 0)
@@ -1161,10 +1158,7 @@ def main():
                                                 abort_status = "loop"
                                                 abort_reason = f"检测到连续 {max_repeat} 次相同工具调用死循环（{su.get('tool_name', '?')}）"
                                                 break
-                                            if tool_total > 60:
-                                                abort_status = "loop"
-                                                abort_reason = f"单回合工具调用超限（{tool_total} 次），疑似死循环"
-                                                break
+                                            # 不再使用一刀切的 60 次工具调用总次数上限；保留重复调用/连续报错/重复文本/卡死护栏。
                                         elif state == "ERROR":
                                             tool_active = ""
                                             consec_tool_err += 1

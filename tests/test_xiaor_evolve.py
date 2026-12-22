@@ -23,6 +23,8 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 CLUSTER = ROOT / "xiaor-cluster"
 ROUTER = CLUSTER / "router-core"
+if str(ROUTER) not in sys.path:
+    sys.path.insert(0, str(ROUTER))
 runner = importlib.import_module("xiaor-cluster.evolve.evolver_runner")
 review_gate = runner.gate
 release_mgr = runner.releases
@@ -728,6 +730,90 @@ class ReviewGateTests(IsolatedHome):
             usage.assert_not_called()
             provider.assert_not_called()
 
+    def test_claude_api_retries_once_on_non_json_response(self):
+        class FakeResp:
+            def __init__(self, body):
+                self._buf = io.BytesIO(json.dumps(body).encode("utf-8"))
+
+            def read(self, *args):
+                return self._buf.read(*args)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        responses = iter([
+            FakeResp({"content": [{"type": "text", "text": "Sorry, here is prose without json."}]}),
+            FakeResp({"content": [{"type": "text", "text": '```json\n{"verdict":"pass","reason":"clean"}\n```'}]}),
+        ])
+        calls = []
+
+        class FakeOpener:
+            def open(self, req, timeout=None):
+                calls.append(json.loads(req.data.decode("utf-8")))
+                return next(responses)
+
+        with (
+            mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-key", "ANTHROPIC_BASE_URL": "https://example.test"}),
+            mock.patch.object(review_gate.urllib.request, "build_opener", return_value=FakeOpener()),
+        ):
+            parsed = review_gate._claude_api(self.home, "review this")
+        self.assertEqual(parsed, {"verdict": "pass", "reason": "clean"})
+        self.assertEqual(len(calls), 2)
+        self.assertIn("CRITICAL: Respond with ONLY", calls[1]["messages"][0]["content"])
+
+    def test_run_review_reuses_valid_primary_on_partial_unavailable_resume(self):
+        review = self.evidence("partial-resume")
+        with (
+            mock.patch.object(review_gate, "_usage", return_value={}),
+            mock.patch.object(
+                review_gate, "_agy_review", return_value={"verdict": "pass", "reason": "gemini ok"}
+            ) as agy_mock,
+            mock.patch.object(
+                review_gate, "_claude_api", side_effect=ValueError("bad json")
+            ),
+        ):
+            first = review_gate.run_review(self.home, "code", review)
+        self.assertEqual(first["decision"], "pending_user")
+        self.assertEqual(agy_mock.call_count, 1)
+
+        # Resume on the exact same evidence: must reuse gemini.json and ONLY re-run Claude.
+        with (
+            mock.patch.object(review_gate, "_usage", return_value={}),
+            mock.patch.object(
+                review_gate, "_agy_review", side_effect=AssertionError("should not re-run primary")
+            ) as agy_mock2,
+            mock.patch.object(
+                review_gate, "_claude_api", return_value={"verdict": "pass", "reason": "claude ok"}
+            ) as claude_mock2,
+        ):
+            second = review_gate.run_review(self.home, "code", review)
+        self.assertEqual(second["decision"], "approved")
+        self.assertEqual(agy_mock2.call_count, 0)
+        self.assertEqual(claude_mock2.call_count, 1)
+
+        # If evidence changes, cached primary must NOT be reused.
+        (review / "diff.patch").write_text(
+            "diff --git a/stickers.py b/stickers.py\n--- a/stickers.py\n+++ b/stickers.py\n"
+            "@@ -1 +1 @@\n-enabled = False\n+enabled = 2\n",
+            encoding="utf-8",
+        )
+        with (
+            mock.patch.object(review_gate, "_usage", return_value={}),
+            mock.patch.object(
+                review_gate, "_agy_review", return_value={"verdict": "pass", "reason": "gemini v2"}
+            ) as agy_mock3,
+            mock.patch.object(
+                review_gate, "_claude_api", return_value={"verdict": "pass", "reason": "claude v2"}
+            ) as claude_mock3,
+        ):
+            third = review_gate.run_review(self.home, "code", review)
+        self.assertEqual(third["decision"], "approved")
+        self.assertEqual(agy_mock3.call_count, 1)
+        self.assertEqual(claude_mock3.call_count, 1)
+
 
 class EvolverRunnerTests(IsolatedHome):
     def setUp(self):
@@ -1205,10 +1291,12 @@ class EvolverRunnerTests(IsolatedHome):
         self.assertEqual(item["status"], "review_unavailable")
         self.assertEqual(exec_count["n"], 1)
 
-        # Resuming after review_unavailable must re-review existing candidate WITHOUT re-running executor!
+        # Resuming after review_unavailable must re-review existing candidate WITHOUT re-running executor or valid Gemini side!
         with (
             mock.patch.object(review_gate, "_usage", return_value={}),
-            mock.patch.object(review_gate, "_agy_review", return_value={"verdict": "pass", "reason": "ok"}),
+            mock.patch.object(
+                review_gate, "_agy_review", side_effect=AssertionError("valid primary must be reused")
+            ) as agy_resume,
             mock.patch.object(review_gate, "_claude_api", return_value={"verdict": "pass", "reason": "ok"}),
         ):
             res_resume = runner.run_once(
@@ -1218,6 +1306,9 @@ class EvolverRunnerTests(IsolatedHome):
         (item_resume,) = res_resume["results"]
         self.assertEqual(item_resume["status"], "deployed", item_resume)
         self.assertEqual(exec_count["n"], 1, "resumed review_unavailable must not re-invoke executor")
+        self.assertEqual(agy_resume.call_count, 0, "resumed review_unavailable must reuse cached Gemini verdict")
+        self.assertFalse((self.evolve / "inbox/one-down.md").exists(), "deployed proposal should archive from inbox/")
+        self.assertTrue((self.evolve / "inbox_archive/one-down.md").is_file())
 
         # 3) Interrupted intermediate round (alert_emitted=False) recovers to retry_ready, then alerts on final failure
         plans = self.evolve / "plans"

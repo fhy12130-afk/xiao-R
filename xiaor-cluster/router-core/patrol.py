@@ -98,6 +98,7 @@ REMEDIATE_SCHEMA = {
 ALERT_DEDUPE_SECONDS = 6 * 3600
 REMEDIATE_COOLDOWN_SECONDS = 30 * 60
 REMEDIATE_MAX_PER_24H = 6
+INVALID_REMEDIATION = "自维护模型未返回有效结果"
 
 
 def _sh(cmd, timeout=25) -> str:
@@ -629,21 +630,115 @@ def _check_disks(cfg: dict) -> list[dict]:
     return alerts
 
 
+_HEALTH_TUNNEL = "fhy-health-tunnel.service"
+
+# Local incident review for the 24 h ending 2026-12-22 03:20:09 +08:00.
+# router/evolve/failures.jsonl, source=patrol, 服务异常 fhy-health-tunnel.service
+# Line   Dec 21 iso time  detail       user journal exit 255 -> next start
+#   27   07:35:49.993937  activating    305 07:35:45.123612 -> 07:35:50.326617
+#   28   08:05:56.987365  activating    617 08:05:51.984852 -> 08:05:57.007600
+#   29   08:35:58.236517  activating    929 08:35:57.421734 -> 08:36:02.582534
+#   30   09:06:00.923549  activating   1240 09:05:57.375751 -> 09:06:02.579780
+# Four polls caught one retry loop after the 07:06:26 SSH timeout. On starts
+# 2–1376 remote forwarding of 18788 failed, ExitOnForwardFailure=yes caused
+# exit 255 and Restart=always retried after 5 s. The remote cause is unknown.
+# router/state/patrol_history.jsonl:618 (patrol-20261221-073839) recorded
+# “fhy-health-tunnel 瞬时 activating 已恢复正常” between exit 335 and start 336.
+# Lines 619–621 still show service:fhy-health-tunnel.service:activating.
+# After the last exit at 09:19:04, start 1377 at 09:19:09 survived through
+# the cutoff. Line 622 (patrol-20261221-093600) drops the tunnel but retains
+# the backup alert. This confirms service stability only.
+#
+# Longest start-to-start gap in that loop (764 -> 765) was 6.500861 s.
+# Ten seconds covers that cycle and two configured RestartSec intervals.
+_TUNNEL_STABLE_SECONDS = 10
+
+
+def _tunnel_running_since() -> float | None:
+    result = subprocess.run(
+        ["systemctl", "--user", "show", _HEALTH_TUNNEL,
+         "--property=ActiveState,SubState,ActiveEnterTimestampMonotonic"],
+        capture_output=True, text=True, timeout=8,
+    )
+    if result.returncode:
+        return None
+    fields = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+    if fields.get("ActiveState") != "active" or fields.get("SubState") != "running":
+        return None
+    entered = fields.get("ActiveEnterTimestampMonotonic", "")
+    if not re.fullmatch(r"[1-9][0-9]{0,19}", entered):
+        return None
+    return int(entered) / 1_000_000
+
+
+def _tunnel_stable() -> bool:
+    # Type=simple can be active before SSH confirms forwarding. Count only
+    # uptime already accrued when we requested the status, excluding query lag.
+    now = time.monotonic()
+    entered = _tunnel_running_since()
+    if entered is None or entered > now:
+        return False
+    deadline = entered + _TUNNEL_STABLE_SECONDS
+    if now >= deadline:
+        return True
+    time.sleep(deadline - now)
+    # A delayed recheck may find a different, already old enough invocation.
+    return time.monotonic() >= deadline and _tunnel_running_since() == entered
+
+
+def _tunnel_diagnosis() -> str:
+    # Only report known signals. Never pass raw SSH output to logs or prompts.
+    try:
+        result = subprocess.run(
+            ["journalctl", "--user", "-u", _HEALTH_TUNNEL, "--since", "1 minute ago",
+             "-n", "40", "--no-pager", "-o", "cat"],
+            capture_output=True, text=True, errors="replace", timeout=5,
+        )
+        journal = result.stdout if result.returncode == 0 else ""
+    except (OSError, subprocess.TimeoutExpired):
+        journal = ""
+    failures = len(re.findall(r"remote port forwarding failed for listen port 18788\b", journal))
+    if failures:
+        diagnosis = f"近期 SSH 远端端口 18788 转发失败（采样 {failures} 次）"
+        # Keep restart evidence in the detail, separate from the alert signature.
+        restarts = re.findall(
+            rf"^{re.escape(_HEALTH_TUNNEL)}: Scheduled restart job, restart counter is at ([0-9]{{1,10}})\.$",
+            journal, re.MULTILINE,
+        )
+        if failures >= 2 and len(restarts) >= 2 and "status=255/" in journal:
+            diagnosis += f"，退出码 255，systemd 反复重启（最近重启计数 {restarts[-1]}）"
+        return diagnosis
+    if "status=255/" in journal:
+        return "近期 SSH 退出码 255，原因待核实"
+    return "未确认稳定运行，原因待核实"
+
+
 def _check_services(cfg: dict) -> list[dict]:
     checks = (cfg.get("patrol") or {}).get("checks", {})
     services = checks.get("services") or []
     system_services = checks.get("system_services") or []
-    if (not services and not system_services) or not shutil.which("systemctl"):
+    if not services and not system_services:
+        return []
+    if not shutil.which("systemctl"):
+        if _HEALTH_TUNNEL in services:
+            return [{"service": _HEALTH_TUNNEL, "state": "unverified", "scope": "user",
+                     "diagnosis": "systemctl 不可用，无法确认恢复"}]
         return []
     alerts = []
     for svc in services:
         try:
             p = subprocess.run(["systemctl", "--user", "is-active", str(svc)], capture_output=True, text=True, timeout=8)
             st = (p.stdout or p.stderr or "").strip() or f"rc={p.returncode}"
-            if p.returncode != 0 or st != "active":
-                alerts.append({"service": str(svc), "state": st, "scope": "user"})
+            if p.returncode == 0 and st == "active" and (svc != _HEALTH_TUNNEL or _tunnel_stable()):
+                continue
+            if svc == _HEALTH_TUNNEL and st == "active":
+                st = "unverified"
         except Exception as exc:
-            alerts.append({"service": str(svc), "state": f"err:{exc}", "scope": "user"})
+            st = f"err:{exc}"
+        issue = {"service": str(svc), "state": st, "scope": "user"}
+        if svc == _HEALTH_TUNNEL:
+            issue["diagnosis"] = _tunnel_diagnosis()
+        alerts.append(issue)
     for svc in system_services:
         try:
             p = subprocess.run(["systemctl", "is-active", str(svc)], capture_output=True, text=True, timeout=8)
@@ -1342,15 +1437,16 @@ def _call_agy(cfg: dict, name: str, tier: str, prompt: str, schema: dict, *,
                 "--no-tools", "--cwd", td, "--schema", str(sp),
                 "--lock-wait", str(use_wait), "--timeout", str(timeout_s),
             ]
-            p = subprocess.run(cmd, input=prompt, capture_output=True, text=True)
             try:
+                p = subprocess.run(cmd, input=prompt, capture_output=True, text=True)
                 res = json.loads(p.stdout.strip().splitlines()[-1])
-            except Exception:
+            except (OSError, subprocess.TimeoutExpired, ValueError, IndexError, RecursionError):
+                return None, "parse_error"
+            if not isinstance(res, dict):
                 return None, "parse_error"
             if not res.get("ok") or not isinstance(res.get("data"), dict):
                 st = str(res.get("status") or "error")
-                err = str(res.get("error") or "")[:160]
-                print(f"[patrol-selfheal] lane={use_lane} status={st} err={err}", file=sys.stderr)
+                print(f"[{name}] lane={use_lane} status={st[:40]} rc={p.returncode}", file=sys.stderr)
                 return None, st
             return res["data"], "ok"
 
@@ -1360,12 +1456,43 @@ def _call_agy(cfg: dict, name: str, tier: str, prompt: str, schema: dict, *,
     return data
 
 
-def _call_agy_remediate(cfg: dict, prompt: str, schema: dict) -> dict | None:
+def _parse_remediation(p: subprocess.CompletedProcess) -> tuple[dict | None, str]:
+    """Only trust a successful agy envelope carrying the requested remediation fields."""
+    output = p.stdout.strip()
+    if not output:
+        return None, "empty_output"
+    try:
+        res = json.loads(output.splitlines()[-1])
+    except (ValueError, RecursionError):
+        return None, "parse_error"
+    if not isinstance(res, dict):
+        return None, "invalid_envelope"
+    if res.get("ok") is not True:
+        status = res.get("status")
+        # agy-task reports --tool-stall expiry as "stalled" in a valid error
+        # envelope and exits 1. Preserve that cause before checking returncode.
+        if status in ("busy", "timeout", "stalled", "tool_stall", "cancelled", "error", "schema_error",
+                      "quota_low", "cooldown", "rate_limited"):
+            return None, status
+        return None, "agy_error" if res.get("ok") is False else "invalid_envelope"
+    if p.returncode:
+        return None, "nonzero_exit"
+    data = res.get("data")
+    if not isinstance(data, dict) or not data:
+        return None, "invalid_data"
+    actions = data.get("actions_taken")
+    if (not all(isinstance(data.get(k), bool) for k in ("resolved", "notify_owner", "urgent"))
+            or not all(isinstance(data.get(k), str) for k in ("root_cause", "wechat_text", "board_line"))
+            or not isinstance(actions, list) or not all(isinstance(a, str) for a in actions)):
+        return None, "invalid_schema"
+    return data, "ok"
+
+
+def _call_agy_remediate(cfg: dict, prompt: str, schema: dict, *,
+                        diagnostics: list[dict] | None = None) -> dict | None:
     """Invoke executable LLM (xiaor-bg primary, interactive fallback) so it can diagnose and remediate even when batch .lock is jammed."""
     bin_dir = xc.resolve_path(cfg, "bin_dir", "~/opt/bin")
     agy_task = bin_dir / "agy-task"
-    if not agy_task.is_file():
-        return None
     rem_cfg = (cfg.get("patrol") or {}).get("auto_remediate") or {}
     model = str(rem_cfg.get("model") or "gemini-4-neon-medium")
     primary_lane = str(rem_cfg.get("lane") or "xiaor-bg").strip() or "xiaor-bg"
@@ -1373,9 +1500,9 @@ def _call_agy_remediate(cfg: dict, prompt: str, schema: dict) -> dict | None:
     tool_stall_s = int(rem_cfg.get("tool_stall_seconds", 120))
     exec_settings = xc.resolve_path(cfg, "exec_settings", "router/agy-router-settings.json")
     workspace = xc.resolve_path(cfg, "workspace", "router/workspace")
-    workspace.mkdir(parents=True, exist_ok=True)
 
-    def _run_lane(use_lane: str, lock_wait: int) -> tuple[dict | None, str]:
+    def _invoke(use_lane: str, lock_wait: int) -> subprocess.CompletedProcess:
+        workspace.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="xiaor-selfheal-") as td:
             sp = Path(td) / "schema.json"
             sp.write_text(json.dumps(schema, ensure_ascii=False), encoding="utf-8")
@@ -1393,17 +1520,34 @@ def _call_agy_remediate(cfg: dict, prompt: str, schema: dict) -> dict | None:
             ]
             if exec_settings.is_file():
                 cmd += ["--exec-settings", str(exec_settings)]
-            p = subprocess.run(cmd, input=prompt, capture_output=True, text=True)
-            try:
-                res = json.loads(p.stdout.strip().splitlines()[-1])
-            except Exception:
-                return None, f"parse_error(rc={p.returncode})"
-            if not res.get("ok") or not isinstance(res.get("data"), dict):
-                st = str(res.get("status") or "error")
-                err = str(res.get("error") or "")[:160]
-                print(f"[patrol-selfheal] lane={use_lane} status={st} err={err}", file=sys.stderr)
-                return None, st
-            return res["data"], "ok"
+            return subprocess.run(cmd, input=prompt, capture_output=True, text=True)
+
+    def _run_lane(use_lane: str, lock_wait: int) -> tuple[dict | None, str]:
+        # Never persist the prompt, raw model output, stderr or arbitrary error text.
+        rc = None
+        data = None
+        try:
+            if not agy_task.is_file():
+                status = "missing_agy_task"
+            else:
+                p = _invoke(use_lane, lock_wait)
+                rc = p.returncode
+                data, status = _parse_remediation(p)
+        except subprocess.TimeoutExpired:
+            status = "timeout"
+        except OSError:
+            status = "exec_error"
+        except UnicodeError:
+            status = "encoding_error"
+        lane = re.sub(r"[^a-zA-Z0-9_.-]", "_", use_lane[:40])
+        if diagnostics is not None:
+            attempt = {"lane": lane, "status": status, "rc": rc}
+            if status in ("stalled", "tool_stall"):
+                attempt["tool_stall_seconds"] = tool_stall_s
+            diagnostics.append(attempt)
+        if data is None:
+            print(f"[patrol-selfheal] lane={lane} status={status} rc={rc}", file=sys.stderr)
+        return data, status
 
     data, status = _run_lane(primary_lane, 60 if primary_lane == "xiaor-bg" else 45)
     if data is None and primary_lane == "xiaor-bg" and status == "busy":
@@ -1488,6 +1632,12 @@ def _run_auto_remediation(cfg: dict, state: dict, checks: dict, heal_failed: lis
         "heartbeat_stuck": checks.get("heartbeat_stuck"),
         "heal_failed": heal_failed,
     }
+    tunnel_guidance = ""
+    if any(x["service"] == _HEALTH_TUNNEL for x in snapshot["service_alerts"]):
+        tunnel_guidance = (
+            f"对 {_HEALTH_TUNNEL} 查本机用户日志，自动重连或状态未核实时勿重启，"
+            f"需连续 active/running 至少 {_TUNNEL_STABLE_SECONDS} 秒才能判定服务恢复。\n"
+        )
     prompt = (
         f"{persona.strip()}\n\n"
         "你是小r 的【后台自维护收拾 Agent】（可执行模式，走独立锁道运行，不会被堵死的 batch 锁阻塞）。\n"
@@ -1496,6 +1646,7 @@ def _run_auto_remediation(cfg: dict, state: dict, checks: dict, heal_failed: lis
         f"1. 查进程与卡死任务：检查卡死任务的 `{xc.resolve_path(cfg, 'jobs_dir', 'jobs')}/<job_id>/events.jsonl`、子进程命令行、`~/.local/state/agy-task/runs/` 和 `{logs_dir}/selfrun.log`，先确认是真的卡死而不是正常推理/正常算卡。\n"
         f"2. 解除死锁/卡死任务：若某 `agentctl` 任务确认长期无输出或阻塞在无响应子进程且堵住 `.lock`，执行 `{bin_dir}/agentctl cancel <job_id>`；清理对应 worker 已被证实无活进程占用的过期 `sched/*.lock`，再检查 `.lock` 是否恢复流转。\n"
         f"3. 服务与状态总线修复：重启挂掉的本机白名单 user systemd 服务/timer（仅限 `xiaor.yaml` `patrol.checks.services` 列表内服务），并验证 `is-active` 恢复 `active`；若 `world-state-snapshot` 过期则执行 `{bin_dir}/world-state --fresh all` 并复验；若异常属于需 root 权限的系统级服务（`sys:*`），请查清根因并给出明确一键修复命令，设 `resolved=false`、`notify_owner=true`。\n"
+        f"{tunnel_guidance}"
         f"4. 自动备份故障自愈：检查 `/data/backups/status.json`、`/data/backups/logs/*.log` 及相关自有主机备份日志（如 `ssh ecs` 查 `/var/log/ecs-local-backup.log`），安全修复目录权限/失败残留 `.tmp`/停用容器导致的报错，并补跑对应备份脚本（如 `{bin_dir}/pull-cloud-backups.sh`、`{bin_dir}/fhy-center-backup.sh`），复验 `/data/backups/status.json` 恢复 `ok=true`。\n"
         f"5. 同步、信箱与磁盘自愈：对非冲突 `mem_sync` 异常跑 `{bin_dir}/mem-sync status` / `sync` 修复；对活跃 worker 积压信箱核实调度与锁状态；对磁盘告警先 `du` 定位空间大户，仅安全清理 `/tmp` 或已证实可删的临时缓存，绝不删科研/备份/模型/用户数据。\n"
         "6. 记录根因与收尾复检：若需要改受保护核心目录（如 `~/opt/bin/`、`router/core`）才能根治，不要越权强改，如实记录根因与建议方案在工作区 `notes/`，设 `resolved=false`、`notify_owner=true`。每次收拾完必须跑一次复检命令确认问题已解除，诚实填写 JSON 结果（没修好必须 `resolved=false`）。\n\n"
@@ -1508,37 +1659,48 @@ def _run_auto_remediation(cfg: dict, state: dict, checks: dict, heal_failed: lis
         f"=== 最近 selfrun.log ===\n{_tail(logs_dir / 'selfrun.log', 15, 1600)}\n\n"
         f"=== 最近巡检记录 ===\n{_tail(board_dir / 'patrol.md', 10, 1600)}\n"
     )
-    llm_res = _call_agy_remediate(cfg, prompt, REMEDIATE_SCHEMA)
+    diagnostics = []
+    llm_res = _call_agy_remediate(cfg, prompt, REMEDIATE_SCHEMA, diagnostics=diagnostics)
 
     last_rems[sig] = now_ts
     state["last_remediations"] = {k: v for k, v in last_rems.items() if now_ts - float(v) < 48 * 3600}
     runs_24h.append(now_ts)
     state["remediate_runs"] = runs_24h[-20:]
 
+    # 2026-12-22 03:20 +08 复核（原始记录见 tests/test_patrol_selfheal.py）：
+    # 12-21 04:09:12、04:40:00 两条“自维护未完全恢复：自维护模型未返回有效结果”
+    # 均为 xiaor-bg 排查 nas_mirror 时 rsync 预演超过 120s 未返回，agy 报 stalled。
+    # 同一熔断在冷却期后重试。旧逻辑提前返回，写入的 remaining=[] 是缺省值。
+    # 05:09:27 有效报告后的复检仍有 backup:nas_mirror:failed，两次均不能判为恢复。
+    # Always recheck even if the report was lost. Only a valid report can claim recovery.
+    result = {"attempted": True, "sig": sig}
+    try:
+        post_checks = _run_zero_token_checks(cfg)
+        post_healed, post_heal_failed = _auto_heal_deadlocks(cfg, post_checks["deadlocks"], dry=False)
+        result.update(
+            post_checks=post_checks, post_healed=post_healed, post_heal_failed=post_heal_failed,
+            remaining_remediable=_remediable_issues(post_checks, post_heal_failed),
+        )
+    except (OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.TimeoutExpired) as exc:
+        # Retain the initial live alerts if verification itself was unavailable.
+        result.update(remaining_remediable=None, verification_error=type(exc).__name__)
     if not llm_res:
-        return {"attempted": True, "ok": False, "resolved": False, "root_cause": "自维护模型未返回有效结果", "actions_taken": [], "sig": sig}
-
-    # Independent 0-token post-verification
-    post_checks = _run_zero_token_checks(cfg)
-    post_healed, post_heal_failed = _auto_heal_deadlocks(cfg, post_checks["deadlocks"], dry=False)
-    remaining_rem = _remediable_issues(post_checks, post_heal_failed)
-    verified_resolved = bool(llm_res.get("resolved")) and (not remaining_rem)
+        return {
+            **result, "ok": False, "resolved": False, "root_cause": INVALID_REMEDIATION,
+            "actions_taken": [], "diagnostics": diagnostics, "original_remediable": rem_issues,
+        }
+    claimed = llm_res.get("resolved") is True
     return {
-        "attempted": True,
+        **result,
         "ok": True,
-        "resolved": verified_resolved,
-        "llm_claimed_resolved": bool(llm_res.get("resolved")),
+        "resolved": claimed and result["remaining_remediable"] == [],
+        "llm_claimed_resolved": claimed,
         "root_cause": str(llm_res.get("root_cause") or "").strip(),
         "actions_taken": [str(a).strip() for a in (llm_res.get("actions_taken") or []) if str(a).strip()],
         "notify_owner": bool(llm_res.get("notify_owner")),
         "urgent": bool(llm_res.get("urgent")),
         "wechat_text": _strip_markdown(llm_res.get("wechat_text") or ""),
         "board_line": str(llm_res.get("board_line") or "").strip(),
-        "post_checks": post_checks,
-        "post_healed": post_healed,
-        "post_heal_failed": post_heal_failed,
-        "remaining_remediable": remaining_rem,
-        "sig": sig,
     }
 
 
@@ -1589,11 +1751,24 @@ def run_patrol(cfg: dict, *, dry: bool = False, if_due: bool = False, force: boo
             return 0
 
     checks = _run_zero_token_checks(cfg)
-    # Diagnostic evidence stays out of live alert signatures, verification and push text.
+    # Proactive push findings stay out of live alert signatures, verification and push text.
     findings = checks.get("push_findings", [])
     finding_note = " | " + "；".join(item["summary"] for item in findings[:3]) if findings else ""
     if len(findings) > 3:
         finding_note += f"（共 {len(findings)} 条线索）"
+    tunnel = next((x for x in checks["service_alerts"] if x["service"] == _HEALTH_TUNNEL), None)
+    tunnel_note = ""
+    stable_review = f"隧道服务复核：已连续 active/running 至少 {_TUNNEL_STABLE_SECONDS} 秒"
+    # A subsequent poll may be the first independent review after cooldown
+    # or a no-LLM run. Removing the unit from configuration proves nothing.
+    patrol_keys = ("last_patrol_ts", "health_tunnel_pending")
+    if tunnel:
+        state["health_tunnel_pending"] = True
+        tunnel_note = f"{_HEALTH_TUNNEL} {tunnel['state']}，{tunnel['diagnosis']} | "
+    elif state.get("health_tunnel_pending") and _HEALTH_TUNNEL in (
+            (cfg.get("patrol") or {}).get("checks", {}).get("services") or []):
+        state["health_tunnel_pending"] = False
+        tunnel_note = f"{_HEALTH_TUNNEL} {stable_review} | "
     if not dry:
         if findings:
             try:
@@ -1602,7 +1777,10 @@ def run_patrol(cfg: dict, *, dry: bool = False, if_due: bool = False, force: boo
                 print(f"[patrol] 记录主动推送线索失败：{exc}", file=sys.stderr)
         for issue in checks["service_alerts"]:
             try:
-                evolve_client.record_failure(xc.xiaor_home(), "patrol", f"服务异常 {issue['service']}", issue["state"])
+                detail = issue["state"]
+                if issue.get("diagnosis"):
+                    detail += f" | {issue['diagnosis']}"
+                evolve_client.record_failure(xc.xiaor_home(), "patrol", f"服务异常 {issue['service']}", detail)
             except (ValueError, OSError) as exc:
                 print(f"[patrol] 记录服务异常失败：{exc}", file=sys.stderr)
     healed, heal_failed = _auto_heal_deadlocks(cfg, checks["deadlocks"], dry=dry)
@@ -1626,7 +1804,7 @@ def run_patrol(cfg: dict, *, dry: bool = False, if_due: bool = False, force: boo
         f"微信推送 {'异常' if checks['wechat_fail'] else '正常'}",
     ]
     health_summary = " · ".join(summary_parts)
-    compact_summary = health_summary + finding_note
+    compact_summary = tunnel_note + health_summary + finding_note
 
     # Tier 1: Clean or diagnostic only. Never loop-send a push about a push.
     if not high_issues and not decision_issues and not healed:
@@ -1639,7 +1817,7 @@ def run_patrol(cfg: dict, *, dry: bool = False, if_due: bool = False, force: boo
             title = "0-token 守护巡检 · 正常"
         if not dry:
             state["last_patrol_ts"] = now_ts
-            _save_state(cfg, state, merge_keys=("last_patrol_ts",))
+            _save_state(cfg, state, merge_keys=patrol_keys)
             _append_history(cfg, "patrol", level, title, compact_summary + (f" | {'; '.join(info_notes)}" if info_notes else ""))
             if info_notes:
                 _append_board(cfg, "patrol", f"{title}：{'; '.join(info_notes)}")
@@ -1660,10 +1838,10 @@ def run_patrol(cfg: dict, *, dry: bool = False, if_due: bool = False, force: boo
     if healed and not high_issues and not decision_issues:
         title = f"0-token 守护巡检 · 静默自愈 {len(healed)} 项"
         heal_summary = f"已静默清理真死锁：{', '.join(healed)} | {health_summary}"
-        detail = heal_summary + finding_note
+        detail = tunnel_note + heal_summary + finding_note
         if not dry:
             state["last_patrol_ts"] = now_ts
-            _save_state(cfg, state, merge_keys=("last_patrol_ts",))
+            _save_state(cfg, state, merge_keys=patrol_keys)
             _append_history(cfg, "patrol", "info", title, detail)
             _append_board(cfg, "patrol-heal", heal_summary)
         res_obj = {
@@ -1682,15 +1860,41 @@ def run_patrol(cfg: dict, *, dry: bool = False, if_due: bool = False, force: boo
     if remediation and remediation.get("attempted"):
         actions_str = "；".join(remediation.get("actions_taken") or []) or "无写操作"
         rc_str = remediation.get("root_cause") or "未明确"
+        title = f"自维护{'成功' if remediation.get('resolved') else '未完全恢复'}：{rc_str[:120]}"
+        if remediation.get("post_checks") is not None:
+            post = remediation["post_checks"]["service_alerts"]
+            pending = next((x for x in post if x["service"] == _HEALTH_TUNNEL), None)
+            if pending:
+                state["health_tunnel_pending"] = True
+                if not tunnel:
+                    tunnel_note = f"{_HEALTH_TUNNEL} "
+                tunnel_note += f"隧道服务复核：未确认恢复（{pending['state']}），{pending['diagnosis']} | "
+            elif tunnel:
+                state["health_tunnel_pending"] = False
+                tunnel_note += f"{stable_review} | "
+        remaining = remediation["remaining_remediable"]
+        verification = (f"remaining={remaining}" if remaining is not None else
+                        f"remaining=unknown | verification_error={remediation['verification_error']}")
+        detail = f"{tunnel_note}actions={actions_str[:300]} | {verification}"
+        if not remediation["ok"]:
+            attempts = remediation["diagnostics"]
+            reason = attempts[-1]["status"] if attempts else "unknown"
+            trace = " -> ".join(f"{a['lane']}:{a['status']}(rc={a['rc']})" for a in attempts)
+            if attempts and "tool_stall_seconds" in attempts[-1]:
+                trace += f" | tool_stall_seconds={attempts[-1]['tool_stall_seconds']}"
+            detail = (f"reason={reason} | attempts={trace} | sig={remediation['sig']} | "
+                      f"resolved=false | actions=unknown | {verification} | "
+                      f"before={remediation['original_remediable']}")
+            if tunnel_note:
+                detail += f" | {tunnel_note.rstrip(' | ')}"
+            try:
+                _append_history(cfg, "patrol-selfheal", "warn", title, detail)
+            except (OSError, ValueError) as exc:
+                print(f"[patrol-selfheal] 写入巡检历史失败：{exc}", file=sys.stderr)
         try:
-            evolve_client.record_failure(
-                xc.xiaor_home(),
-                "patrol-selfheal",
-                f"自维护{'成功' if remediation.get('resolved') else '未完全恢复'}：{rc_str[:120]}",
-                f"actions={actions_str[:300]} | remaining={remediation.get('remaining_remediable') or []}",
-            )
-        except (ValueError, OSError):
-            pass
+            evolve_client.record_failure(xc.xiaor_home(), "patrol-selfheal", title, detail)
+        except (ValueError, OSError) as exc:
+            print(f"[patrol-selfheal] 记录复检结果失败：{exc}", file=sys.stderr)
         if remediation.get("post_checks") is not None:
             checks = remediation["post_checks"]
             healed = list(healed) + list(remediation.get("post_healed") or [])
@@ -1698,8 +1902,20 @@ def run_patrol(cfg: dict, *, dry: bool = False, if_due: bool = False, force: boo
             high_issues = list(checks["high_issues"]) + [f"heal_failed:{x}" for x in heal_failed]
             decision_issues = list(checks["decision_issues"])
             info_notes = list(checks["info_notes"])
+        if not remediation["ok"] and remaining == [] and not high_issues and not decision_issues:
+            # No live alert to verify or push. Keep the failed attempt and its cooldown.
+            state["last_patrol_ts"] = now_ts
+            _save_state(cfg, state, merge_keys=patrol_keys + ("last_remediations", "remediate_runs"))
+            res_obj = {
+                "ok": True, "tier": "warn_no_push", "resolved": False, "root_cause": rc_str,
+                "diagnostics": remediation["diagnostics"], "remaining_remediable": remaining, "wechat_sent": False,
+            }
+            if findings:
+                res_obj["push_findings"] = findings
+            print(json.dumps(res_obj, ensure_ascii=False) if as_json else f"[patrol] {title} | {detail}")
+            return 0
         if remediation.get("resolved"):
-            board_line = remediation.get("board_line") or f"自维护已自主收拾：{rc_str}（动作：{actions_str}）"
+            board_line = tunnel_note + (remediation.get("board_line") or f"自维护已自主收拾：{rc_str}（动作：{actions_str}）")
             wants_rem_push = (
                 (remediation.get("notify_owner") or alert_levels.get("auto_heal") == "wechat")
                 and bool((cfg.get("channels") or {}).get("wechat_enabled", False))
@@ -1726,7 +1942,7 @@ def run_patrol(cfg: dict, *, dry: bool = False, if_due: bool = False, force: boo
             )
             if (not high_issues and not decision_issues) or remaining_decision_deduped:
                 state["last_patrol_ts"] = now_ts
-                _save_state(cfg, state, merge_keys=("last_patrol_ts", "last_remediations", "remediate_runs"))
+                _save_state(cfg, state, merge_keys=patrol_keys + ("last_remediations", "remediate_runs"))
                 res_obj = {
                     "ok": True, "enabled": True, "dry_run": False, "tier": "auto_remediated",
                     "resolved": True, "root_cause": rc_str, "actions_taken": remediation.get("actions_taken") or [],
@@ -1790,6 +2006,7 @@ def run_patrol(cfg: dict, *, dry: bool = False, if_due: bool = False, force: boo
             "- 真需要提醒主人时，wechat_text 用温柔简短的小r 口吻写纯文本中文（不用 Markdown、不用后台黑话、≤900字节）；\n"
             "- 只有严重故障（服务挂掉、磁盘告急、计费云卡异常卡空）才设 urgent=true。\n\n"
             f"=== 0-token 异常清单 ===\n{json.dumps({'high': high_issues, 'decision': decision_issues, 'healed': healed, 'info': info_notes}, ensure_ascii=False, indent=2)}\n\n"
+            f"{tunnel_note}\n"
             f"=== LIVE-STATE.md ===\n{_head(board_dir / 'LIVE-STATE.md', 70, 4000)}\n\n"
             f"=== 最近巡检记录 ===\n{_tail(board_dir / 'patrol.md', 10, 2000)}\n"
         )
@@ -1808,8 +2025,11 @@ def run_patrol(cfg: dict, *, dry: bool = False, if_due: bool = False, force: boo
         if llm_res:
             notify_confirmed = wants_wechat and bool(llm_res.get("notify"))
             urgent = bool(llm_res.get("urgent"))
-            wechat_text = _strip_markdown(llm_res.get("wechat_text") or "")
-            board_line = (llm_res.get("board_line") or board_line).strip()
+            # A reviewer can mistake a brief SSH start for recovery. Keep the
+            # measured state in the board and notification while it is pending.
+            if not any(x["service"] == _HEALTH_TUNNEL for x in checks["service_alerts"]):
+                wechat_text = _strip_markdown(llm_res.get("wechat_text") or "")
+                board_line = (llm_res.get("board_line") or board_line).strip()
 
     if notify_confirmed and not wechat_text:
         max_b = int((cfg.get("patrol") or {}).get("max_wechat_bytes", 1500))
@@ -1830,7 +2050,8 @@ def run_patrol(cfg: dict, *, dry: bool = False, if_due: bool = False, force: boo
 
     # Prune old alert signatures (>48h)
     state["last_alerts"] = {k: v for k, v in last_alerts.items() if now_ts - float(v) < 48 * 3600}
-    _save_state(cfg, state, merge_keys=("last_patrol_ts", "last_alerts", "last_remediations", "remediate_runs"))
+    _save_state(cfg, state, merge_keys=patrol_keys + ("last_alerts", "last_remediations", "remediate_runs"))
+    board_line = tunnel_note + board_line
     _append_history(cfg, "patrol", "error" if high_issues else "warn",
                     f"巡检告警（{notify_tier}）", f"{board_line} | push={pushed or 'silent'}{finding_note}")
     _append_board(cfg, "patrol", board_line)
@@ -2369,6 +2590,25 @@ def run_briefing(cfg: dict, *, dry: bool = False, if_due: bool = False, force: b
     return 0 if ok else 1
 
 
+def _invalid_remediations_24h(now_ts: float) -> dict | None:
+    """Count final failures once. Leave legacy causes unknown without corroborating run logs."""
+    reasons = collections.Counter()
+    try:
+        path = evolve_client._data(xc.xiaor_home(), "evolve", "failures.jsonl")
+        for row in evolve_client._rows(path):
+            ts = row.get("ts")
+            if (row.get("source") != "patrol-selfheal"
+                    or row.get("summary") != f"自维护未完全恢复：{INVALID_REMEDIATION}"
+                    or not isinstance(ts, (float, int)) or not now_ts - 86400 < ts <= now_ts):
+                continue
+            detail = row.get("detail")
+            match = re.match(r"reason=([a-z_]{1,32}) \| ", detail) if isinstance(detail, str) else None
+            reasons[match.group(1) if match else "unknown"] += 1
+    except (OSError, ValueError):
+        return None
+    return {"count": sum(reasons.values()), "reasons": dict(reasons)}
+
+
 def run_status(cfg: dict, *, as_json: bool = False, cfg_path: str | None = None) -> int:
     state = _load_state(cfg)
     tz = xc.get_tz(cfg)
@@ -2387,6 +2627,7 @@ def run_status(cfg: dict, *, as_json: bool = False, cfg_path: str | None = None)
         "last_patrol": last_str,
         "recent_briefings": state.get("briefings_sent") or {},
         "recent_history": _recent_history(cfg, limit=5),
+        "invalid_remediations_24h": _invalid_remediations_24h(time.time()),
         "mounted_skills": [s["name"] for s in xc.list_mounted_skills(cfg)],
     }
     if as_json:
@@ -2401,6 +2642,12 @@ def run_status(cfg: dict, *, as_json: bool = False, cfg_path: str | None = None)
             f"• 上次巡检：{info['last_patrol']}",
             f"• 已装配技能：{', '.join(info['mounted_skills']) or '无'}",
         ]
+        review = info["invalid_remediations_24h"]
+        if review is None:
+            lines.append("• 近 24h 自维护失败记录无法读取")
+        elif review["count"]:
+            reasons = "，".join(f"{k} {v} 次" for k, v in review["reasons"].items())
+            lines.append(f"• 近 24h {INVALID_REMEDIATION} {review['count']} 次（{reasons}）")
         if info["recent_history"]:
             last = info["recent_history"][-1]
             lines.append(f"• 最近记录：{last.get('ts', '')} [{last.get('kind', '')}] {last.get('title', '')}")

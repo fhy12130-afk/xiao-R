@@ -530,7 +530,7 @@ def _llm_merge_subjects(payload):
         "规则：同 category 下才可合并；不确定的宁可不合并；返回 JSON `{merges: [{category, from_subject, to_subject}]}`。\n\n"
         + json.dumps(payload, ensure_ascii=False)
     )
-    return _call_agy_json("dream-person-merge", prompt, PERSON_MERGE_SCHEMA, tier="fast", timeout=120)
+    return _call_agy_json("dream-person-merge", prompt, PERSON_MERGE_SCHEMA, tier="fast", timeout=300)
 
 
 def run_memory_dream(dry=False, use_llm=True):
@@ -627,8 +627,9 @@ def run_person_distill_and_evolve(dry=False, use_llm=True):
             proposal = evolve_client.submit_proposal(
                 ROOT, title=f"复盘重复失败：{summary}",
                 source=f"dream-nightly/{today}/{group}",
-                expected=f"核查 {source} 的失败记录，定位「{summary}」在近 24h 出现 {count} 次的原因，并在 {module} 核验诊断覆盖。",
-                modules=[module], acceptance=f"在出现「{summary}」的场景下验证诊断和恢复判断，并记录复核结果。",
+                expected=f"针对 {source} 近 24h 出现 {count} 次的「{summary}」，在 {module} 核验并完善对应的异常诊断、边界保护与恢复判定逻辑（纯代码改进，不依赖写入运行态排查日志）。",
+                modules=[module],
+                acceptance=f"1) 在 {module} 覆盖「{summary}」对应的异常诊断与恢复判定边界；2) 在 tests/ 补充可离线复现该故障模式的单元测试且全部通过，不破坏现有回归测试。",
             )
             lines.append(f"提案 {proposal['id']}" if proposal["ok"] else f"未提交：{proposal.get('error', '未知原因')}")
     except Exception as exc:
