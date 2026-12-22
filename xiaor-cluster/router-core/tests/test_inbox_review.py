@@ -74,6 +74,51 @@ class InboxFixture(unittest.TestCase):
                 "role": role, "content": body, "_proactive": proactive}
 
 
+class WatchCompletionTests(InboxFixture):
+    def complete(self, jid, log):
+        job = self.job(jid, worker="shop-ops")
+        (job / "events.jsonl").write_text(log, encoding="utf-8")
+        (job / "exit").write_text("0")
+        with patch.object(router_core, "workers", return_value=["shop-ops"]):
+            watch.completions(self.c)
+        self.assertEqual(self.c.execute(
+            "select reported from jobs where id=?", (jid,)
+        ).fetchone()[0], 1)
+        return self.c.execute(
+            "select body from events where source=?", ("job:" + jid,)
+        ).fetchone()[0]
+
+    def test_antigravity_response_reaches_inbox_review(self):
+        summary = "库存核对完成。\n有两件商品需要补货。"
+        result = {"event": "result", "result": {"status": "SUCCESS", "response": summary}}
+        body = self.complete("stock", json.dumps(result, ensure_ascii=False) + "\n")
+        self.assertEqual(body, "shop-ops 任务 stock 结束。\n" + summary)
+        inbox.run(self.c)
+        self.gemini.assert_called_once()
+        self.assertIn(body, self.gemini.call_args.args[0])
+
+    def test_last_valid_result_in_64k_tail_for_both_clis(self):
+        # The tail starts inside the progress record, before the complete result lines.
+        progress = json.dumps({"event": "progress", "text": "x" * 70000})
+        for cli, result in (
+            ("claude", {"type": "result", "result": "订单已核对"}),
+            ("agy", {"event": "result", "result": {"response": "订单已核对"}}),
+        ):
+            with self.subTest(cli=cli):
+                log = "\n".join([
+                    progress,
+                    '{"type":"result","result":"earlier"}',
+                    json.dumps(result, ensure_ascii=False),
+                    '{"event":"progress","result":{"response":"ignore"}}',
+                    '{"event":"result","result":"ignore"}',
+                    '{"event":"result","result":{"response":null}}',
+                    'null',
+                    '{"type":"result","result":""}',
+                ]) + "\n"
+                body = self.complete(cli, log)
+                self.assertEqual(body, f"shop-ops 任务 {cli} 结束。\n订单已核对")
+
+
 class InboxReviewTests(InboxFixture):
     def test_late_completion_after_report_and_next_assignment_is_quiet(self):
         self.job("survey", reported=1)

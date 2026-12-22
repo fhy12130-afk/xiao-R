@@ -90,8 +90,15 @@ def completions(c):
                         item = json.loads(l)
                     except (UnicodeError, ValueError):
                         continue
-                    if item.get("type") == "result":
-                        summary = str(item.get("result") or "")
+                    if not isinstance(item, dict):
+                        continue
+                    result = item.get("result")
+                    if item.get("event") == "result" and isinstance(result, dict):
+                        result = result.get("response")
+                    elif item.get("type") != "result":
+                        continue
+                    if isinstance(result, str) and result.strip():
+                        summary = result
         record_event(
             c,
             "job:" + r["id"],
