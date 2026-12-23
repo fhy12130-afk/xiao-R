@@ -64,6 +64,24 @@ def collect(c):
     save(c, "initialized", "1")
 
 
+JOB_SUMMARY_LIMIT = 4500
+
+
+def _seek_completion_tail(stream):
+    # Include the whole record crossing the 64 KiB boundary, even for a long result.
+    block = 65536
+    start = max(0, stream.seek(0, 2) - block)
+    while start:
+        previous = max(0, start - block)
+        stream.seek(previous)
+        newline = stream.read(start - previous).rfind(b"\n")
+        if newline >= 0:
+            start = previous + newline + 1
+            break
+        start = previous
+    stream.seek(start)
+
+
 def completions(c):
     for r in c.execute("select * from jobs where reported=0").fetchall():
         d = ROOT / "jobs" / r["id"]
@@ -84,7 +102,7 @@ def completions(c):
         log = d / "events.jsonl"
         if log.exists():
             with log.open("rb") as f:
-                f.seek(max(0, log.stat().st_size - 65536))
+                _seek_completion_tail(f)
                 for l in f:
                     try:
                         item = json.loads(l)
@@ -99,11 +117,16 @@ def completions(c):
                         continue
                     if isinstance(result, str) and result.strip():
                         summary = result
-        record_event(
-            c,
-            "job:" + r["id"],
-            r["worker"],
-            f"{r['worker']} 任务 {r['id']} {outcome}。\n" + summary[:1100],
+        if len(summary) > JOB_SUMMARY_LIMIT:
+            summary = summary[:JOB_SUMMARY_LIMIT] + f"\n【摘要已截断】完整记录见 {log.absolute()}"
+        body = f"{r['worker']} 任务 {r['id']} {outcome}。\n" + summary
+        # record_event caps the entire body at 2200 characters. Keep its worker
+        # validation and source deduplication while storing the full job report.
+        if r["worker"] not in workers() and r["worker"] != "router":
+            raise ValueError("未知目标")
+        c.execute(
+            "insert or ignore into events(source,worker,body) values(?,?,?)",
+            ("job:" + r["id"], r["worker"], body),
         )
         if r["origin"].startswith("event:") and ok:
             c.execute(

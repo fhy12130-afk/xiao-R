@@ -79,7 +79,7 @@ class WatchCompletionTests(InboxFixture):
         job = self.job(jid, worker="shop-ops")
         (job / "events.jsonl").write_text(log, encoding="utf-8")
         (job / "exit").write_text("0")
-        with patch.object(router_core, "workers", return_value=["shop-ops"]):
+        with patch.object(watch, "workers", return_value=["shop-ops"]):
             watch.completions(self.c)
         self.assertEqual(self.c.execute(
             "select reported from jobs where id=?", (jid,)
@@ -96,6 +96,59 @@ class WatchCompletionTests(InboxFixture):
         inbox.run(self.c)
         self.gemini.assert_called_once()
         self.assertIn(body, self.gemini.call_args.args[0])
+
+    def test_long_summaries_reach_both_batch_reviewers(self):
+        summaries = {
+            "comparison": "商品对比\n" * 600 + "核对完毕",
+            "exact": "货" * 4499 + "📦",
+            "over": "价" * 4500 + "尾",
+        }
+        bodies = []
+        for jid, summary in summaries.items():
+            with self.subTest(jid=jid):
+                result = {"type": "result", "result": summary}
+                body = self.complete(jid, json.dumps(result, ensure_ascii=False) + "\n")
+                expected = f"shop-ops 任务 {jid} 结束。\n" + summary
+                if jid == "over":
+                    log = self.root / "jobs" / jid / "events.jsonl"
+                    expected = f"shop-ops 任务 over 结束。\n{'价' * 4500}\n【摘要已截断】完整记录见 {log.absolute()}"
+                self.assertEqual(body, expected)
+                bodies.append(body)
+
+        (self.root / "model.json").write_text('{"token":"test","model":"test"}')
+        self.gemini.side_effect = RuntimeError("offline")
+        self.claude.return_value = {"stop_reason": "end_turn",
+                                    "content": [{"type": "text", "text": "已读"}]}
+        inbox.run(self.c)
+        self.gemini.assert_called_once()
+        self.claude.assert_called_once()
+        prompt = self.gemini.call_args.args[0]
+        self.assertEqual(self.claude.call_args.args[2]["messages"][0]["content"], prompt)
+        for body in bodies:
+            self.assertIn(body, prompt)
+
+    def test_result_larger_than_log_tail_keeps_prefix_and_path(self):
+        summary = "库存" * 12000
+        result = {"event": "result", "result": {"response": summary}}
+        log = json.dumps({"event": "progress"}) + "\n" + json.dumps(result, ensure_ascii=False) + "\n"
+        body = self.complete("large", log)
+        path = self.root / "jobs" / "large" / "events.jsonl"
+        self.assertEqual(body, "shop-ops 任务 large 结束。\n" + summary[:4500]
+                         + f"\n【摘要已截断】完整记录见 {path.absolute()}")
+
+    def test_completion_rejects_unknown_worker_and_preserves_existing_event(self):
+        job = self.job("retry", worker="shop-ops")
+        (job / "exit").write_text("0")
+        with patch.object(watch, "workers", return_value=[]), self.assertRaises(ValueError):
+            watch.completions(self.c)
+        self.assertEqual(self.c.execute("select reported from jobs").fetchone()[0], 0)
+        self.assertEqual(self.c.execute("select count(*) from events").fetchone()[0], 0)
+
+        self.event("job:retry", "原汇报", worker="shop-ops")
+        with patch.object(watch, "workers", return_value=["shop-ops"]):
+            watch.completions(self.c)
+        self.assertEqual(self.c.execute("select reported from jobs").fetchone()[0], 1)
+        self.assertEqual([row[0] for row in self.c.execute("select body from events")], ["原汇报"])
 
     def test_last_valid_result_in_64k_tail_for_both_clis(self):
         # The tail starts inside the progress record, before the complete result lines.
