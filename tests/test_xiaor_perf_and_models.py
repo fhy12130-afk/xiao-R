@@ -66,9 +66,10 @@ class ModelTieringAndDefaultsTests(unittest.TestCase):
 
         self.assertEqual(memory_daily.FLUSH_MODEL, "gemini-helium-medium")
         ch = xiaor_config.DEFAULT_CONFIG["channels"]
-        self.assertEqual(ch["wechat_debounce_seconds"], 3.0)
-        self.assertEqual(ch["wechat_media_debounce_seconds"], 7.0)
-        self.assertEqual(ch["wechat_interject_debounce_seconds"], 1.5)
+        self.assertEqual(ch["wechat_debounce_seconds"], 8.0)
+        self.assertEqual(ch["wechat_media_debounce_seconds"], 15.0)
+        self.assertEqual(ch["wechat_debounce_max_wait_seconds"], 40.0)
+        self.assertEqual(ch["wechat_interject_debounce_seconds"], 4.0)
         self.assertEqual(
             xiaor_config.DEFAULT_CONFIG["patrol"]["auto_remediate"]["model"],
             "gemini-helium-high",

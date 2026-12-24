@@ -2378,12 +2378,12 @@ def wechat_coalesce_config():
         except (TypeError, ValueError):
             return default
 
-    debounce = _nonneg_float("wechat_debounce_seconds", 3.0)
-    media_debounce = max(debounce, _nonneg_float("wechat_media_debounce_seconds", 7.0))
-    max_wait = max(media_debounce, _nonneg_float("wechat_debounce_max_wait_seconds", 30.0))
+    debounce = _nonneg_float("wechat_debounce_seconds", 8.0)
+    media_debounce = max(debounce, _nonneg_float("wechat_media_debounce_seconds", 15.0))
+    max_wait = max(media_debounce, _nonneg_float("wechat_debounce_max_wait_seconds", 40.0))
     poll = max(0.02, min(_nonneg_float("wechat_debounce_poll_seconds", 0.25), 1.0))
     interject_enabled = bool(ch.get("wechat_interject_enabled", True))
-    interject_debounce = _nonneg_float("wechat_interject_debounce_seconds", 1.5)
+    interject_debounce = _nonneg_float("wechat_interject_debounce_seconds", 4.0)
     try:
         interject_max_rounds = max(0, int(ch.get("wechat_interject_max_rounds", 3)))
     except (TypeError, ValueError):
