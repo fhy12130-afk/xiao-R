@@ -601,7 +601,7 @@ def _prompt(evidence, primary):
 
 def _agy_review(prompt, primary):
     binary = _bin("XIAOR_AGY_TASK_BIN", "agy-task")
-    model = ("gemini-4-neon-high" if primary else
+    model = (os.environ.get("XIAOR_AGY_PRIMARY_MODEL", "gemini-4-neon-xhigh") if primary else
              os.environ.get("XIAOR_AGY_CLAUDE_MODEL", "claude-opus-5-5"))
     with tempfile.TemporaryDirectory(prefix="xiaor-review-") as tmp:
         schema = Path(tmp) / "schema.json"
