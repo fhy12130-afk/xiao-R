@@ -8,7 +8,7 @@ import json, os, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
 AGY_TASK = os.path.expanduser("~/opt/bin/agy-task")
-MODEL = os.environ.get("AUDIT_GEMINI_MODEL", "gemini-4-neon-high")
+MODEL = os.environ.get("AUDIT_GEMINI_MODEL", "gemini-4-neon-xhigh")
 TIMEOUT = int(os.environ.get("AUDIT_GEMINI_TIMEOUT", "1200"))
 
 SCHEMA = {

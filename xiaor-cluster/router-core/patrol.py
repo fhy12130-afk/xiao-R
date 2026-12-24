@@ -1494,7 +1494,7 @@ def _call_agy_remediate(cfg: dict, prompt: str, schema: dict, *,
     bin_dir = xc.resolve_path(cfg, "bin_dir", "~/opt/bin")
     agy_task = bin_dir / "agy-task"
     rem_cfg = (cfg.get("patrol") or {}).get("auto_remediate") or {}
-    model = str(rem_cfg.get("model") or "gemini-4-neon-medium")
+    model = str(rem_cfg.get("model") or "gemini-helium-high")
     primary_lane = str(rem_cfg.get("lane") or "xiaor-bg").strip() or "xiaor-bg"
     timeout_s = int(rem_cfg.get("timeout_seconds", 300))
     tool_stall_s = int(rem_cfg.get("tool_stall_seconds", 120))

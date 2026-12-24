@@ -28,7 +28,7 @@ REF_RE = re.compile(r"（出处 [^）]*）\s*$")
 OWNER_ORIGINS = {"wechat", "terminal", "mac", "workbench"}
 FLUSH_MIN_NEW = 4
 FLUSH_MAX_WAIT = 45 * 60
-FLUSH_MODEL = "gemini-4-carbon-low"
+FLUSH_MODEL = "gemini-helium-medium"
 
 FLUSH_SCHEMA = {
     "type": "object",

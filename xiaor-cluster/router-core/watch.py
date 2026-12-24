@@ -64,47 +64,469 @@ def collect(c):
     save(c, "initialized", "1")
 
 
+JOB_SUMMARY_LIMIT = 4500
+COMPLETION_TAIL_MAX_LOOKBACK = 262144
+COMPLETION_MAX_LINE_BYTES = 524288
+
+_WATCH_PEM_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)",
+    re.DOTALL,
+)
+_WATCH_URL_CRED_RE = re.compile(
+    r"(?i)\b((?:https?|ftps?|s?ftp|ssh|postgres(?:ql)?|mysql|rediss?|mongodb(?:\+srv)?|amqps?|socks[45]h?|wss?)://)([^/\s:@]*):([^/\s@]+)@"
+)
+_WATCH_PIPE_PASS_RE = re.compile(r"(?i)\b(?:echo|printf)[ \t]+[^|\r\n]{1,240}\|[ \t]*(?:[A-Za-z0-9_./-]{0,120}/)?(?:sudo|su|passwd|chpasswd|sshpass)\b")
+_WATCH_COOKIE_RE = re.compile(r"""(?i)(?:"(?:set-)?cookie"[ \t]*:[ \t]*"(?:\\.|[^"\\\r\n])*"|(?:^|[\s,'"( -])(?:set-)?cookie[ \t]*[:=][ \t]*(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^,\r\n}]+))""")
+_WATCH_ENV_SECRET_RE = re.compile(
+    r"""(?i)\b(?:[A-Z0-9_]*_(?:PWD|PASS(?:WD|WORD)?|SECRET|TOKEN|KEY|AUTH|CRED(?:ENTIAL)?)|(?:MYSQL_PWD|PGPASSWORD|SSHPASS|PASSWORD|PASSWD|SECRET|TOKEN|APIKEY|API_KEY|ACCESS_KEY|ACCESSKEY|PRIVATE_KEY|CREDENTIAL|AUTH_TOKEN))=(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|"(?:\\.|[^"\\\r\n])+|'(?:\\.|[^'"\\\r\n])+|(?:\\[^\r\n]|[^\s;&|"'\\])+)"""
+)
+_WATCH_CLI_CMD_RE = re.compile(r"(?i)(?<![A-Za-z0-9_.-])(curl|redis-cli|mysql|mysqldump)(?![A-Za-z0-9_.-])")
+_WATCH_SECRET_RE = re.compile(
+    r"""(?i)(?:authorization[ \t]*[:=][ \t]*(?:bearer|basic|token)[ \t]+\S+|\b(?:bearer|basic)[ \t]+[A-Za-z0-9._~+/=-]{6,}|(?<![A-Za-z0-9_-])(?:--user|--proxy-user|--token|--api[-_]?key|--apikey|--secret|--password|--passwd|--auth|--bearer|--private[-_]?key|--access[-_]?key|--client[-_]?secret|--session[-_]?token|--cookie)(?:=|[ \t]+)(?:"[^"]*"|'[^']*'|[^\s"'\\]+)|(?:-H|--header)[ \t]+(?:"[^"]*(?:authorization|api[-_]?key|cookie|token)[^"]*"|'[^']*(?:authorization|api[-_]?key|cookie|token)[^']*'|[^\s"']*(?:authorization|api[-_]?key|cookie|token)[^\s"']*)|(?:password|passwd|token|secret|api[_-]?key|apikey|access[_-]?key|accesskey|authorization|x-api-key|client[_-]?secret|session[_-]?id|sid)["']?[ \t]*[:=][ \t]*(?:"[^"]*"|'[^']*'|[^\s,;]+)|\b(?:sk-|adm_sc_|cct_|AIza|ghp_|gho_|github_pat_|glpat-|xox[baprs]-|AKIA)[A-Za-z0-9._~+/=-]*|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]+)"""
+)
+_WATCH_SENSITIVE_KEY_RE = re.compile(
+    r"(?i)(?:cookie|authorization|token|secret|passwd|password|mysql_pwd|pgpassword|sshpass|(?:^|[-_])pwd(?:$|[-_])|apikey|api[_-]?key|accesskey|access[_-]?key|session[_-]?id|sessionid|private[_-]?key|privatekey|credential|passphrase|(?:^|[-_])sid(?:$|[-_]))"
+)
+
+
+def _sanitize_utf8(text: str) -> str:
+    return str(text or "").encode("utf-8", "replace").decode("utf-8")
+
+
+def _redact_cli_auth_flags(s: str, placeholder: str = "[REDACTED]") -> str:
+    low = s.lower()
+    if "curl" not in low and "redis-cli" not in low and "mysql" not in low:
+        return s
+    n = len(s)
+    spans = []
+    pos = 0
+    while pos < n:
+        m = _WATCH_CLI_CMD_RE.search(s, pos)
+        if not m:
+            break
+        cmd = m.group(1).lower()
+        i = m.end()
+        expect_val = False
+        while i < n:
+            while i < n and s[i] in " \t":
+                i += 1
+            if i >= n:
+                break
+            ch = s[i]
+            if ch in "\r\n;|&":
+                break
+            if ch == '"' and (i + 1 >= n or s[i + 1] in ",}]\r\n"):
+                break
+            if ch == "'" and (i + 1 < n and s[i + 1] in ",}]"):
+                break
+            tok_start = i
+            in_sq = in_dq = in_ejq = False
+            while i < n:
+                c = s[i]
+                if in_sq:
+                    if c == "'":
+                        in_sq = False
+                    i += 1
+                    continue
+                if in_dq:
+                    if c == "\\" and i + 1 < n:
+                        i += 2
+                        continue
+                    if c == '"':
+                        in_dq = False
+                    i += 1
+                    continue
+                if in_ejq:
+                    if c == "\\" and i + 1 < n and s[i + 1] == '"':
+                        in_ejq = False
+                        i += 2
+                        continue
+                    if c == "\\" and i + 1 < n:
+                        i += 2
+                        continue
+                    i += 1
+                    continue
+                if c in " \t\r\n;|&":
+                    break
+                if c == '"' and (i + 1 >= n or s[i + 1] in ",}]\r\n"):
+                    break
+                if c == "'" and (i + 1 < n and s[i + 1] in ",}]"):
+                    break
+                if c == "'":
+                    in_sq = True
+                    i += 1
+                elif c == '"':
+                    in_dq = True
+                    i += 1
+                elif c == "\\" and i + 1 < n and s[i + 1] == '"':
+                    in_ejq = True
+                    i += 2
+                elif c == "\\" and i + 1 < n:
+                    i += 2
+                else:
+                    i += 1
+            tok_end = i
+            if tok_end == tok_start:
+                i += 1
+                continue
+            tok = s[tok_start:tok_end]
+            if in_sq or in_dq or in_ejq:
+                end_trim = tok_end
+                while end_trim > tok_start and s[end_trim - 1] in '"}]':
+                    end_trim -= 1
+                if expect_val or any(k in tok for k in ("-u", "-U", "--user", "--proxy-user", "-a", "--pass", "-p", "--password")):
+                    spans.append((tok_start, max(tok_start, end_trim)))
+                break
+            if expect_val:
+                spans.append((tok_start, tok_end))
+                expect_val = False
+                continue
+            if cmd == "curl":
+                if tok in ("-u", "-U", "--user", "--proxy-user"):
+                    expect_val = True
+                elif tok.startswith(("--user=", "--proxy-user=")):
+                    spans.append((tok_start + tok.index("=") + 1, tok_end))
+                elif (tok.startswith("-u") or tok.startswith("-U")) and len(tok) > 2:
+                    spans.append((tok_start + (3 if tok[2] == "=" else 2), tok_end))
+                elif tok.startswith("-") and not tok.startswith("--") and len(tok) > 2:
+                    for idx_f, fc in enumerate(tok[1:], 1):
+                        if fc in ("u", "U"):
+                            if idx_f + 1 < len(tok):
+                                spans.append((tok_start + idx_f + 1, tok_end))
+                            else:
+                                expect_val = True
+                            break
+            elif cmd == "redis-cli":
+                if tok in ("-a", "--pass", "--user"):
+                    expect_val = True
+                elif tok.startswith(("--pass=", "--user=")):
+                    spans.append((tok_start + tok.index("=") + 1, tok_end))
+                elif tok.startswith("-a") and len(tok) > 2:
+                    spans.append((tok_start + (3 if tok[2] == "=" else 2), tok_end))
+            elif cmd in ("mysql", "mysqldump"):
+                if tok == "--password":
+                    expect_val = True
+                elif tok.startswith("--password="):
+                    spans.append((tok_start + tok.index("=") + 1, tok_end))
+                elif tok.startswith("-p") and len(tok) > 2:
+                    spans.append((tok_start + (3 if tok[2] == "=" else 2), tok_end))
+        pos = max(i, m.end())
+    if not spans:
+        return s
+    out = []
+    last = 0
+    for st, ed in spans:
+        if st < last:
+            continue
+        out.append(s[last:st])
+        out.append(placeholder)
+        last = ed
+    out.append(s[last:])
+    return "".join(out)
+
+
+def _redact_watch_text(text: str) -> str:
+    if not text:
+        return ""
+    s = _sanitize_utf8(text)
+    s = _WATCH_PEM_RE.sub("[REDACTED_KEY]", s)
+    s = _WATCH_PIPE_PASS_RE.sub("[REDACTED_PIPE_CMD]", s)
+    s = _redact_cli_auth_flags(s, "[REDACTED]")
+    s = _WATCH_URL_CRED_RE.sub(r"\1[REDACTED]@", s)
+    s = _WATCH_COOKIE_RE.sub(" [REDACTED_COOKIE]", s)
+    s = _WATCH_ENV_SECRET_RE.sub("[REDACTED]", s)
+    s = _WATCH_SECRET_RE.sub("[REDACTED]", s)
+    return s
+
+
+def _redact_watch_obj(obj, _depth=0):
+    if _depth > 8:
+        return "[TRUNCATED]"
+    if isinstance(obj, dict):
+        return {
+            _sanitize_utf8(k): (
+                "[REDACTED]" if isinstance(k, str) and _WATCH_SENSITIVE_KEY_RE.search(k)
+                else _redact_watch_obj(v, _depth + 1)
+            )
+            for k, v in list(obj.items())[:100]
+        }
+    if isinstance(obj, list):
+        return [_redact_watch_obj(v, _depth + 1) for v in obj[:100]]
+    if isinstance(obj, str):
+        return _redact_watch_text(obj)
+    return obj
+
+
+def _seek_completion_tail(stream, max_lookback=COMPLETION_TAIL_MAX_LOOKBACK):
+    """Seek near EOF and walk back to a record boundary with a hard lookback cap."""
+    block = 65536
+    end_pos = stream.seek(0, 2)
+    floor = max(0, end_pos - max(block, int(max_lookback)))
+    start = max(0, end_pos - block)
+    truncated = False
+    while start > floor:
+        previous = max(floor, start - block)
+        stream.seek(previous)
+        newline = stream.read(start - previous).rfind(b"\n")
+        if newline >= 0:
+            start = previous + newline + 1
+            break
+        start = previous
+    else:
+        if start > 0:
+            truncated = True
+    stream.seek(start)
+    return truncated
+
+
+def _extract_result_event(item):
+    """Return (matched, biz_ok, summary_text) for agy / Claude / legacy result events."""
+    if not isinstance(item, dict):
+        return False, True, ""
+    if item.get("event") == "result":
+        res = item.get("result")
+        if not isinstance(res, dict):
+            return False, True, ""
+        status = str(res.get("status") or "").strip().upper()
+        err = res.get("error")
+        resp = res.get("response")
+        if not (isinstance(resp, str) and resp.strip()):
+            resp = res.get("text")
+        has_resp = isinstance(resp, str) and bool(resp.strip())
+        if not err and not item.get("is_error") and not status and not has_resp:
+            # Malformed/empty result dict: ignore rather than clobbering a prior valid result in the same turn.
+            return False, True, ""
+        is_err = bool(err) or bool(item.get("is_error")) or (bool(status) and status not in ("SUCCESS", "OK"))
+        if is_err:
+            parts = []
+            if err:
+                parts.append(err if isinstance(err, str) else json.dumps(_redact_watch_obj(err), ensure_ascii=False))
+            if has_resp and resp.strip() not in "".join(parts):
+                parts.append(resp.strip())
+            return True, False, "\n".join(parts).strip() or f"任务结果未确认成功({status or 'ERROR'})"
+        return True, True, resp.strip() if isinstance(resp, str) else ""
+    if item.get("type") == "result":
+        subtype = str(item.get("subtype") or "").strip().lower()
+        term = str(item.get("terminal_reason") or "").strip().lower()
+        term_err = bool(term and term not in ("completed", "end_turn", "stop_sequence", "success"))
+        is_err = (
+            bool(item.get("is_error"))
+            or subtype.startswith("error")
+            or term_err
+        )
+        err = item.get("error")
+        res = item.get("result")
+        if not (isinstance(res, str) and res.strip()):
+            res = item.get("text")
+        if is_err or err:
+            parts = []
+            if err:
+                parts.append(err if isinstance(err, str) else json.dumps(_redact_watch_obj(err), ensure_ascii=False))
+            elif term_err:
+                parts.append(f"terminal_reason={term}")
+            if isinstance(res, str) and res.strip():
+                parts.append(res.strip())
+            return True, False, "\n".join(parts).strip() or "任务返回错误结果"
+        clean_res = res.strip() if isinstance(res, str) else ""
+        if not clean_res and subtype != "success":
+            # Empty result without explicit subtype=="success": ignore so trailing empty lines don't clobber valid text,
+            # while a standalone empty result leaves final_state=="none" (unconfirmed).
+            return False, True, ""
+        return True, True, clean_res
+    if item.get("type") == "turn.completed":
+        return True, True, ""
+    if item.get("type") == "turn.failed":
+        err = item.get("error")
+        etxt = (err if isinstance(err, str) else json.dumps(_redact_watch_obj(err), ensure_ascii=False)) if err else "Codex 回合失败"
+        return True, False, etxt
+    if item.get("type") == "error" or item.get("event") == "error":
+        err = item.get("error") or item.get("message") or item.get("detail")
+        etxt = (err if isinstance(err, str) else json.dumps(_redact_watch_obj(err), ensure_ascii=False)) if err else "任务返回错误事件"
+        return True, False, etxt
+    return False, True, ""
+
+
+def _pid_is_alive(pid_str: str) -> bool:
+    if not pid_str or not pid_str.isdigit():
+        return False
+    pid = int(pid_str)
+    if pid <= 0:
+        return False
+    if Path("/proc").exists():
+        return Path("/proc", pid_str).exists()
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _unit_is_live(jid: str) -> bool:
+    try:
+        r = subprocess.run(
+            ["systemctl", "--user", "show", "--property=LoadState,ActiveState,Job",
+             f"agentctl-job-{jid}.service"], capture_output=True, text=True, timeout=5
+        )
+        if r.returncode != 0:
+            return True  # unreachable manager -> stay conservative
+        props = dict(line.split("=", 1) for line in r.stdout.splitlines() if "=" in line)
+        active = props.get("ActiveState", "")
+        job = props.get("Job", "")
+        return bool(job and job != "0") or active in ("activating", "active", "reloading", "deactivating")
+    except Exception:
+        return True
+
+
+def _resolve_job_terminal_outcome(d: Path):
+    """Return outcome string if job is confirmed terminated, else None (keep retrying)."""
+    end = d / "exit"
+    if end.exists():
+        raw_code = end.read_text(encoding="utf-8", errors="replace").strip()
+        # Empty or non-integer exit file indicates a concurrent write window -> retry next tick.
+        if not re.fullmatch(r"-?\d+", raw_code):
+            return None
+        return "结束" if raw_code == "0" else "失败"
+    if (d / "cancelled").exists():
+        return "已取消"
+    if d.exists() and time.time() - d.stat().st_mtime > 90:
+        pid_file = d / "pid"
+        pgid_file = d / "pgid"
+        pid = pid_file.read_text(encoding="utf-8", errors="replace").strip() if pid_file.exists() else ""
+        pgid = pgid_file.read_text(encoding="utf-8", errors="replace").strip() if pgid_file.exists() else ""
+        if _pid_is_alive(pid) or _pid_is_alive(pgid):
+            return None
+        if (d / "unit").exists():
+            if (d / "launch-unknown").exists() or _unit_is_live(d.name):
+                return None
+        return "已中断"
+    return None
+
+
+def _complete_one_job(c, r, outcome: str):
+    d = ROOT / "jobs" / r["id"]
+    if r["worker"] not in workers() and r["worker"] != "router":
+        raise ValueError("未知目标")
+    ok = outcome == "结束"
+    summary = ""
+    last_codex_msg = ""
+    final_state = "none"  # "none" | "ok" | "error" | "unconfirmed"
+    log = d / "events.jsonl"
+    if log.exists():
+        try:
+            with log.open("rb") as f:
+                if _seek_completion_tail(f):
+                    final_state = "unconfirmed"
+                    summary = ""
+                    last_codex_msg = ""
+                while True:
+                    raw_line = f.readline(COMPLETION_MAX_LINE_BYTES + 1)
+                    if not raw_line:
+                        break
+                    if len(raw_line) > COMPLETION_MAX_LINE_BYTES:
+                        final_state = "unconfirmed"
+                        summary = ""
+                        last_codex_msg = ""
+                        while raw_line and not raw_line.endswith(b"\n"):
+                            raw_line = f.readline(65536)
+                        continue
+                    stripped_line = raw_line.strip()
+                    if not stripped_line:
+                        continue
+                    try:
+                        item = json.loads(stripped_line)
+                    except (UnicodeError, ValueError, RecursionError):
+                        if stripped_line.startswith(b"{"):
+                            final_state = "unconfirmed"
+                            summary = ""
+                            last_codex_msg = ""
+                        continue
+                    if not isinstance(item, dict):
+                        continue
+                    ev_k = item.get("event")
+                    ty_k = item.get("type")
+                    if ty_k == "item.completed" and isinstance(item.get("item"), dict):
+                        it_c = item["item"]
+                        if it_c.get("type") == "agent_message" and isinstance(it_c.get("text"), str) and it_c["text"].strip():
+                            last_codex_msg = it_c["text"].strip()
+                    matched, item_ok, item_text = _extract_result_event(item)
+                    if matched:
+                        final_state = "ok" if item_ok else "error"
+                        if ty_k == "turn.completed" and not item_text and last_codex_msg:
+                            summary = last_codex_msg
+                        else:
+                            summary = item_text
+                    elif ev_k in ("init", "step_update") or ty_k in (
+                        "system", "stream_event", "thread.started", "turn.started", "assistant", "item.started",
+                    ):
+                        if ev_k == "init" or ty_k in ("system", "thread.started", "turn.started"):
+                            final_state = "none"
+                            summary = ""
+                            last_codex_msg = ""
+                        elif final_state in ("ok", "error"):
+                            final_state = "none"
+                            summary = ""
+        except Exception:
+            final_state = "unconfirmed"
+            summary = ""
+            last_codex_msg = ""
+    else:
+        final_state = "unconfirmed"
+    if ok and final_state == "error":
+        ok = False
+        outcome = "失败"
+    elif ok and final_state != "ok":
+        ok = False
+        outcome = "结束（最终结果待核实）"
+        summary = ""
+    summary = _redact_watch_text(summary)
+    if len(summary) > JOB_SUMMARY_LIMIT:
+        summary = summary[:JOB_SUMMARY_LIMIT] + f"\n【摘要已截断】完整记录见 {log.absolute()}"
+    elif final_state not in ("ok", "error"):
+        summary = (summary + "\n" if summary else "") + f"【日志缺少有效最终结果（可能为空、过长或损坏），原事件未自动结案】完整记录见 {log.absolute()}"
+    body = _sanitize_utf8(f"{r['worker']} 任务 {r['id']} {outcome}。\n" + summary)
+    c.execute(
+        "insert or ignore into events(source,worker,body) values(?,?,?)",
+        ("job:" + r["id"], r["worker"], body),
+    )
+    if r["origin"].startswith("event:") and ok:
+        c.execute(
+            "update events set status='closed' where id=?",
+            (r["origin"].split(":")[1],),
+        )
+    c.execute("update jobs set reported=1 where id=?", (r["id"],))
+    c.commit()
+
+
 def completions(c):
     for r in c.execute("select * from jobs where reported=0").fetchall():
         d = ROOT / "jobs" / r["id"]
-        end = d / "exit"
-        if end.exists():
-            outcome = "结束" if end.read_text().strip() == "0" else "失败"
-        elif (d / "cancelled").exists():
-            outcome = "已取消"
-        elif d.exists() and time.time() - d.stat().st_mtime > 90:
-            pid = (d / "pid").read_text().strip() if (d / "pid").exists() else ""
-            if pid.isdigit() and Path("/proc", pid).exists():
-                continue
-            outcome = "已中断"
-        else:
+        try:
+            outcome = _resolve_job_terminal_outcome(d)
+        except Exception:
+            # Terminal status not confirmed (e.g. transient PID/stat read error); retry on next tick.
             continue
-        ok = outcome == "结束"
-        summary = ""
-        log = d / "events.jsonl"
-        if log.exists():
-            with log.open("rb") as f:
-                f.seek(max(0, log.stat().st_size - 65536))
-                for l in f:
-                    try:
-                        item = json.loads(l)
-                    except (UnicodeError, ValueError):
-                        continue
-                    if item.get("type") == "result":
-                        summary = str(item.get("result") or "")
-        record_event(
-            c,
-            "job:" + r["id"],
-            r["worker"],
-            f"{r['worker']} 任务 {r['id']} {outcome}。\n" + summary[:1100],
-        )
-        if r["origin"].startswith("event:") and ok:
-            c.execute(
-                "update events set status='closed' where id=?",
-                (r["origin"].split(":")[1],),
+        if outcome is None:
+            continue
+        try:
+            _complete_one_job(c, r, outcome)
+        except ValueError:
+            c.rollback()
+            raise
+        except Exception as exc:
+            # Confirmed-terminated job hit unexpected parse/write error: degrade safely without blocking siblings.
+            c.rollback()
+            body = _sanitize_utf8(
+                f"{r['worker']} 任务 {r['id']} 结束（日志解析异常待核实：{type(exc).__name__}）。"
             )
-        c.execute("update jobs set reported=1 where id=?", (r["id"],))
-        c.commit()
+            if r["worker"] in workers() or r["worker"] == "router":
+                c.execute(
+                    "insert or ignore into events(source,worker,body) values(?,?,?)",
+                    ("job:" + r["id"], r["worker"], body),
+                )
+            c.execute("update jobs set reported=1 where id=?", (r["id"],))
+            c.commit()
 
 
 def quiet_hours():

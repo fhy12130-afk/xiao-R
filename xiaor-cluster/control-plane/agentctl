@@ -11,6 +11,7 @@
   sessions <target>           该 target 的会话列表
   transcript <target> <sid>   一段会话的历史（归一化）
   todos <target>              最新 TodoWrite + 任务板
+  progress [target|job]       0-token 实时任务进度速查（支持 --json）
   job-state <job>             查询单个后台任务的状态
   send <target> ...           派一次活（stream-json 直接透传）
   newworker <名字> [kind]     新建 worker（调 wnew）
@@ -204,13 +205,14 @@ def _agy_get_cooldown():
 
 
 def _agy_set_cooldown(model, err_text):
-    m = re.search(r"Resets in\s+(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?", err_text or "", re.I)
+    clean_err = _sanitize_utf8(err_text)
+    m = re.search(r"Resets in\s+(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?", clean_err, re.I)
     if m and any(m.groups()):
         sec = max(120, min(int(m.group(1) or 0) * 3600 + int(m.group(2) or 0) * 60 + int(m.group(3) or 0) + 30, 6 * 3600))
     else:
         sec = 1800
     d = {"until": time.time() + sec, "until_str": time.strftime("%F %T", time.localtime(time.time() + sec)),
-         "model": model, "reason": (err_text or "")[:240]}
+         "model": _sanitize_utf8(model), "reason": clean_err[:240]}
     os.makedirs(AGY_STATE, exist_ok=True)
     with open(AGY_COOLDOWN + ".lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -219,7 +221,7 @@ def _agy_set_cooldown(model, err_text):
             return current
         tmp = f"{AGY_COOLDOWN}.{os.getpid()}.tmp"
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(d, f, ensure_ascii=False, indent=2)
+            json.dump(_sanitize_json_obj(d), f, ensure_ascii=False, indent=2)
         os.replace(tmp, AGY_COOLDOWN)
     return d
 
@@ -248,7 +250,7 @@ def _agy_usage_counts():
 
 def _agy_append_usage(rec):
     os.makedirs(AGY_STATE, exist_ok=True)
-    line = json.dumps(rec, ensure_ascii=False) + "\n"
+    line = json.dumps(_sanitize_json_obj(rec), ensure_ascii=False) + "\n"
     with open(AGY_USAGE + ".lock", "a") as lk:
         fcntl.flock(lk, fcntl.LOCK_EX)
         with open(AGY_USAGE, "a", encoding="utf-8") as f:
@@ -560,13 +562,14 @@ def _gemini_session_path(worker_name, sid):
 
 
 def _append_gemini_entry(path, obj, mtime=None):
-    with open(path, "a", encoding="utf-8") as fh:
-        fh.write(json.dumps(obj, ensure_ascii=False) + "\n")
     try:
+        clean_obj = _redact_preserve_obj(_sanitize_json_obj(obj))
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(clean_obj, ensure_ascii=False) + "\n")
         os.chmod(path, 0o600)
         if mtime is not None:
             os.utime(path, (mtime, mtime))
-    except OSError:
+    except (OSError, ValueError, TypeError):
         pass
 
 
@@ -1181,14 +1184,14 @@ def cmd_transcript(args):
             if text_blocks:
                 msgs.append({"role": m.get("role", t), "blocks": text_blocks,
                              "ts": o.get("timestamp", "")})
-    json.dump({
+    json.dump(_redact_preserve_obj(_sanitize_json_obj({
         "id": session_id_of(path),
         "cursor": cursor,
         "model": model,
         "messages": msgs[-limit:],
         "tokens": used,
         "percent": round(used * 100.0 / CLAUDE_CTX_WINDOW, 1),
-    }, sys.stdout, ensure_ascii=False)
+    })), sys.stdout, ensure_ascii=False)
 
 
 def cmd_todos(args):
@@ -1817,6 +1820,7 @@ def cmd_send(args, fifo=None):
                         yield tail
                     break
 
+    agy_plain_err_tail = ""
     try:
         for line in _iter_stdout():
             sys.stdout.write(line)
@@ -1825,8 +1829,9 @@ def cmd_send(args, fifo=None):
                 agy_out_tail = (agy_out_tail + line)[-4000:]
             if agy_nd_fh is not None:
                 try:
-                    agy_nd_fh.write(line if line.endswith("\n") else line + "\n")
-                except OSError:
+                    clean_nd = _sanitize_utf8(line)
+                    agy_nd_fh.write(clean_nd if clean_nd.endswith("\n") else clean_nd + "\n")
+                except (OSError, ValueError):
                     pass
             if kind == "gemini":
                 try:
@@ -1861,7 +1866,7 @@ def cmd_send(args, fifo=None):
                                         "type": "tool_use",
                                         "id": f"agy-step-{_si}",
                                         "name": agy_tool_active,
-                                        "input": _ti.get("parameters") or {},
+                                        "input": _redact_progress_obj(_ti.get("parameters") or {}),
                                     })
                             elif _su.get("step_type") == "tool" and _su.get("state") == "DONE":
                                 agy_tool_active = ""
@@ -1870,7 +1875,10 @@ def cmd_send(args, fifo=None):
                         elif _et == "result" and isinstance(_gev.get("result"), dict):
                             agy_tool_active = ""
                             agy_last_res = _gev["result"]
+                        elif _et == "error":
+                            agy_plain_err_tail = (agy_plain_err_tail + "\n" + _redact_brief(_gev, 400))[-4000:]
                 except ValueError:
+                    agy_plain_err_tail = (agy_plain_err_tail + line)[-4000:]
                     pass
             flat = line.replace(" ", "")
             _lk = _leaked_assistant(line) if '"type":"assistant"' in flat else None
@@ -1974,28 +1982,40 @@ def cmd_send(args, fifo=None):
                     },
                 })
         ok = (not agy_stalled_reason and p.returncode == 0 and res_obj.get("status") == "SUCCESS")
-        err_msg = agy_stalled_reason or str(res_obj.get("error") or err.strip()[-300:] or "")
-        low_all = (err_msg + "\n" + agy_out_tail).lower()
+        raw_res_err = res_obj.get("error")
+        raw_res_resp = res_obj.get("response") or res_obj.get("text") or ""
         if agy_stalled_reason:
-            st = "stalled"
-        elif not ok and any(k in low_all for k in (
-            "resource_exhausted", "429", "quota reached", "rate limit",
-            "too many requests", "temporarily blocked", "suspended", "verify your account",
-        )):
-            _agy_set_cooldown(model, err_msg or agy_out_tail[-240:])
-            st = "cooldown"
+            err_msg = _redact_brief(agy_stalled_reason, 300)
+        elif raw_res_err is not None and raw_res_err != "":
+            err_msg = _redact_brief(raw_res_err, 300)
+        elif not ok and isinstance(raw_res_resp, str) and raw_res_resp.strip():
+            err_msg = _redact_brief(raw_res_resp, 300)
         else:
-            st = "ok" if ok else "error"
-        rec_u = {
-            "ts": time.time(), "name": f"agentctl:{name}", "tier": "exec",
-            "model": model, "status": st, "seconds": sec,
-            "usage": res_obj.get("usage") or {},
-            "error": "" if ok else err_msg[:300],
-        }
-        if agy_run_base:
-            rec_u["log"] = agy_run_base
-        _agy_append_usage(rec_u)
-        agy_lock_fh = _release_agy_lock(agy_lock_fh)
+            red_err_full = _redact_brief(err, len(err) + 64)
+            err_msg = red_err_full[-300:] if len(red_err_full) > 300 else red_err_full
+        # Never scan tool-event JSON stdout for 429; only inspect failure envelope, explicit error events, plain non-JSON stdout, and stderr.
+        quota_tail = "" if res_obj else agy_plain_err_tail
+        quota_resp = raw_res_resp if (not ok and isinstance(raw_res_resp, str)) else ""
+        try:
+            if agy_stalled_reason:
+                st = "stalled"
+            elif not ok and _is_agy_quota_err(res_obj if res_obj else raw_res_err, err_msg, err, quota_tail, fail_resp=quota_resp):
+                # Never write raw agy_out_tail into shared cooldown reason; fall back to fixed safe text.
+                _agy_set_cooldown(model, err_msg or "触发配额/限流保护（详见本机运行日志）")
+                st = "cooldown"
+            else:
+                st = "ok" if ok else "error"
+            rec_u = {
+                "ts": time.time(), "name": f"agentctl:{name}", "tier": "exec",
+                "model": model, "status": st, "seconds": sec,
+                "usage": res_obj.get("usage") or {},
+                "error": "" if ok else err_msg[:300],
+            }
+            if agy_run_base:
+                rec_u["log"] = agy_run_base
+            _agy_append_usage(rec_u)
+        finally:
+            agy_lock_fh = _release_agy_lock(agy_lock_fh)
         if agy_stalled_reason:
             sys.stderr.write(agy_stalled_reason + "\n")
             return 124
@@ -3306,7 +3326,7 @@ def job_state(jid):
     if os.path.exists(jpath(jid, 'cancelled')):
         return 'cancelled'
     code = jread(jid, 'exit')
-    if code != '':
+    if code != '' and re.fullmatch(r'-?\d+', code):
         return 'done' if code == '0' else 'failed'
     pid = jread(jid, 'pid') or jread(jid, 'pgid')
     if pid.isdigit():
@@ -3771,8 +3791,10 @@ def run_worker(jid):
         except Exception as e:
             sys.stderr.write(f'runner retry: {e}\n')
             code = 1
-    with open(d + '/exit', 'w') as f:
+    exit_tmp = f"{d}/exit.{os.getpid()}.tmp"
+    with open(exit_tmp, 'w', encoding='utf-8') as f:
         f.write(str(code))
+    os.replace(exit_tmp, d + '/exit')
     return 0
 
 
@@ -3979,10 +4001,10 @@ def cmd_inject(args):
 def _job_prompt_preview(jid, limit=60):
     try:
         with open(jpath(jid, 'prompt.txt'), encoding='utf-8', errors='replace') as f:
-            raw = f.read(512)
+            raw = f.read(2048)
     except OSError:
         return ''
-    return ' '.join(raw.split())[:limit]
+    return _redact_brief(raw, limit)
 
 
 def _job_live_status(jid):
@@ -4010,6 +4032,551 @@ def _job_live_status(jid):
                 return str(obj.get('status') or 'running'), str(obj.get('message') or '')
             return 'running', ''
     return 'running', ''
+
+
+_PROGRESS_PEM_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)",
+    re.DOTALL,
+)
+_PROGRESS_URL_CRED_RE = re.compile(
+    r"(?i)\b((?:https?|ftps?|s?ftp|ssh|postgres(?:ql)?|mysql|rediss?|mongodb(?:\+srv)?|amqps?|socks[45]h?|wss?)://)([^/\s:@]*):([^/\s@]+)@"
+)
+_PROGRESS_PIPE_PASS_RE = re.compile(r"(?i)\b(?:echo|printf)[ \t]+[^|\r\n]{1,240}\|[ \t]*(?:[A-Za-z0-9_./-]{0,120}/)?(?:sudo|su|passwd|chpasswd|sshpass)\b")
+_PROGRESS_COOKIE_RE = re.compile(r"""(?i)(?:"(?:set-)?cookie"[ \t]*:[ \t]*"(?:\\.|[^"\\\r\n])*"|(?:^|[\s,'"( -])(?:set-)?cookie[ \t]*[:=][ \t]*(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^,\r\n}]+))""")
+_PROGRESS_ENV_SECRET_RE = re.compile(
+    r"""(?i)\b(?:[A-Z0-9_]*_(?:PWD|PASS(?:WD|WORD)?|SECRET|TOKEN|KEY|AUTH|CRED(?:ENTIAL)?)|(?:MYSQL_PWD|PGPASSWORD|SSHPASS|PASSWORD|PASSWD|SECRET|TOKEN|APIKEY|API_KEY|ACCESS_KEY|ACCESSKEY|PRIVATE_KEY|CREDENTIAL|AUTH_TOKEN))=(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|"(?:\\.|[^"\\\r\n])+|'(?:\\.|[^'"\\\r\n])+|(?:\\[^\r\n]|[^\s;&|"'\\])+)"""
+)
+_PROGRESS_CLI_CMD_RE = re.compile(r"(?i)(?<![A-Za-z0-9_.-])(curl|redis-cli|mysql|mysqldump)(?![A-Za-z0-9_.-])")
+_PROGRESS_SECRET_RE = re.compile(
+    r"""(?i)(?:authorization[ \t]*[:=][ \t]*(?:bearer|basic|token)[ \t]+\S+|\b(?:bearer|basic)[ \t]+[A-Za-z0-9._~+/=-]{6,}|(?<![A-Za-z0-9_-])(?:--user|--proxy-user|--token|--api[-_]?key|--apikey|--secret|--password|--passwd|--auth|--bearer|--private[-_]?key|--access[-_]?key|--client[-_]?secret|--session[-_]?token|--cookie)(?:=|[ \t]+)(?:"[^"]*"|'[^']*'|[^\s"'\\]+)|(?:-H|--header)[ \t]+(?:"[^"]*(?:authorization|api[-_]?key|cookie|token)[^"]*"|'[^']*(?:authorization|api[-_]?key|cookie|token)[^']*'|[^\s"']*(?:authorization|api[-_]?key|cookie|token)[^\s"']*)|(?:password|passwd|token|secret|api[_-]?key|apikey|access[_-]?key|accesskey|authorization|x-api-key|client[_-]?secret|session[_-]?id|sid)["']?[ \t]*[:=][ \t]*(?:"[^"]*"|'[^']*'|[^\s,;]+)|\b(?:sk-|adm_sc_|cct_|AIza|ghp_|gho_|github_pat_|glpat-|xox[baprs]-|AKIA)[A-Za-z0-9._~+/=-]*|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]+)"""
+)
+_PROGRESS_SENSITIVE_KEY_RE = re.compile(
+    r"(?i)(?:cookie|authorization|token|secret|passwd|password|mysql_pwd|pgpassword|sshpass|(?:^|[-_])pwd(?:$|[-_])|apikey|api[_-]?key|accesskey|access[_-]?key|session[_-]?id|sessionid|private[_-]?key|privatekey|credential|passphrase|(?:^|[-_])sid(?:$|[-_]))"
+)
+_AGY_HTTP_429_RE = re.compile(r"(?i)\b(?:http(?:/[12](?:\.\d)?)?[ \t]+|status(?:_?code)?[ \t]*[:=][ \t]*|code[ \t]*[:=][ \t]*)429\b")
+
+
+def _sanitize_utf8(val):
+    return str(val or "").encode("utf-8", "replace").decode("utf-8")
+
+
+def _sanitize_json_obj(obj, _depth=0):
+    if _depth > 16:
+        return "[TRUNCATED]"
+    if isinstance(obj, str):
+        return _sanitize_utf8(obj)
+    if isinstance(obj, dict):
+        return {_sanitize_utf8(k): _sanitize_json_obj(v, _depth + 1) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_sanitize_json_obj(v, _depth + 1) for v in obj]
+    return obj
+
+
+def _redact_cli_auth_flags(s, placeholder="[REDACTED]"):
+    low = s.lower()
+    if "curl" not in low and "redis-cli" not in low and "mysql" not in low:
+        return s
+    n = len(s)
+    spans = []
+    pos = 0
+    while pos < n:
+        m = _PROGRESS_CLI_CMD_RE.search(s, pos)
+        if not m:
+            break
+        cmd = m.group(1).lower()
+        i = m.end()
+        expect_val = False
+        while i < n:
+            while i < n and s[i] in " \t":
+                i += 1
+            if i >= n:
+                break
+            ch = s[i]
+            if ch in "\r\n;|&":
+                break
+            if ch == '"' and (i + 1 >= n or s[i + 1] in ",}]\r\n"):
+                break
+            if ch == "'" and (i + 1 < n and s[i + 1] in ",}]"):
+                break
+            tok_start = i
+            in_sq = in_dq = in_ejq = False
+            while i < n:
+                c = s[i]
+                if in_sq:
+                    if c == "'":
+                        in_sq = False
+                    i += 1
+                    continue
+                if in_dq:
+                    if c == "\\" and i + 1 < n:
+                        i += 2
+                        continue
+                    if c == '"':
+                        in_dq = False
+                    i += 1
+                    continue
+                if in_ejq:
+                    if c == "\\" and i + 1 < n and s[i + 1] == '"':
+                        in_ejq = False
+                        i += 2
+                        continue
+                    if c == "\\" and i + 1 < n:
+                        i += 2
+                        continue
+                    i += 1
+                    continue
+                if c in " \t\r\n;|&":
+                    break
+                if c == '"' and (i + 1 >= n or s[i + 1] in ",}]\r\n"):
+                    break
+                if c == "'" and (i + 1 < n and s[i + 1] in ",}]"):
+                    break
+                if c == "'":
+                    in_sq = True
+                    i += 1
+                elif c == '"':
+                    in_dq = True
+                    i += 1
+                elif c == "\\" and i + 1 < n and s[i + 1] == '"':
+                    in_ejq = True
+                    i += 2
+                elif c == "\\" and i + 1 < n:
+                    i += 2
+                else:
+                    i += 1
+            tok_end = i
+            if tok_end == tok_start:
+                i += 1
+                continue
+            tok = s[tok_start:tok_end]
+            if in_sq or in_dq or in_ejq:
+                end_trim = tok_end
+                while end_trim > tok_start and s[end_trim - 1] in '"}]':
+                    end_trim -= 1
+                if expect_val or any(k in tok for k in ("-u", "-U", "--user", "--proxy-user", "-a", "--pass", "-p", "--password")):
+                    spans.append((tok_start, max(tok_start, end_trim)))
+                break
+            if expect_val:
+                spans.append((tok_start, tok_end))
+                expect_val = False
+                continue
+            if cmd == "curl":
+                if tok in ("-u", "-U", "--user", "--proxy-user"):
+                    expect_val = True
+                elif tok.startswith(("--user=", "--proxy-user=")):
+                    spans.append((tok_start + tok.index("=") + 1, tok_end))
+                elif (tok.startswith("-u") or tok.startswith("-U")) and len(tok) > 2:
+                    spans.append((tok_start + (3 if tok[2] == "=" else 2), tok_end))
+                elif tok.startswith("-") and not tok.startswith("--") and len(tok) > 2:
+                    for idx_f, fc in enumerate(tok[1:], 1):
+                        if fc in ("u", "U"):
+                            if idx_f + 1 < len(tok):
+                                spans.append((tok_start + idx_f + 1, tok_end))
+                            else:
+                                expect_val = True
+                            break
+            elif cmd == "redis-cli":
+                if tok in ("-a", "--pass", "--user"):
+                    expect_val = True
+                elif tok.startswith(("--pass=", "--user=")):
+                    spans.append((tok_start + tok.index("=") + 1, tok_end))
+                elif tok.startswith("-a") and len(tok) > 2:
+                    spans.append((tok_start + (3 if tok[2] == "=" else 2), tok_end))
+            elif cmd in ("mysql", "mysqldump"):
+                if tok == "--password":
+                    expect_val = True
+                elif tok.startswith("--password="):
+                    spans.append((tok_start + tok.index("=") + 1, tok_end))
+                elif tok.startswith("-p") and len(tok) > 2:
+                    spans.append((tok_start + (3 if tok[2] == "=" else 2), tok_end))
+        pos = max(i, m.end())
+    if not spans:
+        return s
+    out = []
+    last = 0
+    for st, ed in spans:
+        if st < last:
+            continue
+        out.append(s[last:st])
+        out.append(placeholder)
+        last = ed
+    out.append(s[last:])
+    return "".join(out)
+
+
+def _extract_status_codes(obj, _depth=0):
+    codes = set()
+    if _depth > 6:
+        return codes
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            kl = str(k).lower()
+            if kl == "usage":
+                continue
+            if kl in ("status", "statuscode", "status_code", "code", "http_status", "httpstatus"):
+                try:
+                    iv = int(v)
+                    if iv in (401, 403, 429):
+                        codes.add(iv)
+                except (TypeError, ValueError, OverflowError):
+                    pass
+            elif isinstance(v, (dict, list)):
+                codes |= _extract_status_codes(v, _depth + 1)
+    elif isinstance(obj, list):
+        for it in obj[:20]:
+            codes |= _extract_status_codes(it, _depth + 1)
+    return codes
+
+
+def _is_agy_quota_err(raw_err, err_msg="", stderr_text="", out_tail="", *, fail_resp=""):
+    if 429 in _extract_status_codes(raw_err):
+        return True
+    hay = "\n".join(str(x or "") for x in (err_msg, fail_resp[:1500], stderr_text[-2000:], out_tail[-4000:])).lower()
+    if _AGY_HTTP_429_RE.search(hay):
+        return True
+    return any(k in hay for k in (
+        "resource_exhausted", "quota reached", "rate limit",
+        "too many requests", "temporarily blocked", "suspended", "verify your account", "quota exceeded",
+    ))
+
+
+def _redact_text_preserve_lines(val):
+    s = _sanitize_utf8(val)
+    if not s:
+        return ""
+    s = _PROGRESS_PEM_RE.sub("[REDACTED_KEY]", s)
+    s = _PROGRESS_PIPE_PASS_RE.sub("[REDACTED_PIPE_CMD]", s)
+    s = _redact_cli_auth_flags(s, "[REDACTED]")
+    s = _PROGRESS_URL_CRED_RE.sub(r"\1[REDACTED]@", s)
+    s = _PROGRESS_COOKIE_RE.sub(" [REDACTED_COOKIE]", s)
+    s = _PROGRESS_ENV_SECRET_RE.sub("[REDACTED]", s)
+    s = _PROGRESS_SECRET_RE.sub("[REDACTED]", s)
+    return s
+
+
+def _redact_preserve_obj(obj, _depth=0):
+    if _depth > 16:
+        return "[TRUNCATED]"
+    if isinstance(obj, dict):
+        return {
+            _sanitize_utf8(k): ("[REDACTED]" if isinstance(k, str) and _PROGRESS_SENSITIVE_KEY_RE.search(k) else _redact_preserve_obj(v, _depth + 1))
+            for k, v in obj.items()
+        }
+    if isinstance(obj, list):
+        return [_redact_preserve_obj(v, _depth + 1) for v in obj]
+    if isinstance(obj, str):
+        return _redact_text_preserve_lines(obj)
+    return obj
+
+
+def _redact_brief(val, limit=140):
+    if isinstance(val, (dict, list)):
+        val = json.dumps(_redact_progress_obj(val), ensure_ascii=False)
+    s = _redact_text_preserve_lines(val)
+    if not s:
+        return ""
+    s = " ".join(s.split())
+    return s[:limit]
+
+
+def _redact_progress_obj(obj, _depth=0):
+    if _depth > 12:
+        return "[TRUNCATED]"
+    if isinstance(obj, dict):
+        return {
+            k: ("[REDACTED]" if isinstance(k, str) and _PROGRESS_SENSITIVE_KEY_RE.search(k) else _redact_progress_obj(v, _depth + 1))
+            for k, v in list(obj.items())[:100]
+        }
+    if isinstance(obj, list):
+        return [_redact_progress_obj(v, _depth + 1) for v in obj[:100]]
+    if isinstance(obj, str):
+        return _redact_brief(obj, len(obj) + 64)
+    return obj
+
+
+def _safe_float_ts(val, fallback):
+    try:
+        if isinstance(val, bool):
+            return float(fallback)
+        f = float(val)
+        return f if (f == f and abs(f) != float("inf")) else float(fallback)
+    except (TypeError, ValueError, OverflowError):
+        return float(fallback)
+
+
+def _inspect_job_progress(jid, now=None):
+    """0-token fast summary of one job's events.jsonl (agy / Claude / Codex compatible)."""
+    now = now or time.time()
+    m = job_meta(jid)
+    st = job_state(jid)
+    a = m.get("args") or []
+    model = a[a.index("--model") + 1] if ("--model" in a and a.index("--model") + 1 < len(a)) else "默认"
+    started = _safe_float_ts(m.get("started"), now)
+    ev_path = jpath(jid, "events.jsonl")
+    idle_s = -1
+    steps = 0
+    tool_calls = 0
+    active_tools = {}
+    seen_tool_keys = set()
+    recent_actions = []
+    action_idx_by_key = {}
+    last_text = ""
+    if os.path.isfile(ev_path):
+        try:
+            st_info = os.stat(ev_path)
+            idle_s = max(0, int(now - st_info.st_mtime))
+            with open(ev_path, "rb") as f:
+                sz = st_info.st_size
+                if sz > 131072:
+                    f.seek(sz - 131072)
+                    f.readline()
+                raw = f.read().decode("utf-8", "replace")
+            for idx, line in enumerate(raw.splitlines()):
+                try:
+                    line = line.strip()
+                    if not line or not line.startswith("{"):
+                        continue
+                    ev = json.loads(line)
+                    if not isinstance(ev, dict):
+                        continue
+                    et = ev.get("event") or ev.get("type")
+                    if et == "step_update" and isinstance(ev.get("step_update"), dict):
+                        su = ev["step_update"]
+                        stype = su.get("step_type")
+                        sstate = su.get("state")
+                        if stype == "agent_response" and sstate == "DONE":
+                            steps += 1
+                            td = (su.get("text_delta") or "").strip()
+                            if td:
+                                last_text = _redact_brief(td, 160)
+                        elif stype == "tool":
+                            tinfo = su.get("tool_info") if isinstance(su.get("tool_info"), dict) else {}
+                            tn = str(su.get("tool_name") or tinfo.get("name") or "tool")
+                            params = tinfo.get("parameters") if isinstance(tinfo.get("parameters"), dict) else {}
+                            arg = params.get("CommandLine") or params.get("Path") or params.get("command") or ""
+                            label = f"{tn}: {_redact_brief(arg, 90)}" if arg else tn
+                            sidx = su.get("step_index")
+                            tkey = f"agy:{sidx}" if sidx is not None else f"agy:{tn}:{idx}"
+                            if sstate == "ACTIVE":
+                                is_new = sidx is None or tkey not in seen_tool_keys
+                                if is_new:
+                                    tool_calls += 1
+                                    seen_tool_keys.add(tkey)
+                                    action_idx_by_key[tkey] = len(recent_actions)
+                                    recent_actions.append(f"▶ {label}")
+                                active_tools[tkey] = (tn, label)
+                            elif sstate in ("DONE", "ERROR"):
+                                dur = su.get("duration_seconds")
+                                dstr = f" ({float(dur):.1f}s)" if isinstance(dur, (int, float)) else ""
+                                matched_key = None
+                                ambiguous = False
+                                if sidx is not None:
+                                    matched_key = tkey if tkey in active_tools else None
+                                else:
+                                    exact = [k for k, (atn, albl) in active_tools.items() if atn == tn and albl == label] if arg else []
+                                    if len(exact) == 1:
+                                        matched_key = exact[0]
+                                    else:
+                                        same_name = [k for k, (atn, _) in active_tools.items() if atn == tn]
+                                        if len(same_name) == 1:
+                                            matched_key = same_name[0]
+                                        elif len(same_name) > 1:
+                                            ambiguous = True
+                                            matched_key = same_name[0]
+                                            for k_amb in same_name[1:]:
+                                                active_tools[k_amb] = (tn, f"{tn} (并行中)")
+                                prev_pair = active_tools.pop(matched_key, None) if matched_key is not None else None
+                                prev_label = prev_pair[1] if prev_pair else None
+                                is_err = (sstate == "ERROR") or bool(tinfo.get("error") or tinfo.get("is_error") or su.get("error"))
+                                mark = "✗" if is_err else "✓"
+                                if ambiguous:
+                                    action_idx_by_key.pop(matched_key, None)
+                                    recent_actions.append(f"{mark} {tn} (并行之一){dstr}")
+                                else:
+                                    final_label = label if arg else (prev_label or label)
+                                    pos = action_idx_by_key.pop(matched_key or tkey, None)
+                                    if pos is not None and 0 <= pos < len(recent_actions):
+                                        recent_actions[pos] = f"{mark} {final_label}{dstr}"
+                                    else:
+                                        recent_actions.append(f"{mark} {final_label}{dstr}")
+                    elif et in ("item.started", "item.completed") and isinstance(ev.get("item"), dict):
+                        it = ev["item"]
+                        it_type = it.get("type")
+                        it_id = str(it.get("id") or f"codex:{idx}")
+                        tkey = f"codex:{it_id}"
+                        if it_type == "command_execution":
+                            cmd_arg = it.get("command") or ""
+                            label = f"Bash: {_redact_brief(cmd_arg, 90)}" if cmd_arg else "Bash"
+                            if et == "item.started":
+                                if tkey not in seen_tool_keys:
+                                    tool_calls += 1
+                                    seen_tool_keys.add(tkey)
+                                    action_idx_by_key[tkey] = len(recent_actions)
+                                    recent_actions.append(f"▶ {label}")
+                                active_tools[tkey] = ("Bash", label)
+                            else:
+                                if tkey not in seen_tool_keys:
+                                    tool_calls += 1
+                                    seen_tool_keys.add(tkey)
+                                prev_pair = active_tools.pop(tkey, None)
+                                prev_label = prev_pair[1] if prev_pair else None
+                                final_label = label if cmd_arg else (prev_label or label)
+                                is_err = (it.get("exit_code") or 0) != 0
+                                mark = "✗" if is_err else "✓"
+                                pos = action_idx_by_key.pop(tkey, None)
+                                if pos is not None and 0 <= pos < len(recent_actions):
+                                    recent_actions[pos] = f"{mark} {final_label}"
+                                else:
+                                    recent_actions.append(f"{mark} {final_label}")
+                        elif et == "item.completed" and it_type == "agent_message":
+                            steps += 1
+                            txt = it.get("text")
+                            if isinstance(txt, str) and txt.strip():
+                                last_text = _redact_brief(txt, 160)
+                    elif et in ("turn.completed", "turn.failed", "turn.started", "init"):
+                        active_tools.clear()
+                        action_idx_by_key.clear()
+                        if et in ("turn.started", "init"):
+                            seen_tool_keys.clear()
+                            recent_actions.clear()
+                            last_text = ""
+                        elif et == "turn.failed" and ev.get("error"):
+                            last_text = f"[ERROR] {_redact_brief(ev.get('error'), 140)}"[:160]
+                    elif et == "result":
+                        active_tools.clear()
+                        action_idx_by_key.clear()
+                        res = ev.get("result")
+                        if isinstance(res, dict):
+                            err = res.get("error")
+                            rtxt = res.get("response") or res.get("text")
+                            status = str(res.get("status") or "").upper()
+                            if err or (status and status not in ("SUCCESS", "OK")):
+                                err_disp = _redact_brief(err, 140) if err is not None else _redact_brief(rtxt or status, 140)
+                                last_text = f"[ERROR] {err_disp}"[:160]
+                            elif rtxt:
+                                last_text = _redact_brief(rtxt, 160)
+                            else:
+                                last_text = ""
+                        elif isinstance(res, str):
+                            last_text = _redact_brief(res, 160) if res.strip() else ""
+                        elif ev.get("error"):
+                            last_text = f"[ERROR] {_redact_brief(ev.get('error'), 140)}"[:160]
+                    elif et == "assistant" and isinstance(ev.get("message"), dict):
+                        steps += 1
+                        for blk in (ev["message"].get("content") or []):
+                            if not isinstance(blk, dict):
+                                continue
+                            if blk.get("type") == "tool_use":
+                                tool_calls += 1
+                                tn = str(blk.get("name") or "tool")
+                                inp = blk.get("input") if isinstance(blk.get("input"), dict) else {}
+                                arg = inp.get("command") or inp.get("file_path") or inp.get("path") or ""
+                                recent_actions.append(f"• {tn}: {_redact_brief(arg, 90)}" if arg else f"• {tn}")
+                            elif blk.get("type") == "text" and blk.get("text"):
+                                last_text = _redact_brief(blk["text"], 160)
+                except Exception:
+                    continue
+        except OSError:
+            pass
+    if st != "running":
+        active_tools.clear()
+    active_list = [lbl for _, lbl in active_tools.values()]
+    active_tool = active_list[-1] + (f" (+{len(active_list)-1})" if len(active_list) > 1 else "") if active_list else ""
+    return {
+        "id": jid,
+        "target": m.get("target") or "?",
+        "state": st,
+        "model": model,
+        "running_min": round(max(0.0, now - started) / 60.0, 1),
+        "idle_s": idle_s,
+        "steps": steps,
+        "tool_calls": tool_calls,
+        "active_tool": active_tool,
+        "active_tools": active_list,
+        "recent_actions": recent_actions[-4:],
+        "last_text": last_text,
+        "prompt": _job_prompt_preview(jid, 120),
+    }
+
+
+def cmd_progress(args):
+    """progress [target|job_id] [--json] [--recent-min N]：0-token 一键查活任务与近期完成进度。"""
+    as_json = "--json" in args
+    recent_min = 30.0
+    filt = None
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--json":
+            i += 1
+            continue
+        if a == "--recent-min" and i + 1 < len(args):
+            try:
+                recent_min = max(0.0, float(args[i + 1]))
+            except ValueError:
+                pass
+            i += 2
+            continue
+        if not a.startswith("-") and filt is None:
+            filt = a
+        i += 1
+
+    now = time.time()
+    rows = []
+    is_job_id = bool(filt and re.fullmatch(r"[0-9]{8}-[0-9]{6}-[0-9a-f]{6}", filt))
+    if is_job_id:
+        if os.path.isdir(os.path.join(JOBS, filt)):
+            try:
+                rows.append(_inspect_job_progress(filt, now=now))
+            except Exception:
+                pass
+    elif os.path.isdir(JOBS):
+        names = sorted(os.listdir(JOBS), reverse=True)
+        finished_seen = 0
+        for j in names:
+            try:
+                if not os.path.isdir(os.path.join(JOBS, j)):
+                    continue
+                st = job_state(j)
+                if st == "running":
+                    m = job_meta(j)
+                    if filt and m.get("target") != filt:
+                        continue
+                    rows.append(_inspect_job_progress(j, now=now))
+                else:
+                    if finished_seen >= 40:
+                        continue
+                    m = job_meta(j)
+                    if filt and m.get("target") != filt:
+                        continue
+                    ev_p = jpath(j, "events.jsonl")
+                    mtime = os.path.getmtime(ev_p) if os.path.isfile(ev_p) else _safe_float_ts(m.get("started"), 0.0)
+                    if (now - mtime) > recent_min * 60.0:
+                        continue
+                    finished_seen += 1
+                    rows.append(_inspect_job_progress(j, now=now))
+            except Exception:
+                continue
+
+    if as_json:
+        json.dump(rows, sys.stdout, ensure_ascii=False, indent=2)
+        print()
+        return 0
+    if not rows:
+        print(f"当前无在跑或近 {int(recent_min)} 分钟内结束的任务" + (f"（筛选：{filt}）" if filt else ""))
+        return 0
+    for r in rows:
+        tag = "运行中" if r["state"] == "running" else f"已结束({r['state']})"
+        print(f"[{tag}] {r['id']} | {r['target']} | {r['model']} | {r['running_min']}m | {r['steps']}步/{r['tool_calls']}工具 | {r['idle_s']}s前有事件")
+        if r["prompt"]:
+            print(f"  任务：{r['prompt']}")
+        if r["active_tool"]:
+            print(f"  当前正在跑：{r['active_tool']}")
+        elif r["recent_actions"]:
+            print(f"  最近动作：{' ; '.join(r['recent_actions'][-3:])}")
+        if r["last_text"]:
+            print(f"  最新输出：{r['last_text']}")
+    return 0
 
 
 def cmd_jobs(args):
@@ -4316,6 +4883,8 @@ def main():
         return cmd_inject(args) or 0
     if sub == "jobs":
         return cmd_jobs(args) or 0
+    if sub == "progress":
+        return cmd_progress(args) or 0
     if sub == "job-state":
         if len(args) != 1 or not re.fullmatch(r"[0-9]{8}-[0-9]{6}-[0-9a-f]{6}", args[0]):
             return fail("invalid job id")

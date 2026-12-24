@@ -1732,17 +1732,17 @@ def test_wechat_strip_current_turns_dedupes_merged_batch(router_db):
     ]
 
 
-def test_wechat_default_debounce_is_8s_and_interject_defaults(router_db, monkeypatch):
+def test_wechat_default_debounce_and_interject_defaults(router_db, monkeypatch):
     core, _ = router_db
     monkeypatch.delenv("ROUTER_WECHAT_NO_DEBOUNCE", raising=False)
     monkeypatch.setattr(core.xc, "load_config", lambda *a, **kw: {"channels": {}})
     cfg = core.wechat_coalesce_config()
     assert cfg["enabled"] is True
-    assert cfg["debounce"] == 8.0
-    assert cfg["media_debounce"] == 15.0
-    assert cfg["max_wait"] == 40.0
+    assert cfg["debounce"] == 3.0
+    assert cfg["media_debounce"] == 7.0
+    assert cfg["max_wait"] == 30.0
     assert cfg["interject_enabled"] is True
-    assert cfg["interject_debounce"] == 4.0
+    assert cfg["interject_debounce"] == 1.5
     assert cfg["interject_max_rounds"] == 3
 
 

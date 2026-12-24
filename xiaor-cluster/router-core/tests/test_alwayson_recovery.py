@@ -97,12 +97,13 @@ class GeminiRecoveryTests(unittest.TestCase):
         with self.log.open("a", encoding="utf-8") as stream:
             stream.write('{"stdout":"Bash: fake-command", "stderr":"timeout fake-reason"}\n')
             stream.write('{"output":{"tool":"fake-tool"},"result":{"reason":"fake-result"}}\n')
-        self.assertEqual(alwayson._agy_abort_summary(self.abort), {
-            "status": "stalled",
-            "最后调用": "Bash patrol-dubias --[已脱敏]",
-            "中止原因": "工具卡住，tool stalled after 1200s",
-            "日志中最近成功的工具": "save_report",
-        })
+        got = alwayson._agy_abort_summary(self.abort)
+        self.assertEqual(got["status"], "stalled")
+        self.assertEqual(got["中止原因"], "工具卡住，tool stalled after 1200s")
+        self.assertEqual(got["日志中最近成功的工具"], "save_report")
+        self.assertIn("Bash", got["最后调用"])
+        self.assertIn("patrol-dubias", got["最后调用"])
+        self.assertNotIn("secret-value", got["最后调用"])
 
     def test_abort_summary_ignores_partial_first_line_and_symlinks(self):
         self.log.write_text('{"stdout":"' + "x" * 40000 + ' Bash: fake-command timeout"}\n',

@@ -767,7 +767,7 @@ def tool(c, name, args, origin, sid="", user_text="", *, event_id=None, tz=None)
     raise ValueError("未知工具")
 
 
-def ask(c, sid, text, origin, *, review=None, long=False):
+def ask(c, sid, text, origin, *, review=None, long=False, model_override=None):
     if not text.strip():
         raise ValueError("消息为空")
     _ask_t0 = time.time()
@@ -805,9 +805,9 @@ def ask(c, sid, text, origin, *, review=None, long=False):
                 m = re.search(r"\(([^)]+\.md)\)\s*[—\-–:：]*\s*(.*)", s)
                 if m:
                     fn, desc = m.group(1), m.group(2).strip()
-                    compact_lines.append(f"- {fn}: {desc[:22]}")
-        mem_txt = "\n".join(compact_lines)[:5000] if compact_lines else index.read_text()[:4200]
-        sysmsg += ("\n\n## 共享记忆目录（共全部专题，需细节时用 read_file 读 "
+                    compact_lines.append(f"- {fn}: {desc[:14]}")
+        mem_txt = "\n".join(compact_lines)[:2400] if compact_lines else index.read_text()[:2200]
+        sysmsg += ("\n\n## 共享记忆目录（细节走 memory_search 或 read_file "
                    + str(mem_dir) + "/<文件名>）\n" + mem_txt)
     sysmsg += (f"\n\n## 查资料\n回答项目进展、实验结论、某件事怎么定的，先用 find_text / read_file 查原文件，"
                f"不要只凭看板末尾或待办摘要。常用：各 worker 结果目录（{ROOT}/workers/<名>/tree/results/）与看板全文（{BOARD}/<名>.md）、"
@@ -910,6 +910,8 @@ def ask(c, sid, text, origin, *, review=None, long=False):
             chat_kw = {}
             if ictx is not None:
                 chat_kw["interject_ctx"] = ictx
+            if model_override:
+                chat_kw["model_override"] = model_override
             return alwayson.chat_with_gemini(
                 c,
                 sid,
@@ -1585,7 +1587,12 @@ def run_selfrun(c, tid):
     retry_key = f"selfrun-retry:{tid}"
     status = "done"
     try:
-        reply = ask(c, f"self-{tid}", text, "wechat", long=True)
+        self_model = (
+            os.environ.get("ROUTER_SELFTASK_MODEL", "gemini-4-neon-xhigh")
+            if kind == "selftask"
+            else os.environ.get("ROUTER_SELF_CHECK_MODEL", "gemini-helium-high")
+        )
+        reply = ask(c, f"self-{tid}", text, "wechat", long=True, model_override=self_model)
     except Exception as e:
         retries = int(setting(c, retry_key, "0") or "0")
         if _is_transient_selfrun_error(e) and retries < SELFRUN_MAX_RETRIES:
@@ -1603,14 +1610,15 @@ def run_selfrun(c, tid):
             )
             return "deferred"
         status = "failed"
+        safe_err = alwayson._brief_evidence(str(e), 240)
         with contextlib.suppress(Exception):
             evolve_client.record_failure(
                 ROOT,
                 "selfrun",
                 f"后台任务 T{tid} 执行失败",
-                f"{type(e).__name__}: {str(e)[:240]}",
+                f"{type(e).__name__}: {safe_err}",
             )
-        reply = (f"{callname}，后台任务 T{tid} 没做完：{str(e)[:160]}" if kind == "selftask" else "[SILENT]")
+        reply = (f"{callname}，后台任务 T{tid} 没做完：{safe_err[:160]}" if kind == "selftask" else "[SILENT]")
     with c:
         c.execute("delete from settings where k=?", (retry_key,))
     out = (reply or "").strip()
@@ -2370,12 +2378,12 @@ def wechat_coalesce_config():
         except (TypeError, ValueError):
             return default
 
-    debounce = _nonneg_float("wechat_debounce_seconds", 8.0)
-    media_debounce = max(debounce, _nonneg_float("wechat_media_debounce_seconds", 15.0))
-    max_wait = max(media_debounce, _nonneg_float("wechat_debounce_max_wait_seconds", 40.0))
+    debounce = _nonneg_float("wechat_debounce_seconds", 3.0)
+    media_debounce = max(debounce, _nonneg_float("wechat_media_debounce_seconds", 7.0))
+    max_wait = max(media_debounce, _nonneg_float("wechat_debounce_max_wait_seconds", 30.0))
     poll = max(0.02, min(_nonneg_float("wechat_debounce_poll_seconds", 0.25), 1.0))
     interject_enabled = bool(ch.get("wechat_interject_enabled", True))
-    interject_debounce = _nonneg_float("wechat_interject_debounce_seconds", 4.0)
+    interject_debounce = _nonneg_float("wechat_interject_debounce_seconds", 1.5)
     try:
         interject_max_rounds = max(0, int(ch.get("wechat_interject_max_rounds", 3)))
     except (TypeError, ValueError):
@@ -2620,7 +2628,8 @@ def wechat_log(event, **kw):
     try:
         path = xc.resolve_path(xc.load_config(), "router_logs_dir", "router/logs") / "wechat.log"
         path.parent.mkdir(parents=True, exist_ok=True)
-        rec = {"time": datetime.datetime.now().strftime("%F %T"), "event": event, **kw}
+        now_ts = time.time()
+        rec = {"ts": round(now_ts, 3), "time": datetime.datetime.fromtimestamp(now_ts).strftime("%F %T"), "event": event, **kw}
         with path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     except Exception:
@@ -2719,6 +2728,12 @@ def _deliver_wechat_reply(path, item, *, allow_send=True):
         "sent": "ok",
         "agy_logs": item.get("agy_logs", []),
     }
+    try:
+        recv_ts = float(item.get("received")) if item.get("received") is not None else None
+        if recv_ts is not None and recv_ts > 0:
+            done_kw["e2e_seconds"] = round(max(0.0, time.time() - recv_ts), 1)
+    except (TypeError, ValueError):
+        pass
     if item.get("merged_count", 1) > 1:
         done_kw["merged"] = item["merged_count"]
     if item.get("interject_count"):
@@ -2984,7 +2999,7 @@ def run_wechat_queue(c):
                     reply = handle(c, "wechat-owner", item["text"], "wechat")
                 except Exception as e:
                     status = "error"
-                    reply = f"主人，这条我没处理好：{str(e)[:160]}。过程记在日志里了，你可以再发一次。"
+                    reply = f"主人，这条我没处理好：{alwayson._brief_evidence(str(e), 160)}。过程记在日志里了，你可以再发一次。"
                 finally:
                     with contextlib.suppress(OSError):
                         active_marker.unlink()

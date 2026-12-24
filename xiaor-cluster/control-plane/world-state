@@ -18,7 +18,7 @@
   world-state --show [scope]   # 读取快照（超过 180s 自动刷新）；scope=all|gpu|hpc|infra|workers|research|models
   world-state --fresh [scope]  # 强制立刻刷新并打印指定维度
 """
-import argparse, base64, fcntl, glob, json, os, re, shlex, shutil, sqlite3, subprocess, sys, time
+import argparse, base64, fcntl, glob, json, os, re, shlex, shutil, sqlite3, stat, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -313,6 +313,377 @@ def probe_infra():
             "hub_disks": disks, "hub_mem": mem, "services": svcs, "mem_sync": mem_sync}
 
 
+_PEM_BLOCK_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)",
+    re.DOTALL,
+)
+_URL_CRED_RE = re.compile(
+    r"(?i)\b((?:https?|ftps?|s?ftp|ssh|postgres(?:ql)?|mysql|rediss?|mongodb(?:\+srv)?|amqps?|socks[45]h?|wss?)://)([^/\s:@]*):([^/\s@]+)@"
+)
+_PIPE_PASS_RE = re.compile(r"(?i)\b(?:echo|printf)[ \t]+[^|\r\n]{1,240}\|[ \t]*(?:[A-Za-z0-9_./-]{0,120}/)?(?:sudo|su|passwd|chpasswd|sshpass)\b")
+_COOKIE_HDR_RE = re.compile(r"""(?i)(?:"(?:set-)?cookie"[ \t]*:[ \t]*"(?:\\.|[^"\\\r\n])*"|(?:^|[\s,'"( -])(?:set-)?cookie[ \t]*[:=][ \t]*(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^,\r\n}]+))""")
+_ENV_SECRET_RE = re.compile(
+    r"""(?i)\b(?:[A-Z0-9_]*_(?:PWD|PASS(?:WD|WORD)?|SECRET|TOKEN|KEY|AUTH|CRED(?:ENTIAL)?)|(?:MYSQL_PWD|PGPASSWORD|SSHPASS|PASSWORD|PASSWD|SECRET|TOKEN|APIKEY|API_KEY|ACCESS_KEY|ACCESSKEY|PRIVATE_KEY|CREDENTIAL|AUTH_TOKEN))=(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|"(?:\\.|[^"\\\r\n])+|'(?:\\.|[^'"\\\r\n])+|(?:\\[^\r\n]|[^\s;&|"'\\])+)"""
+)
+_CLI_CMD_RE = re.compile(r"(?i)(?<![A-Za-z0-9_.-])(curl|redis-cli|mysql|mysqldump)(?![A-Za-z0-9_.-])")
+_JOB_SECRET_RE = re.compile(
+    r"""(?i)(?:authorization[ \t]*[:=][ \t]*(?:bearer|basic|token)[ \t]+\S+|\b(?:bearer|basic)[ \t]+[A-Za-z0-9._~+/=-]{6,}|(?<![A-Za-z0-9_-])(?:--user|--proxy-user|--token|--api[-_]?key|--apikey|--secret|--password|--passwd|--auth|--bearer|--private[-_]?key|--access[-_]?key|--client[-_]?secret|--session[-_]?token|--cookie)(?:=|[ \t]+)(?:"[^"]*"|'[^']*'|[^\s"'\\]+)|(?:-H|--header)[ \t]+(?:"[^"]*(?:authorization|api[-_]?key|cookie|token)[^"]*"|'[^']*(?:authorization|api[-_]?key|cookie|token)[^']*'|[^\s"']*(?:authorization|api[-_]?key|cookie|token)[^\s"']*)|(?:password|passwd|token|secret|api[_-]?key|apikey|access[_-]?key|accesskey|authorization|x-api-key|client[_-]?secret|session[_-]?id|sid)["']?[ \t]*[:=][ \t]*(?:"[^"]*"|'[^']*'|[^\s,;]+)|\b(?:sk-|adm_sc_|cct_|AIza|ghp_|gho_|github_pat_|glpat-|xox[baprs]-|AKIA)[A-Za-z0-9._~+/=-]*|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]+)"""
+)
+_SENSITIVE_PATH_PARTS = (".env", "secret", "token", "passwd", "password", "credential", "id_rsa", "id_ed25519", ".pem", ".key")
+_PUBLIC_CMD_ALLOWLIST = frozenset({
+    "pytest", "python3", "python", "go", "git", "shopctl", "agentctl",
+    "world-state", "docker", "systemctl", "ls", "rg", "grep", "find", "diff", "ssh",
+})
+_PUBLIC_SUBCMD_ALLOWLIST = frozenset({
+    "audit", "dubias", "dubias-matrix", "cctest", "status", "ps", "logs",
+    "list", "diff", "show", "progress", "targets", "accounts", "groups",
+    "test", "build", "vet", "check", "restart", "is-active", "log",
+})
+
+
+def _redact_cli_auth_flags(s, placeholder="[REDACTED]"):
+    low = s.lower()
+    if "curl" not in low and "redis-cli" not in low and "mysql" not in low:
+        return s
+    n = len(s)
+    spans = []
+    pos = 0
+    while pos < n:
+        m = _CLI_CMD_RE.search(s, pos)
+        if not m:
+            break
+        cmd = m.group(1).lower()
+        i = m.end()
+        expect_val = False
+        while i < n:
+            while i < n and s[i] in " \t":
+                i += 1
+            if i >= n:
+                break
+            ch = s[i]
+            if ch in "\r\n;|&":
+                break
+            if ch == '"' and (i + 1 >= n or s[i + 1] in ",}]\r\n"):
+                break
+            if ch == "'" and (i + 1 < n and s[i + 1] in ",}]"):
+                break
+            tok_start = i
+            in_sq = in_dq = in_ejq = False
+            while i < n:
+                c = s[i]
+                if in_sq:
+                    if c == "'":
+                        in_sq = False
+                    i += 1
+                    continue
+                if in_dq:
+                    if c == "\\" and i + 1 < n:
+                        i += 2
+                        continue
+                    if c == '"':
+                        in_dq = False
+                    i += 1
+                    continue
+                if in_ejq:
+                    if c == "\\" and i + 1 < n and s[i + 1] == '"':
+                        in_ejq = False
+                        i += 2
+                        continue
+                    if c == "\\" and i + 1 < n:
+                        i += 2
+                        continue
+                    i += 1
+                    continue
+                if c in " \t\r\n;|&":
+                    break
+                if c == '"' and (i + 1 >= n or s[i + 1] in ",}]\r\n"):
+                    break
+                if c == "'" and (i + 1 < n and s[i + 1] in ",}]"):
+                    break
+                if c == "'":
+                    in_sq = True
+                    i += 1
+                elif c == '"':
+                    in_dq = True
+                    i += 1
+                elif c == "\\" and i + 1 < n and s[i + 1] == '"':
+                    in_ejq = True
+                    i += 2
+                elif c == "\\" and i + 1 < n:
+                    i += 2
+                else:
+                    i += 1
+            tok_end = i
+            if tok_end == tok_start:
+                i += 1
+                continue
+            tok = s[tok_start:tok_end]
+            if in_sq or in_dq or in_ejq:
+                end_trim = tok_end
+                while end_trim > tok_start and s[end_trim - 1] in '"}]':
+                    end_trim -= 1
+                if expect_val or any(k in tok for k in ("-u", "-U", "--user", "--proxy-user", "-a", "--pass", "-p", "--password")):
+                    spans.append((tok_start, max(tok_start, end_trim)))
+                break
+            if expect_val:
+                spans.append((tok_start, tok_end))
+                expect_val = False
+                continue
+            if cmd == "curl":
+                if tok in ("-u", "-U", "--user", "--proxy-user"):
+                    expect_val = True
+                elif tok.startswith(("--user=", "--proxy-user=")):
+                    spans.append((tok_start + tok.index("=") + 1, tok_end))
+                elif (tok.startswith("-u") or tok.startswith("-U")) and len(tok) > 2:
+                    spans.append((tok_start + (3 if tok[2] == "=" else 2), tok_end))
+                elif tok.startswith("-") and not tok.startswith("--") and len(tok) > 2:
+                    for idx_f, fc in enumerate(tok[1:], 1):
+                        if fc in ("u", "U"):
+                            if idx_f + 1 < len(tok):
+                                spans.append((tok_start + idx_f + 1, tok_end))
+                            else:
+                                expect_val = True
+                            break
+            elif cmd == "redis-cli":
+                if tok in ("-a", "--pass", "--user"):
+                    expect_val = True
+                elif tok.startswith(("--pass=", "--user=")):
+                    spans.append((tok_start + tok.index("=") + 1, tok_end))
+                elif tok.startswith("-a") and len(tok) > 2:
+                    spans.append((tok_start + (3 if tok[2] == "=" else 2), tok_end))
+            elif cmd in ("mysql", "mysqldump"):
+                if tok == "--password":
+                    expect_val = True
+                elif tok.startswith("--password="):
+                    spans.append((tok_start + tok.index("=") + 1, tok_end))
+                elif tok.startswith("-p") and len(tok) > 2:
+                    spans.append((tok_start + (3 if tok[2] == "=" else 2), tok_end))
+        pos = max(i, m.end())
+    if not spans:
+        return s
+    out = []
+    last = 0
+    for st, ed in spans:
+        if st < last:
+            continue
+        out.append(s[last:st])
+        out.append(placeholder)
+        last = ed
+    out.append(s[last:])
+    return "".join(out)
+
+
+def _redact_secret_text(val):
+    s = str(val or "").encode("utf-8", "replace").decode("utf-8")
+    if not s:
+        return ""
+    s = _PEM_BLOCK_RE.sub("[REDACTED_KEY]", s)
+    s = _PIPE_PASS_RE.sub("[REDACTED_PIPE_CMD]", s)
+    s = _redact_cli_auth_flags(s, "[REDACTED]")
+    s = _URL_CRED_RE.sub(r"\1[REDACTED]@", s)
+    s = _COOKIE_HDR_RE.sub(" [REDACTED_COOKIE]", s)
+    s = _ENV_SECRET_RE.sub("[REDACTED]", s)
+    s = _JOB_SECRET_RE.sub("[REDACTED]", s)
+    return " ".join(s.split())
+
+
+def _safe_public_tool_arg(tool_name, params):
+    """Return strictly allowlisted, secret-safe public hints for shared LIVE-STATE boards."""
+    if not isinstance(params, dict):
+        return ""
+    cmd = params.get("CommandLine") or params.get("command") or ""
+    if cmd and isinstance(cmd, str):
+        red = _redact_secret_text(cmd)
+        try:
+            raw_tokens = shlex.split(red)
+        except ValueError:
+            return ""
+        if not raw_tokens:
+            return ""
+        first = raw_tokens[0]
+        if "=" in first and not first.startswith("-"):
+            return ""
+        base = os.path.basename(first)
+        if base not in _PUBLIC_CMD_ALLOWLIST:
+            return ""
+        parts = [base]
+        for tok in raw_tokens[1:]:
+            if tok in ("|", "&&", "||", ";") or tok.startswith("-") or "=" in tok or "/" in tok or ":" in tok or "[REDACTED" in tok:
+                break
+            low = tok.lower()
+            if low in _PUBLIC_SUBCMD_ALLOWLIST:
+                parts.append(low)
+                if len(parts) >= 3:
+                    break
+            else:
+                break
+        return " ".join(parts)[:36]
+    path = params.get("Path") or params.get("file_path") or params.get("path") or ""
+    if path and isinstance(path, str):
+        red_p = _redact_secret_text(path)
+        if any(part in red_p.lower() for part in _SENSITIVE_PATH_PARTS):
+            return "[sensitive-path]"
+        parts = [p for p in red_p.replace("\\", "/").split("/") if p]
+        return "/".join(parts[-2:])[:36] if parts else ""
+    return ""
+
+
+def _is_reg_non_symlink(path):
+    try:
+        st = os.lstat(path)
+        return stat.S_ISREG(st.st_mode)
+    except OSError:
+        return False
+
+
+def _is_dir_non_symlink(path):
+    try:
+        st = os.lstat(path)
+        return stat.S_ISDIR(st.st_mode)
+    except OSError:
+        return False
+
+
+def _read_reg_small(path, max_bytes=4096):
+    if not _is_reg_non_symlink(path):
+        return ""
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return ""
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return ""
+        chunks = []
+        rem = max_bytes
+        while rem > 0:
+            buf = os.read(fd, rem)
+            if not buf:
+                break
+            chunks.append(buf)
+            rem -= len(buf)
+        return b"".join(chunks).decode("utf-8", "replace")
+    except OSError:
+        return ""
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _job_tail_summary(ev_path):
+    """Fast bounded tail read of a running job's events.jsonl (agy / Claude / Codex)."""
+    steps, tools = 0, 0
+    active_tools = {}
+    seen_tool_keys = set()
+    last_act = ""
+    if not _is_reg_non_symlink(ev_path):
+        return steps, tools, ""
+    try:
+        sz = os.path.getsize(ev_path)
+        with open(ev_path, "rb") as f:
+            if sz > 65536:
+                f.seek(sz - 65536)
+                f.readline()
+            raw = f.read().decode("utf-8", "replace")
+        for idx, line in enumerate(raw.splitlines()):
+            try:
+                s = line.strip()
+                if not s or not s.startswith("{"):
+                    continue
+                ev = json.loads(s)
+                if not isinstance(ev, dict):
+                    continue
+                et = ev.get("event") or ev.get("type")
+                if et == "step_update" and isinstance(ev.get("step_update"), dict):
+                    su = ev["step_update"]
+                    st_t, state = su.get("step_type"), su.get("state")
+                    if st_t == "agent_response" and state == "DONE":
+                        steps += 1
+                    elif st_t == "tool":
+                        tinfo = su.get("tool_info") if isinstance(su.get("tool_info"), dict) else {}
+                        tn = str(su.get("tool_name") or tinfo.get("name") or "tool")
+                        params = tinfo.get("parameters") if isinstance(tinfo.get("parameters"), dict) else {}
+                        hint = _safe_public_tool_arg(tn, params)
+                        lbl = f"{tn}({hint})" if hint else tn
+                        sidx = su.get("step_index")
+                        tkey = f"agy:{sidx}" if sidx is not None else f"agy:{tn}:{idx}"
+                        if state == "ACTIVE":
+                            if sidx is None or tkey not in seen_tool_keys:
+                                tools += 1
+                                seen_tool_keys.add(tkey)
+                            active_tools[tkey] = (tn, lbl)
+                            last_act = f"在跑 {lbl}"
+                        elif state in ("DONE", "ERROR"):
+                            if sidx is not None:
+                                active_tools.pop(tkey, None)
+                            else:
+                                exact = [k for k, (atn, albl) in active_tools.items() if atn == tn and albl == lbl] if hint else []
+                                if len(exact) == 1:
+                                    active_tools.pop(exact[0], None)
+                                else:
+                                    same_name = [k for k, (atn, _) in active_tools.items() if atn == tn]
+                                    if len(same_name) == 1:
+                                        active_tools.pop(same_name[0], None)
+                                    elif len(same_name) > 1:
+                                        # Ambiguous completion without step_index or unique hint: generalize remaining tools.
+                                        active_tools.pop(same_name[0], None)
+                                        for k_amb in same_name[1:]:
+                                            active_tools[k_amb] = (tn, tn)
+                            is_err = (state == "ERROR") or bool(tinfo.get("error") or tinfo.get("is_error") or su.get("error"))
+                            last_act = f"{'报错' if is_err else '完成'} {lbl}"
+                elif et in ("result", "turn.completed", "turn.failed"):
+                    active_tools.clear()
+                    last_act = "报错 轮次失败" if et == "turn.failed" else "已结束"
+                elif et in ("turn.started", "init"):
+                    active_tools.clear()
+                    seen_tool_keys.clear()
+                    last_act = ""
+                elif et in ("item.started", "item.completed") and isinstance(ev.get("item"), dict):
+                    it = ev["item"]
+                    it_type = it.get("type")
+                    it_id = str(it.get("id") or f"codex:{idx}")
+                    tkey = f"codex:{it_id}"
+                    if it_type == "command_execution":
+                        hint = _safe_public_tool_arg("Bash", {"command": it.get("command") or ""})
+                        lbl = f"Bash({hint})" if hint else "Bash"
+                        if et == "item.started":
+                            if tkey not in seen_tool_keys:
+                                tools += 1
+                                seen_tool_keys.add(tkey)
+                            active_tools[tkey] = ("Bash", lbl)
+                            last_act = f"在跑 {lbl}"
+                        else:
+                            if tkey not in seen_tool_keys:
+                                tools += 1
+                                seen_tool_keys.add(tkey)
+                            active_tools.pop(tkey, None)
+                            is_err = (it.get("exit_code") or 0) != 0
+                            last_act = f"{'报错' if is_err else '完成'} {lbl}"
+                    elif et == "item.completed" and it_type == "agent_message":
+                        steps += 1
+                elif et == "assistant" and isinstance(ev.get("message"), dict):
+                    steps += 1
+                    for blk in (ev["message"].get("content") or []):
+                        if isinstance(blk, dict) and blk.get("type") == "tool_use":
+                            tools += 1
+                            tn = str(blk.get("name") or "tool")
+                            hint = _safe_public_tool_arg(tn, blk.get("input") if isinstance(blk.get("input"), dict) else {})
+                            last_act = f"{tn}({hint})" if hint else tn
+            except Exception:
+                continue
+    except OSError:
+        pass
+    active_disp = ""
+    if active_tools:
+        vals = [lbl for _, lbl in active_tools.values()]
+        active_disp = f"在跑 {vals[-1]}" + (f" (+{len(vals)-1})" if len(vals) > 1 else "")
+    return steps, tools, (active_disp or last_act)[:80]
+
+
 # ---------------- 维度 4：workers（活任务 + 调度 .next + 锁 + HOLD） ----------------
 def probe_workers():
     now = time.time()
@@ -327,38 +698,81 @@ def probe_workers():
                 os.kill(pid, 0)
                 m = json.load(open(f"{d}/meta.json"))
                 args = m.get("args") or []
-                model = args[args.index("--model") + 1] if "--model" in args else "默认"
+                model = args[args.index("--model") + 1] if ("--model" in args and args.index("--model") + 1 < len(args)) else "默认"
                 ev = f"{d}/events.jsonl"
                 idle_s = int(now - os.path.getmtime(ev)) if os.path.exists(ev) else -1
                 dur_m = round((now - m.get("started", now)) / 60, 1)
+                steps, tools, last_act = _job_tail_summary(ev)
                 live_jobs.append({
                     "job": j, "target": m.get("target"), "model": model,
                     "engine": "Gemini" if model.startswith("gemini-") else ("Codex" if model.startswith("gpt-") else "Claude"),
                     "running_min": dur_m, "last_ev_ago_s": idle_s,
+                    "steps": steps, "tool_calls": tools, "last_action": last_act,
                 })
             except Exception:
                 continue
 
     nexts = {}
-    for w in ("ml-train", "hpc-ops", "overseer"):
+    paused_workers = []
+    worker_names = []
+    if _is_dir_non_symlink(WORKERS_DIR):
+        try:
+            for d in sorted(os.listdir(WORKERS_DIR)):
+                wdir = f"{WORKERS_DIR}/{d}"
+                if _is_dir_non_symlink(wdir) and _is_reg_non_symlink(f"{wdir}/worker.env"):
+                    worker_names.append(d)
+        except OSError:
+            pass
+    for w in worker_names:
         sd = f"{WORKERS_DIR}/{w}/sched"
-        if not os.path.isdir(sd):
+        if not _is_dir_non_symlink(sd):
             continue
         wn = {}
-        for nf in sorted(glob.glob(f"{sd}/*.next")):
-            r = os.path.basename(nf)[:-5]
-            txt = open(nf, encoding="utf-8", errors="replace").readline().strip()
-            if txt and not txt.startswith("none") and (now - os.path.getmtime(nf) < 7 * 86400) and r not in ("1_dispatch", "2_collect"):
-                wn[r] = txt[:80]
-        if os.path.exists(f"{sd}/PAUSE"):
+        try:
+            entries = sorted(os.listdir(sd))
+        except OSError:
+            entries = []
+        for fn in entries:
+            if not fn.endswith(".next"):
+                continue
+            nf = f"{sd}/{fn}"
+            if not _is_reg_non_symlink(nf):
+                continue
+            try:
+                r = fn[:-5]
+                txt = (_read_reg_small(nf, 512).splitlines() or [""])[0].strip()
+                if txt and not txt.startswith("none") and (now - os.lstat(nf).st_mtime < 7 * 86400) and r not in ("1_dispatch", "2_collect"):
+                    wn[r] = _redact_secret_text(txt)[:80]
+            except OSError:
+                continue
+        if _is_reg_non_symlink(f"{sd}/PAUSE"):
             wn["PAUSE"] = "已暂停"
+            paused_workers.append(w)
         if wn:
             nexts[w] = wn
 
     hold_p = f"{WORKERS_DIR}/ml-train/sched/HOLD_NEW_AUTODL"
-    hold = open(hold_p, encoding="utf-8").read().strip()[:140] if os.path.exists(hold_p) else ""
-    locks = [p.replace(f"{WORKERS_DIR}/", "") for p in sorted(glob.glob(f"{WORKERS_DIR}/*/sched/*.lock"))]
-    return {"live_jobs": live_jobs, "next_schedule": nexts, "active_locks": locks, "hold_new_autodl": hold or None}
+    hold = _redact_secret_text(_read_reg_small(hold_p, 512))[:140]
+    locks = []
+    for w in worker_names:
+        sd = f"{WORKERS_DIR}/{w}/sched"
+        if not _is_dir_non_symlink(sd):
+            continue
+        try:
+            for fn in sorted(os.listdir(sd)):
+                if fn.endswith(".lock"):
+                    lp = f"{sd}/{fn}"
+                    if _is_reg_non_symlink(lp) or _is_dir_non_symlink(lp):
+                        locks.append(f"{w}/sched/{fn}")
+        except OSError:
+            continue
+    return {
+        "live_jobs": live_jobs,
+        "paused_workers": paused_workers,
+        "next_schedule": nexts,
+        "active_locks": locks,
+        "hold_new_autodl": hold or None,
+    }
 
 
 # ---------------- 维度 5：research（活跃 Idea + 最新实验 + 复核单 + 科研体检） ----------------
@@ -608,9 +1022,17 @@ def render_md(state, scope="all"):
         lj = w.get("live_jobs") or []
         if lj:
             for j in lj:
-                out.append(f"• 在跑：{j['target']} [{j['engine']} {j['model']}] 已跑 {j['running_min']}m（{j['last_ev_ago_s']}s前有输出）")
+                extra = []
+                if j.get("steps"):
+                    extra.append(f"{j['steps']}步/{j.get('tool_calls',0)}工具")
+                if j.get("last_action"):
+                    extra.append(j["last_action"])
+                ex_s = (" · " + " | ".join(extra)) if extra else ""
+                out.append(f"• 在跑：{j['target']} {j['job']} [{j['engine']} {j['model']}] 已跑 {j['running_min']}m（{j['last_ev_ago_s']}s前有输出{ex_s}）")
         else:
             out.append("• 当前无正在运行的 worker 会话")
+        if w.get("paused_workers"):
+            out.append(f"• 已暂停（PAUSE）：{', '.join(w['paused_workers'])}")
         if w.get("hold_new_autodl"):
             out.append(f"• 硬门禁冻结：{w['hold_new_autodl']}")
         if w.get("active_locks"):

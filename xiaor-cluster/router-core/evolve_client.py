@@ -292,7 +292,7 @@ def _proposal_text(value):
     return "\n".join(lines)
 
 
-def _submit(home, title, source, expected, modules, acceptance, risk, plan_id=""):
+def _submit(home, title, source, expected, modules, acceptance, risk, plan_id="", dedupe_key=""):
     """Called with the evolve lock held."""
     if isinstance(modules, str):
         modules = [modules]
@@ -314,6 +314,7 @@ def _submit(home, title, source, expected, modules, acceptance, risk, plan_id=""
     if not all((title, str(source or "").strip(), expected, acceptance, str(risk or "").strip())):
         return {"ok": False, "error": "提案缺少标题、来源、期望行为、验收标准或风险等级"}
 
+    dedupe_key = str(dedupe_key or "").strip()
     zone = policy.get("publish_window", {}).get("timezone")
     now = datetime.now(ZoneInfo(zone)) if zone else _now()
     inbox = _data(home, "evolve", "inbox")
@@ -322,28 +323,56 @@ def _submit(home, title, source, expected, modules, acceptance, risk, plan_id=""
     history = _json(ledger, {})
     # Keep quota and nightly review IDs after the supervisor consumes the inbox.
     items = history.get("items", {}) if history.get("day") == day else {}
+    deduped = dict(history.get("deduped", {})) if history.get("day") == day and isinstance(history.get("deduped"), dict) else {}
     approved = history.get("approved", {})
     if plan_id in approved:
         return {"ok": True, "id": approved[plan_id], "already_approved": True}
     for existing in inbox.glob("*.md"):
-        if existing.is_symlink() or not existing.is_file():
+        try:
+            if existing.is_symlink() or not existing.is_file():
+                continue
+            dated_name = re.match(r"^(\d{8})-", existing.stem)
+            file_day = (dated_name[1] if dated_name else
+                        datetime.fromtimestamp(existing.stat().st_mtime, now.tzinfo).strftime("%Y%m%d"))
+            if file_day == day:
+                items.setdefault(existing.stem, "")
+            # Recover after an interrupted ledger write or prevent cross-day open duplicates.
+            if plan_id or dedupe_key or source.startswith("dream-nightly/"):
+                meta = _header(existing)
+                if dedupe_key and meta.get("dedupe_key") == dedupe_key:
+                    # Only treat as an open duplicate if evolver_runner has NOT moved it to a terminal skipped state.
+                    # Corrupt plans/<id>.json blocks reopening (conservative) without crashing the batch.
+                    plan_st = ""
+                    plan_path = _data(home, "evolve", "plans", existing.stem + ".json")
+                    try:
+                        if plan_path.is_file():
+                            plan_rec = _json(plan_path, None)
+                            if (isinstance(plan_rec, dict)
+                                    and isinstance(plan_rec.get("id"), str)
+                                    and plan_rec.get("id") == existing.stem
+                                    and isinstance(plan_rec.get("status"), str)):
+                                plan_st = plan_rec["status"].strip().lower()
+                            else:
+                                plan_st = "corrupt"
+                    except (OSError, ValueError):
+                        plan_st = "corrupt"
+                    if plan_st not in ("failed", "rejected", "abandoned", "deployed", "rolled_back"):
+                        deduped[dedupe_key] = existing.stem
+                        _dump(ledger, {"day": day, "items": items, "approved": approved, "deduped": deduped})
+                        return {"ok": True, "id": existing.stem, "existing": True}
+                if (plan_id and meta.get("plan_id") == plan_id
+                        or existing.stem in items and meta.get("origin") == source and source.startswith("dream-nightly/")):
+                    if plan_id:
+                        approved[plan_id] = existing.stem
+                    if existing.stem in items:
+                        items[existing.stem] = source
+                    _dump(ledger, {"day": day, "items": items, "approved": approved, "deduped": deduped})
+                    return {"ok": True, "id": existing.stem, "existing": True}
+        except FileNotFoundError:
+            # Concurrent evolver_runner archiving may remove a processed inbox proposal mid-scan.
             continue
-        dated_name = re.match(r"^(\d{8})-", existing.stem)
-        file_day = (dated_name[1] if dated_name else
-                    datetime.fromtimestamp(existing.stat().st_mtime, now.tzinfo).strftime("%Y%m%d"))
-        if file_day == day:
-            items.setdefault(existing.stem, "")
-        # Recover after an interrupted ledger write.
-        if plan_id or source.startswith("dream-nightly/"):
-            meta = _header(existing)
-            if (plan_id and meta.get("plan_id") == plan_id
-                    or existing.stem in items and meta.get("origin") == source and source.startswith("dream-nightly/")):
-                if plan_id:
-                    approved[plan_id] = existing.stem
-                if existing.stem in items:
-                    items[existing.stem] = source
-                _dump(ledger, {"day": day, "items": items, "approved": approved})
-                return {"ok": True, "id": existing.stem, "existing": True}
+    if dedupe_key and dedupe_key in deduped:
+        return {"ok": True, "id": deduped[dedupe_key], "existing": True}
     if source.startswith("dream-nightly/"):
         for item_id, old_source in items.items():
             if old_source == source:
@@ -359,6 +388,8 @@ def _submit(home, title, source, expected, modules, acceptance, risk, plan_id=""
             "created_at": now.isoformat()}
     if plan_id:
         meta["plan_id"] = plan_id
+    if dedupe_key:
+        meta["dedupe_key"] = dedupe_key
     sections = [("来源", _proposal_text(source)), ("期望行为", _proposal_text(expected)),
                 ("涉及模块", _render(modules)), ("验收标准", _proposal_text(acceptance)), ("风险等级", risk)]
     path = _data(home, "evolve", "inbox", item_id + ".md")
@@ -369,13 +400,15 @@ def _submit(home, title, source, expected, modules, acceptance, risk, plan_id=""
     items[item_id] = source
     if plan_id:
         approved[plan_id] = item_id
-    _dump(ledger, {"day": day, "items": items, "approved": approved})
+    if dedupe_key:
+        deduped[dedupe_key] = item_id
+    _dump(ledger, {"day": day, "items": items, "approved": approved, "deduped": deduped})
     return {"ok": True, "id": item_id, "path": str(path)}
 
 
-def submit_proposal(home, *, title, source, expected, modules, acceptance, risk="low"):
+def submit_proposal(home, *, title, source, expected, modules, acceptance, risk="low", dedupe_key=""):
     with _lock(home):
-        return _submit(home, title, source, expected, modules, acceptance, risk)
+        return _submit(home, title, source, expected, modules, acceptance, risk, dedupe_key=dedupe_key)
 
 
 def write_skill_draft(home, name, content, trigger=""):

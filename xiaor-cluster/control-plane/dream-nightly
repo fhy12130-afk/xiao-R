@@ -636,6 +636,14 @@ def run_person_distill_and_evolve(dry=False, use_llm=True):
         ok = False
         lines.append(f"失败复盘异常：{exc}")
 
+    try:
+        import perf_audit
+        perf_res = perf_audit.run_nightly_perf_audit(ROOT, dry=dry)
+        lines.extend(perf_res.get("lines") or [])
+    except Exception as exc:
+        ok = False
+        lines.append(f"性能自检异常：{exc}")
+
     summary = "\n".join(f"- {line}" for line in lines)
     if not dry:
         # Persist even in --only-evolve mode or when the later Gemini call fails.
