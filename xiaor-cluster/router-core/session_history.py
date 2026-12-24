@@ -137,11 +137,13 @@ def proactive_wechat(cfg, since, until):
             continue
 
 
-def recent_wechat():
+def recent_wechat(max_items=32, max_chars=32000):
     """Read delivered exchanges in append order, including notifications between replies."""
+    if max_items <= 0 or max_chars <= 0:
+        return []
     directory = xc.resolve_path(None, "weclaw_dir", "~/.weclaw")
     recent = []
-    remaining = 32000
+    remaining = max_chars
     try:
         owner = json.loads((directory / "router-owner.json").read_text())
         if not owner.get("User") or not owner.get("Account"):
@@ -173,7 +175,7 @@ def recent_wechat():
                         item["_proactive"] = True
                     recent.append(item)
                     remaining -= len(recent[-1]["content"])
-                    if len(recent) >= 32 or not remaining:
+                    if len(recent) >= max_items or not remaining:
                         return recent[::-1]
     except (OSError, ValueError, KeyError):
         pass

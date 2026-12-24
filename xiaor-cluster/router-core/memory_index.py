@@ -36,6 +36,7 @@ DEFAULT_CONFIG = {
 NO_DECAY = {"memory", "profile", "facts", "rules", "topic"}
 SOURCE_WEIGHT = {
     "memory": 1.15, "rules": 1.1, "facts": 1.1, "profile": 1.05, "topic": 1.0, "daily": 1.0,
+    "episode": 1.02,
     "chat": 0.95, "shared": 0.95, "workspace": 0.9, "digest": 0.85, "dream": 0.6, "archive": 0.6,
 }
 # Session titles that are notification plumbing, not conversations worth remembering.
@@ -207,7 +208,7 @@ def chunk_markdown(text: str, *, max_chars: int = MAX_CHARS) -> list[dict]:
         nonlocal buf, buf_len
         body = "\n".join(buf).strip()
         if body:
-            chunks.append({"title": " / ".join(heads), "start": buf_start + 1, "end": end_line, "text": body})
+            chunks.append({"title": " / ".join(filter(None, heads)), "start": buf_start + 1, "end": end_line, "text": body})
         buf, buf_len = [], 0
 
     for idx in range(start, len(lines)):
@@ -216,7 +217,9 @@ def chunk_markdown(text: str, *, max_chars: int = MAX_CHARS) -> list[dict]:
         if m:
             flush(idx)
             level = len(m.group(1))
-            heads[:] = heads[:level - 1] + [m.group(2).strip()[:60]]
+            # Monthly episode files start at ##. Keep heading levels aligned
+            # even when a document omits the parent, so topics never bleed over.
+            heads[:] = (heads + [""] * level)[:level - 1] + [m.group(2).strip()[:60]]
             continue
         if not line.strip():
             if buf_len >= max_chars // 2:
@@ -304,16 +307,24 @@ def _session_chunks(fh):
 # ---------------------------------------------------------------- sources
 
 def _paths(home: Path, cfg: dict) -> dict:
-    conf = (cfg or {}).get("memory_index") or {}
-    shared = conf.get("shared_dir") or "router/ctx/claude/projects/-data-agents-router/memory"
+    paths = cfg.get("paths") or {}
+
+    def rooted(value):
+        return home / Path(os.path.expandvars(str(value))).expanduser()
+
+    shared = (cfg.get("memory_index") or {}).get("shared_dir")
+    shared_dirs = [rooted(shared or "router/ctx/claude/projects/-data-agents-router/memory"),
+                   rooted(paths.get("memory_dir") or "router/memory")]
+    # Only the active installation can include this account's shared repository.
+    if home == xc.xiaor_home():
+        shared_dirs.append(Path.home() / ".ai-memory")
     return {
-        "memory_dir": (xc.resolve_path(cfg, "longterm_dir", "router/longterm")
-                       if cfg.get("paths", {}).get("longterm_dir") else memory_dir(home)),
+        "memory_dir": rooted(paths.get("longterm_dir") or "router/longterm"),
         "profile": home / "router" / "person" / "profile.md",
-        "shared": home / shared if not os.path.isabs(shared) else Path(shared),
+        "shared": tuple(dict.fromkeys(shared_dirs)),
         "workspace": home / "router" / "workspace",
         "board": home / "board",
-        "sessions": xc.resolve_path(cfg, "session_dir", "router/sessions"),
+        "sessions": rooted(paths.get("session_dir") or "router/sessions"),
     }
 
 
@@ -328,6 +339,8 @@ def iter_sources(home: Path, cfg: dict, state: Path):
                 source = "memory"
             elif rel[0] == "daily":
                 source = "daily"
+            elif rel[0] == "episodes":
+                source = "episode"
             elif rel[0] == "topics":
                 source = "topic"
             elif rel[0] == "archive":
@@ -337,9 +350,10 @@ def iter_sources(home: Path, cfg: dict, state: Path):
             yield f, source, "md"
     if p["profile"].is_file():
         yield p["profile"], "profile", "md"
-    if p["shared"].is_dir():
-        for f in sorted(p["shared"].glob("*.md")):
-            yield f, "shared", "md"
+    for directory in p["shared"]:
+        if directory.is_dir() and not directory.is_symlink():
+            for f in sorted(directory.glob("*.md")):
+                yield f, "shared", "md"
     ws = p["workspace"]
     for sub in ("notes", "tracking", "drafts"):
         d = ws / sub
@@ -365,8 +379,10 @@ def checked_path(path, source, home, cfg, state):
     roots = _paths(home, cfg)
     root = {
         "memory": roots["memory_dir"], "daily": roots["memory_dir"], "topic": roots["memory_dir"],
+        "episode": roots["memory_dir"],
         "dream": roots["memory_dir"], "archive": roots["memory_dir"], "profile": roots["profile"].parent,
-        "shared": roots["shared"], "workspace": roots["workspace"], "digest": roots["board"],
+        "shared": path.parent if path.parent in roots["shared"] else None,
+        "workspace": roots["workspace"], "digest": roots["board"],
         "facts": state / "confirmed-facts", "chat": roots["sessions"],
     }.get(source)
     actual = path.resolve(strict=True)
@@ -389,8 +405,15 @@ def _open_source(actual):
             yield stream
 
 
+def state_dir(state: Path | None = None, *, home: Path | None = None, cfg: dict | None = None) -> Path:
+    """Keep an explicit home self-contained. Services use the normal migration resolver."""
+    if state is not None:
+        return Path(state)
+    return Path(home) / "router" / "state" if home is not None else xc.resolve_state_dir(cfg)
+
+
 def index_path(state: Path | None = None) -> Path:
-    return Path(state or xc.resolve_state_dir()) / "memory_index.sqlite"
+    return state_dir(state) / "memory_index.sqlite"
 
 
 def connect(path: Path) -> sqlite3.Connection:
@@ -488,9 +511,9 @@ def _writer_lock(idx: Path, blocking: bool):
 
 def refresh(*, home: Path | None = None, cfg: dict | None = None, state: Path | None = None,
             force: bool = False, blocking: bool = True) -> dict:
-    home = Path(home or xc.xiaor_home())
     cfg = cfg if cfg is not None else xc.load_config()
-    state = Path(state or xc.resolve_state_dir(cfg))
+    state = state_dir(state, home=home, cfg=cfg)
+    home = Path(home or xc.xiaor_home())
     idx = index_path(state)
     stats = {"scanned": 0, "updated": 0, "removed": 0, "skipped_lock": False}
     with _writer_lock(idx, blocking) as got:
@@ -518,6 +541,13 @@ def refresh(*, home: Path | None = None, cfg: dict | None = None, state: Path | 
                     with _open_source(actual) as stream:
                         if kind == "session":
                             _, chunks = _session_chunks(stream)
+                        elif source == "episode":
+                            # One topic + conclusion + excerpt per hit. A new
+                            # entry must not reset the age of an entire month.
+                            chunks = chunk_markdown(stream.read(), max_chars=800)
+                            for chunk in chunks:
+                                if match := _DATE.match(chunk["title"]):
+                                    chunk["date"] = match.group(1)
                         else:
                             chunks = chunk_markdown(stream.read())
                 except OSError:
@@ -578,7 +608,7 @@ def refresh(*, home: Path | None = None, cfg: dict | None = None, state: Path | 
 
 
 def ensure_fresh(max_age: int = REFRESH_MAX_AGE, **kw) -> None:
-    state = Path(kw.get("state") or xc.resolve_state_dir(kw.get("cfg")))
+    state = state_dir(kw.get("state"), home=kw.get("home"), cfg=kw.get("cfg"))
     idx = index_path(state)
     try:
         if idx.is_file():
@@ -618,7 +648,7 @@ def search(query: str, *, k: int = 6, scope: list[str] | str | None = None, sinc
 
     Returns [{id, path, source, title, lines, date, score, vec, text}].
     """
-    state = Path(state or xc.resolve_state_dir(kw.get("cfg")))
+    state = state_dir(state, home=kw.get("home"), cfg=kw.get("cfg"))
     conf = conf or load_config(kw.get("home"))
     if refresh_first:
         ensure_fresh(state=state, **kw)
@@ -713,18 +743,27 @@ def search(query: str, *, k: int = 6, scope: list[str] | str | None = None, sinc
         return results
 
 
-def auto_recall(text: str, *, k: int = 3, max_chars: int = 1200, origin: str = "auto") -> str:
+def auto_recall(text: str, *, k: int = 4, max_chars: int = 1400, origin: str = "auto",
+                context_hint: str = "") -> str:
     """Pre-turn recall block for the chat prompt; empty for greetings, commands or weak matches."""
     t = (text or "").strip()
-    if len(t) < 6 or t.startswith("/") or t.startswith("【"):
+    if len(t) < 3 or t.startswith(("/", "【")) or re.fullmatch(
+            r"(?:好的?|收到|行|嗯+|谢谢|明白|知道了|ok)[\s。！!，,~～.]*", t, re.I):
+        return ""
+    hint = (context_hint or "").strip()
+    if hint and (len(t) < 28 or re.search(r"这个|那个|上次|刚才|之前|那篇|那个组|那个号|按那个|同样|照旧|它|继续|呢", t)):
+        query = f"{hint[:160]} {t}"
+    elif len(t) >= 6:
+        query = t[:300]
+    else:
         return ""
     try:
         conf = load_config()
-        hits = [h for h in search(t[:300], k=k, origin=origin, conf=conf, refresh_first=not index_path().exists())
+        hits = [h for h in search(query, k=k, origin=origin, conf=conf, refresh_first=not index_path().exists())
                 if h["score"] >= conf["auto_recall_threshold"] and h["source"] not in ("dream", "archive")]
     except Exception:
         return ""
-    return format_hits(hits, max_chars=max_chars)
+    return format_hits(hits, max_chars=max_chars)[:max_chars]
 
 
 def record_feedback(text: str, origin: str = "", *, state: Path | None = None) -> None:

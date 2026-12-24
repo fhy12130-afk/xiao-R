@@ -530,7 +530,7 @@ def _llm_merge_subjects(payload):
         "规则：同 category 下才可合并；不确定的宁可不合并；返回 JSON `{merges: [{category, from_subject, to_subject}]}`。\n\n"
         + json.dumps(payload, ensure_ascii=False)
     )
-    return _call_agy_json("dream-person-merge", prompt, PERSON_MERGE_SCHEMA, tier="fast", timeout=300)
+    return _call_agy_json("dream-person-merge", prompt, PERSON_MERGE_SCHEMA, tier="deep", timeout=300)
 
 
 def run_memory_dream(dry=False, use_llm=True):
@@ -644,6 +644,24 @@ def run_person_distill_and_evolve(dry=False, use_llm=True):
         ok = False
         lines.append(f"性能自检异常：{exc}")
 
+    try:
+        import evolve_inspector
+        review = evolve_inspector.run_nightly_dialogue_inspection(ROOT, dry=dry, use_llm=use_llm)
+        if review.get("skipped"):
+            lines.append(f"对话复盘跳过（{review['skipped']}）")
+        else:
+            submitted = sum(bool(p.get("ok") and not p.get("existing")) for p in review["submitted"])
+            lines.append(f"对话复盘检查 {review.get('reviewed_episodes', 0)} 个微信交互块，"
+                         f"发现 {len(review['findings'])} 项，新增提案 {submitted} 项")
+            if review.get("morning_digest"):
+                lines.append("自我复盘 " + review["morning_digest"])
+            for proposal in review["submitted"]:
+                if not proposal.get("ok"):
+                    lines.append(f"复盘提案未提交：{proposal.get('error', '未知原因')}")
+    except Exception as exc:
+        ok = False
+        lines.append(f"对话复盘异常：{type(exc).__name__}")
+
     summary = "\n".join(f"- {line}" for line in lines)
     if not dry:
         # Persist even in --only-evolve mode or when the later Gemini call fails.
@@ -719,7 +737,7 @@ def main():
     modes.add_argument("--skip-evolve", action="store_true", help="跳过画像蒸馏和失败复盘")
     modes.add_argument("--only-memory", action="store_true", help="只执行长期记忆做梦（Light/REM/Deep + 周评估）")
     ap.add_argument("--no-archive", action="store_true")
-    ap.add_argument("--no-llm", action="store_true", help="跳过画像对话回看与主题归并的模型调用")
+    ap.add_argument("--no-llm", action="store_true", help="跳过长期记忆、画像、主题归并及对话复盘的模型调用")
     a = ap.parse_args()
     if a.only_memory:
         ok, _ = run_memory_dream(dry=a.dry, use_llm=not a.no_llm)

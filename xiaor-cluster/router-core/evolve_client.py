@@ -379,6 +379,11 @@ def _submit(home, title, source, expected, modules, acceptance, risk, plan_id=""
                 return {"ok": True, "id": item_id, "existing": True}
     if _read_flags_unlocked(home)["frozen"]:
         return {"ok": False, "error": "frozen：进化已冻结"}
+    # A retried or overlapping inspection shares the same two slots, even after archiving.
+    if source.startswith("dream-nightly/inspector/"):
+        prefix = source.rsplit("/", 1)[0] + "/"
+        if sum(str(origin).startswith(prefix) for origin in items.values()) >= 2:
+            return {"ok": False, "error": "quota：当晚对话复盘已投递两项"}
     if len(items) >= int(policy.get("quotas", policy).get("max_proposals_per_night", 3)):
         return {"ok": False, "error": "quota：当晚提案数已达上限"}
     item_id = _new_id(inbox, title, now)
@@ -687,6 +692,17 @@ def _format_morning_diff_unlocked(home):
     approved = _json(evolve / ".proposal-count.json", {}).get("approved", {})
     plans = [p for p in recent_files(evolve / "plans", "*.md") if p.stem not in approved]
     summarize("待拍板方案", [str(_header(p).get("title", p.stem)) for p in plans], 50)
+    try:
+        reports = recent_files(_data(home, "evolve", "reports"), "nightly-review-*.json")
+        if reports:
+            latest = max(reports, key=lambda p: (p.stat().st_mtime_ns, p.name))
+            review = _json(latest, {})
+            digest = review.get("morning_digest") if isinstance(review, dict) else None
+            if isinstance(digest, str) and digest.strip():
+                digest = " ".join(digest.split())
+                sections.append(f"自我复盘 {digest[:160]}")
+    except (OSError, ValueError):
+        pass  # A missing or damaged optional review must not suppress the other sections.
     return "\n".join(sections)
 
 

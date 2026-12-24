@@ -1635,7 +1635,7 @@ def _compact_context_pack(c, workers_list, tz=None):
 
     cur_tz = _resolve_tz(tz)
     try:
-        live_snap = live_state("all", fresh=False)[:2600]
+        live_snap = live_state("all", fresh=False)[:1500]
     except Exception as e:
         live_snap = f"(live_state 暂不可用: {e})"
     try:
@@ -1652,12 +1652,17 @@ def _compact_context_pack(c, workers_list, tz=None):
     except Exception:
         recent_batches = []
     try:
-        facts = [
-            {"id": r[0], "subject": r[1], "quote": r[2], "recorded": r[3]}
-            for r in c.execute(
-                "select id, subject, quote, recorded from confirmed_facts order by id desc limit 10"
-            ).fetchall()
-        ]
+        now_ep = time.time()
+        fact_rows = c.execute(
+            "select id, subject, quote, recorded from confirmed_facts order by id desc limit 30"
+        ).fetchall()
+        scored_facts = []
+        for r in fact_rows:
+            fts = parse_ts_epoch(r[3], tz=cur_tz)
+            if fts is not None and -5 <= (now_ep - fts) <= 48 * 3600:
+                scored_facts.append((fts, r[0], {"id": r[0], "subject": r[1], "quote": r[2], "recorded": r[3]}))
+        scored_facts.sort(key=lambda t: (t[0], t[1]), reverse=True)
+        facts = [t[2] for t in scored_facts[:3]]
     except Exception:
         facts = []
     try:
@@ -1669,9 +1674,27 @@ def _compact_context_pack(c, workers_list, tz=None):
     except Exception:
         timers = []
     sess_hint = _recent_worker_sessions_hint(workers_list)
-    profile = person_store.read_profile_for_prompt(ROOT, max_chars=1800)
-    profile_block = f"\n=== 主人稳定画像（person/profile.md） ===\n{profile}\n" if profile else ""
-    longterm_block = ""
+    sections = [
+        f"可用 worker：{', '.join(workers_list)}\nWorker PAUSE 状态（实时直读）：{_live_worker_pause_line(workers_list)}",
+        f"=== 实况摘要（完整明细调 live_state(scope, fresh=True) 或 agentctl progress） ===\n{live_snap}",
+    ]
+
+    def add_json(title, value, budget):
+        if value:
+            sections.append(f"=== {title} ===\n" + json.dumps(value, ensure_ascii=False, separators=(",", ":"))[:budget])
+
+    add_json("活跃 worker 最新会话 ID（可直接用于 worker_conversation）", sess_hint, 1100)
+    add_json("旧版待办清单（phone_choices，仅这些有 P 编号）", open_choices, 1600)
+    add_json("最近微信批报（inbox_batch，无 P 编号）", recent_batches, 1400)
+    if not revs and not timers:
+        sections.append("待拍板复核：无；待触发定时器：无")
+    else:
+        add_json("待拍板复核（pending_reviews）", revs, 1000)
+        add_json("待触发定时器（timers）", timers, 700)
+    add_json("近 48 小时已确认事实（confirmed_facts）", facts, 1100)
+    profile = person_store.read_profile_for_prompt(ROOT, max_chars=1200)
+    if profile:
+        sections.append(f"=== 主人稳定画像（person/profile.md） ===\n{profile}")
     try:
         import memory_daily
         import memory_index
@@ -1679,49 +1702,90 @@ def _compact_context_pack(c, workers_list, tz=None):
         lt_lines = [ln for ln in lt.read_text(encoding="utf-8").splitlines() if ln.startswith(("## ", "- "))] \
             if lt.is_file() else []
         if any(ln.startswith("- ") for ln in lt_lines):
-            longterm_block += "\n=== 小r 长期记忆（MEMORY.md，夜间整理维护） ===\n" + "\n".join(lt_lines)[:1800] + "\n"
-        recent = memory_daily.read_recent(1100)
+            sections.append("=== 小r 长期记忆（MEMORY.md） ===\n" + "\n".join(lt_lines)[:1400])
+        recent = memory_daily.read_recent(1200)
         if recent:
-            longterm_block += "\n=== 每日笔记（昨天与今天） ===\n" + recent + "\n"
+            sections.append("=== 每日笔记（昨天与今天） ===\n" + recent)
     except Exception:
-        longterm_block = ""
-
-    pause_line = _live_worker_pause_line(workers_list)
-    return (
-        f"可用 worker：{', '.join(workers_list)}\n"
-        f"Worker PAUSE 状态（实时直读）：{pause_line}\n\n"
-        f"=== 此刻全集群六维实时实况（live_state 缓存） ===\n{live_snap}\n\n"
-        f"=== 活跃 worker 最新会话 ID（可直接用于 worker_conversation，不必再调 worker_sessions） ===\n"
-        f"{json.dumps(sess_hint, ensure_ascii=False)[:1100]}\n\n"
-        f"=== 旧版待办清单（phone_choices，仅这些有 P 编号） ===\n"
-        f"{json.dumps(open_choices, ensure_ascii=False)[:1600]}\n\n"
-        f"=== 最近推送给用户的微信批报（inbox_batch，无 P 编号，直接用 assign 派给对应 worker 即可） ===\n"
-        f"{json.dumps(recent_batches, ensure_ascii=False)[:1400]}\n\n"
-        f"=== 待拍板复核（pending_reviews） ===\n{json.dumps(revs, ensure_ascii=False)[:1000]}\n\n"
-        f"=== 待触发定时器（timers） ===\n{json.dumps(timers, ensure_ascii=False)[:700]}\n\n"
-        f"=== 已确认事实（confirmed_facts） ===\n{json.dumps(facts, ensure_ascii=False)[:1100]}\n"
-        f"{profile_block}"
-        f"{longterm_block}"
-    )
+        pass
+    return "\n\n".join(sections) + "\n"
 
 
-def _format_history_messages(messages, max_chars=3600, tz=None):
+def _history_line(m, limit, tz):
+    role = "用户" if m.get("role") == "user" else "小r"
+    content = m.get("content")
+    if not isinstance(content, str):
+        content = json.dumps(content, ensure_ascii=False)
+    ts_lbl = format_turn_ts(m.get("_ts"), tz=tz)
+    prefix = f"[{ts_lbl}] " if ts_lbl else ""
+    return f"{prefix}{role}：{content[:limit]}"
+
+
+def _format_history_messages(messages, max_chars=8400, tz=None):
     cur_tz = _resolve_tz(tz)
     chunks = []
     used = 0
     for m in reversed(messages):
-        role = "用户" if m.get("role") == "user" else "小r"
-        content = m.get("content")
-        if not isinstance(content, str):
-            content = json.dumps(content, ensure_ascii=False)
-        ts_lbl = format_turn_ts(m.get("_ts"), tz=cur_tz)
-        prefix = f"[{ts_lbl}] " if ts_lbl else ""
-        line = f"{prefix}{role}：{content[:650]}"
+        line = _history_line(m, 2400, cur_tz)
         if used + len(line) > max_chars and chunks:
             break
         chunks.append(line)
         used += len(line)
     return "\n\n".join(reversed(chunks))
+
+
+def _format_episode_history(messages, *, now_ts=None, tz=None, state=None, tool_ctx_text="",
+                            query_text="") -> tuple[str, str]:
+    """Format prior deliveries only. The unlogged current query can refer back to a sealed topic."""
+    import wechat_episodes as episodes
+
+    tz = _resolve_tz(tz)
+    history = episodes.segment_wechat_episodes(messages, silence_sec=1200, tz=tz)
+    active = None
+    if history and (now_ts is None or not episodes.is_episode_sealed(history[-1], now_ts)):
+        active = history.pop()
+
+    # Prefer four actual conversations, filling at most one unused slot with a notification.
+    previous = [i for i, ep in enumerate(history) if ep["has_user_turn"]][-4:]
+    if len(previous) < 4:
+        notification = next((i for i in reversed(range(len(history))) if not history[i]["has_user_turn"]), None)
+        if notification is not None:
+            previous.append(notification)
+    selected = [history[i] for i in sorted(previous)]
+    summaries = episodes.load_summaries([ep["episode_id"] for ep in selected], state=state) if selected else {}
+    blocks, hint = [], ""
+    refer_back = not active and re.search(r"刚才|上次|之前|这个|那个|那篇|照旧|接着|继续|它", query_text)
+    for ep in selected:
+        card = summaries.get(ep["episode_id"]) or episodes.quick_summary(ep)
+        start = format_turn_ts(ep["start_ts"], tz=tz) or "时间未知"
+        end = format_turn_ts(ep["end_ts"], tz=tz)
+        interval = start + ("–" + end[-5:] if end else "")
+        blocks.append(f"[往期交互块 · {interval} · 主题：{card['topic']}] {card['summary']}")
+        if refer_back and ep["has_user_turn"]:
+            hint = card["topic"]
+
+    if active:
+        turns = active["messages"]
+        users = [m["content"] for m in turns if m["role"] == "user"]
+        if users:
+            hint = _brief_evidence(users[0], 160 if len(users) == 1 else 80)
+            if len(users) > 1:
+                hint += " " + _brief_evidence(users[-1], 159 - len(hint))
+        lines, remaining = [], 7500
+        raw = [_history_line(m, 2800, tz) for m in turns]
+        overflow = sum(len(line) + 2 for line in raw) - 2 > remaining
+        for i, line in enumerate(reversed(raw)):
+            if overflow and i >= 6 and len(line) > 480:
+                line = line[:479] + "…"
+            if len(line) > remaining:
+                break
+            lines.append(line)
+            remaining -= len(line) + 2
+        blocks.append("--- 当前进行中的对话（连贯上下文） ---\n" + "\n\n".join(reversed(lines)))
+        if tool_ctx_text:
+            blocks.append("=== 本段对话刚查过的工具回执摘要（追问细节可直接引用，无需重复跑命令） ===\n"
+                          + tool_ctx_text[:1800])
+    return "\n\n".join(blocks), hint
 
 
 def _note_agy_log(stdout):
@@ -2143,7 +2207,6 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
     allowed_names = {t["name"] for t in available_tools}
 
     base_ctx_pack = _compact_context_pack(c, workers_list, cur_tz)
-    hist_str = _format_history_messages(messages[:-1], tz=cur_tz)
     user_turn = messages[-1]["content"] if messages else text
     # 分离干净用户原文（用于持久化/回退/插话拼接）与模型输入（可能附加 review 原清单）
     current_user_turn = (
@@ -2152,16 +2215,29 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
         else text
     )
     tools_doc = _format_tools_doc(available_tools)
+    wechat_chat = origin == "wechat" and not long
+    context_hint = ""
+    if wechat_chat:
+        import wechat_episodes
+        # A queued follow-up belongs to the block active when the owner sent it.
+        received = turn_state.get("user_ts") if isinstance(turn_state, dict) else None
+        received = parse_ts_epoch(received, tz=cur_tz) or time.time()
+        receipts = (wechat_episodes.load_active_tool_receipts(c, origin, sid, now_ts=received)
+                    if len(messages) > 1 else "")
+        hist_str, context_hint = _format_episode_history(
+            messages[:-1], now_ts=received, tz=cur_tz, tool_ctx_text=receipts, query_text=current_user_turn)
+    else:
+        hist_str = _format_history_messages(messages[:-1], tz=cur_tz)
 
     def _build_ctx_pack(query_text):
         pack = base_ctx_pack
         try:
             import memory_index
-            rt = memory_index.auto_recall(query_text, origin=f"auto:{origin}")
+            rt = memory_index.auto_recall(query_text, origin=f"auto:{origin}", context_hint=context_hint)
         except Exception:
             rt = ""
         if rt:
-            pack += ("\n=== 可能相关的长期记忆（按本条消息自动召回，仅供参考；引用时说明日期，细节不确定就用 memory_get 读原文） ===\n"
+            pack += ("\n=== 记忆线索（仅供参考，引用时说明日期。涉及历史决定或配置须用 memory_search 和 memory_get 核对原文） ===\n"
                      + rt + "\n")
         return pack
 
@@ -2171,7 +2247,7 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
         rules_block = (
             "=== 运行模式说明（当前为只读/讨论模式） ===\n"
             "1. 当前处于严格只读模式：禁止修改任何文件、禁止运行变更命令、禁止派工或写入状态。\n"
-            "2. 需要查证看板、会话原文、实时实况或历史决定时，通过 `actions` 调用可用的只读 Router 工具（`worker_conversation` / `report` / `read_file` / `find_text` / `live_state` / `case_history` / `recall`）。\n"
+            "2. 需要查证看板、会话原文、实时实况或历史决定时，通过 `actions` 调用可用的只读 Router 工具（`worker_conversation` / `report` / `read_file` / `find_text` / `live_state` / `case_history` / `memory_search` / `memory_get`）。\n"
             "3. 已有信息足以回答时，设 `mode=\"reply\"`、`actions=[]`、`need_followup=false`，在 `reply` 写出最终中文答复（纯文本自然分段，不要 Markdown）。\n"
             "4. 需要先查工具再答时，设 `mode=\"act\"`、`need_followup=true`、`reply=\"\"`，并在 `actions` 中填入 `{tool, args_json}`。\n"
         )
@@ -2835,6 +2911,12 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
     if not read_only:
         _workspace_auto_commit(current_user_turn[:36])
     persist_turns_safe(c, sid, [("user", current_user_turn, user_ts), ("assistant", reply, int(time.time()))])
+    if wechat_chat and all_results:
+        try:
+            wechat_episodes.record_turn_tool_receipts(c, origin, sid, current_user_turn, all_results)
+        except Exception:
+            # A cache failure must never cause fallback/replay after a tool has run.
+            pass
     return reply
 
 

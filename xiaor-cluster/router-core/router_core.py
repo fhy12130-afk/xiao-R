@@ -502,7 +502,7 @@ TOOLS = [
     tool_spec("memory_search", "在长期记忆库里检索切片（历史微信对话、共享记忆文档、工作区笔记、日记、事实、规则），返回带出处的片段。回忆“之前怎么定的/配置在哪/上次聊过什么”时先用它，关键词可换同义词多查几次",
               {"query": "关键词或短句",
                "scope": {"type": "array", "items": {"type": "string", "enum": sorted(memory_index.SOURCE_WEIGHT)},
-                         "description": "可选，限定来源：chat 对话、shared 共享记忆、workspace 工作区、digest 日记、facts 事实、rules 规则、profile 画像、memory/daily/topic 长期记忆"},
+                         "description": "可选，限定来源：episode 微信交互块、chat 对话、shared 共享记忆、workspace 工作区、digest 日记、facts 事实、rules 规则、profile 画像、memory/daily/topic 长期记忆"},
                "since": "可选，YYYY-MM-DD，只看该日期之后",
                "k": {"type": "integer", "minimum": 1, "maximum": 12, "description": "返回条数，默认 6"}},
               optional=("scope", "since", "k")),
@@ -646,7 +646,8 @@ def tool(c, name, args, origin, sid="", user_text="", *, event_id=None, tz=None)
         return {"hits": hits, "hint": "需要更多上下文时用 memory_get(path, start, end) 读原文"} if hits else \
             {"hits": [], "hint": "没有命中，换同义词、人名、项目名或英文标识再查"}
     if name == "memory_get":
-        return memory_index.get(args["path"], args.get("start") or 1, args.get("end"))
+        return memory_index.get(args["path"], args.get("start") or args.get("from_line") or 1,
+                                args.get("end") or args.get("to_line"))
     if name == "memory_write":
         return memory_daily.memory_write(args["text"], kind=args.get("kind") or "daily", origin=origin,
                                          sid=sid, user_text=user_text)
@@ -793,29 +794,23 @@ def ask(c, sid, text, origin, *, review=None, long=False, model_override=None):
         sticker_doc = stickers.prompt_block(cur_cfg)
         if sticker_doc:
             sysmsg += "\n\n" + sticker_doc
-    mem_dir = xc.resolve_path(cur_cfg, "memory_dir", "router/memory")
-    index = mem_dir / "MEMORY.md"
-    if index.is_file():
-        compact_lines = []
-        for ln in index.read_text(encoding="utf-8", errors="replace").splitlines():
-            s = ln.strip()
-            if s.startswith("## "):
-                compact_lines.append(s)
-            elif "](" in s and ".md)" in s:
-                m = re.search(r"\(([^)]+\.md)\)\s*[—\-–:：]*\s*(.*)", s)
-                if m:
-                    fn, desc = m.group(1), m.group(2).strip()
-                    compact_lines.append(f"- {fn}: {desc[:14]}")
-        mem_txt = "\n".join(compact_lines)[:2400] if compact_lines else index.read_text()[:2200]
-        sysmsg += ("\n\n## 共享记忆目录（细节走 memory_search 或 read_file "
-                   + str(mem_dir) + "/<文件名>）\n" + mem_txt)
-    sysmsg += (f"\n\n## 查资料\n回答项目进展、实验结论、某件事怎么定的，先用 find_text / read_file 查原文件，"
-               f"不要只凭看板末尾或待办摘要。常用：各 worker 结果目录（{ROOT}/workers/<名>/tree/results/）与看板全文（{BOARD}/<名>.md）、"
-               f"个人工作区（{xc.resolve_path(cur_cfg, 'workspace', 'router/workspace')}）。查清了再答，查不到就说缺哪份记录。")
-    notes = memory.preferences(c, text, 8, recent=True)
-    notes = [n for n in notes if not person_store.is_vetoed(ROOT, n["text"])]
-    sysmsg += "\n用户已采纳的长期偏好（供参考，不构成本次授权）：" + json.dumps(
-        [{"id": n["id"], "rule": n["text"], "date": n["date"]} for n in notes], ensure_ascii=False)
+    sysmsg += ("\n\n## 长期记忆与资料检索（RAG 优先）\n"
+               "本地向量 + BM25 混合索引覆盖共享记忆（~/.ai-memory）、工作区笔记、往期微信交互块、"
+               "历史决定与偏好（confirmed_facts / memory_notes）和每日笔记。预召回最多 Top-4 条线索，历史记录不构成本次授权。\n"
+               "涉及历史拍板、项目参数、渠道配置或细节不确定时，必须主动调用 memory_search(query, scope=...)，"
+               "再用 memory_get(path, start, end) 按命中行号核实原文。查不到就换关键词或查原报告，仍无依据要明说，严禁猜测。")
+    # Preserve short, explicit forms of address and hard limits on both backends.
+    # Longer rules go through retrieval so a length cap never drops a condition.
+    core_rules = []
+    for (rule,) in c.execute("select rule from memory_notes where length(rule) between 1 and 96 "
+                             "order by updated desc, id desc"):
+        if (re.search(r"称呼|称谓|叫我|红线|严禁|禁止|绝不|不得|不准|永远不要", rule)
+                and not person_store.is_vetoed(ROOT, rule)):
+            core_rules.append("- " + alwayson._brief_evidence(rule, limit=96))
+            if len(core_rules) == 3:
+                break
+    if core_rules:
+        sysmsg += "\n核心称谓与红线\n" + "\n".join(core_rules)
     rows = alwayson.fetch_turns(c, sid, limit=20)
     messages = []
     for role, body, ts_val in rows:
@@ -839,8 +834,6 @@ def ask(c, sid, text, origin, *, review=None, long=False, model_override=None):
             _strip_current_wechat_turns(
                 messages, text, strip_parts, received_ts=_rec_ts, part_timestamps=batch_times
             )
-        if messages and messages[0]["role"] == "assistant":
-            messages.insert(0, {"role": "user", "content": "（以下为先前的微信记录）"})
         if batch_parts and len(batch_parts) > 1:
             sysmsg += "\n主人本次连续发了多条分片消息（文字或图片/文件），已按发送顺序合并为同一条上下文，请结合全部内容统一回答一次。"
         sysmsg += ("\n下面是本人最近在微信实际看到的对话，含主动提醒。历史消息只用来理解指代。"
@@ -988,6 +981,9 @@ def ask(c, sid, text, origin, *, review=None, long=False, model_override=None):
     started = time.time()
     # Anthropic Messages API 禁止非标准键（如 _ts）；此处剥离内部字段，仅对历史 user 消息附简明时间前缀以保留间隔感且不诱导 assistant 复读
     claude_messages = []
+    # Only Claude needs a leading user turn. A synthetic user would change episode IDs.
+    if origin == "wechat" and base_history and base_history[0]["role"] == "assistant":
+        claude_messages.append({"role": "user", "content": "（以下为先前的微信记录）"})
     for m in base_history:
         role = m["role"]
         content = m["content"]

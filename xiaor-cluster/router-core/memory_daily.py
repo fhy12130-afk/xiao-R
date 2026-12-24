@@ -3,7 +3,7 @@
 Fed by (1) chat flush: new owner exchanges are condensed into bullets before they slide out of the
 chat window, (2) system receipts: worker job results and releases, (3) memory_write from Xiaor.
 
-CLI:  python3 memory_daily.py tick | flush [--force] | backfill [--days N] | recent
+CLI:  python3 memory_daily.py tick [--no-llm] | flush [--force] [--no-llm] | backfill [--days N] | recent
 """
 from __future__ import annotations
 
@@ -125,27 +125,43 @@ def append(entries: list[str], *, tag: str, day: str | None = None, home: Path |
 
 
 def read_recent(max_chars: int = 1500, home: Path | None = None) -> str:
-    """Today + yesterday notes for the chat prompt, newest last, within budget."""
+    """Choose owner notes first, then render both days in chronological order."""
     today = dt.datetime.now(xc.get_tz()).date()
-    blocks = []
+    owner, other, machine = [], [], []
     for day in (today - dt.timedelta(days=1), today):
         p = daily_path(day.isoformat(), home)
-        if p.is_file():
-            lines = [ln for ln in p.read_text(encoding="utf-8", errors="replace").splitlines() if ln.startswith("- ")]
-            if lines:
-                blocks.append((day.isoformat(), lines))
-    out, used = [], 0
-    for day, lines in reversed(blocks):
-        keep = []
-        for ln in reversed(lines):
-            ln = REF_RE.sub("", ln)
-            if used + len(ln) > max_chars:
-                break
-            keep.append(ln)
-            used += len(ln)
-        if keep:
-            out.append((day, list(reversed(keep))))
-    return "\n".join(f"【{day}】\n" + "\n".join(lines) for day, lines in reversed(out))
+        if not p.is_file():
+            continue
+        for i, line in enumerate(p.read_text(encoding="utf-8", errors="replace").splitlines()):
+            if not line.startswith("- "):
+                continue
+            match = LINE_RE.match(line)
+            tag = match.group(2) if match else ""
+            if tag in {"长期", "对话", "小r记"}:
+                group = owner
+            elif tag in {"worker", "发版", "回滚"}:
+                group = machine
+            else:
+                group = other
+            group.append((day.isoformat(), i, REF_RE.sub("", line)))
+
+    selected = {}
+    remaining = max_chars + 1  # charge each line for a newline except the last one
+    for group in (owner, other, machine):
+        budget = remaining
+        if group is machine:
+            # Even a short daily digest should be at least 80% non-machine notes.
+            non_machine_chars = max(0, max_chars - remaining)
+            budget = min(remaining, non_machine_chars // 4, 240)
+        for day, i, line in reversed(group[-2:] if group is machine else group):
+            cost = len(line) + 1 + (0 if day in selected else len(f"【{day}】\n"))
+            if cost > budget:
+                continue
+            selected.setdefault(day, []).append((i, line))
+            remaining -= cost
+            budget -= cost
+    return "\n".join(f"【{day}】\n" + "\n".join(line for _, line in sorted(selected[day]))
+                     for day in sorted(selected))
 
 
 def memory_write(text: str, *, kind: str = "daily", origin: str = "", sid: str = "",
@@ -188,7 +204,7 @@ def agy_json(name: str, prompt: str, schema: dict, *, model: str | None = None, 
             return None
         if res.get("ok") and isinstance(res.get("data"), dict):
             return res["data"]
-        if name == "memory-flush" and res.get("status") in ("busy", "rate_limited", "cooldown"):
+        if name in ("memory-flush", "episode-summary") and res.get("status") in ("busy", "rate_limited", "cooldown"):
             return {"deferred": True}
     return None
 
@@ -225,7 +241,13 @@ def flush(*, home: Path | None = None, state: Path | None = None, force: bool = 
     with file_lock(base / ".flush.lock", blocking=False) as acquired:
         if not acquired:
             return {"ok": True, "busy": True, "written": 0}
-        return _flush(home, state, force, since_days, max_batch, use_llm)
+        result = _flush(home, state, force, since_days, max_batch, use_llm)
+    # A conversation can seal without any new chat rows. Run once per flush/tick,
+    # outside the daily lock, and keep the daily result independent of this job.
+    with contextlib.suppress(Exception):
+        import wechat_episodes
+        wechat_episodes.flush_sealed_episodes(home=home, state=state, use_llm=use_llm)
+    return result
 
 
 def _event_key(row):
@@ -233,6 +255,7 @@ def _event_key(row):
 
 
 def _flush(home, state, force, since_days, max_batch, use_llm):
+    state = mi.state_dir(state, home=home)
     mi.refresh(home=home, state=state, blocking=False)
     since = (dt.datetime.now(xc.get_tz()).date() - dt.timedelta(days=since_days)).isoformat()
     with contextlib.closing(_connect(state)) as conn:
@@ -305,8 +328,8 @@ def backfill(*, days: int = 45, home: Path | None = None, state: Path | None = N
 # ---------------------------------------------------------------- receipts
 
 def receipts(*, home: Path | None = None, state: Path | None = None) -> dict:
+    state = mi.state_dir(state, home=home)
     home = Path(home or xc.xiaor_home())
-    state = Path(state or xc.resolve_state_dir())
     out = {"events": 0, "releases": 0}
     with contextlib.closing(_connect(state)) as conn:
         db = state / "router.sqlite"
@@ -347,9 +370,9 @@ def receipts(*, home: Path | None = None, state: Path | None = None) -> dict:
     return out
 
 
-def tick() -> dict:
-    res = {"receipts": receipts()}
-    res["flush"] = flush()
+def tick(*, home: Path | None = None, state: Path | None = None, use_llm: bool = True) -> dict:
+    res = {"receipts": receipts(home=home, state=state)}
+    res["flush"] = flush(home=home, state=state, use_llm=use_llm)
     return res
 
 
@@ -357,9 +380,9 @@ if __name__ == "__main__":
     args = sys.argv[1:]
     cmd = args[0] if args else "tick"
     if cmd == "tick":
-        print(json.dumps(tick(), ensure_ascii=False))
+        print(json.dumps(tick(use_llm="--no-llm" not in args), ensure_ascii=False))
     elif cmd == "flush":
-        print(json.dumps(flush(force="--force" in args), ensure_ascii=False))
+        print(json.dumps(flush(force="--force" in args, use_llm="--no-llm" not in args), ensure_ascii=False))
     elif cmd == "backfill":
         days = int(args[args.index("--days") + 1]) if "--days" in args else 45
         print(json.dumps(backfill(days=days), ensure_ascii=False))
