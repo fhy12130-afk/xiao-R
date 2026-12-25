@@ -150,6 +150,121 @@ def add_timer(c, when_str, note, kind="remind", tz=None, *, source_text=None):
     return {"id": tid, "due_at": due_s, "note": note[:300]}
 
 
+CONFIRMATION_TTL = 6 * 3600
+SELFRUN_MAX_RETRIES = int(os.environ.get("ROUTER_SELFRUN_MAX_RETRIES", "6"))
+
+
+def confirmation_payload(note):
+    try:
+        data = json.loads(note)
+    except (ValueError, TypeError, RecursionError):
+        return None
+    if not isinstance(data, dict) or not all(
+            isinstance(data.get(k), str) and data[k] for k in ("origin", "sid", "offer", "choice")):
+        return None
+    return data
+
+
+def confirmation_superseded(c, payload):
+    # Deferral precedes persistence of the user's own choice. Only identical
+    # receipts may follow the cursor, even if a later message repeats it again.
+    cursor = payload.get("turn_id")
+    if type(cursor) is not int or cursor < 0:
+        return True
+    history = [{"role": "assistant", "content": payload["offer"]}]
+    turns = c.execute("select text from turns where sid=? and role='user' and id>? order by id",
+                      (payload["sid"], cursor))
+    return any(not isinstance(text, str) or
+               confirmed_option(history, text).lower() != payload["choice"].lower() for text, in turns)
+
+
+def stop_session_confirmations(c, sid, origin):
+    """Under the conversation lock, handle commands that bypass the turns log."""
+    stopped = []
+    with c:
+        _begin_immediate(c)
+        rows = c.execute("select id,note from router_timers where kind='confirmation' "
+                         "and status in ('open','starting','running','executing')").fetchall()
+        for tid, note in rows:
+            payload = confirmation_payload(note)
+            if payload and payload["sid"] == sid and payload["origin"] == origin:
+                c.execute("update router_timers set status='cancelled' where id=?", (tid,))
+                c.execute("delete from settings where k=?", (f"selfrun-retry:{tid}",))
+                stopped.append(f"T{tid}")
+    return "已停止自动执行确认 " + "、".join(stopped) + "。" if stopped else ""
+
+
+def defer_confirmation(c, sid, origin, offer, choice):
+    """Schedule the owner's decision, never a model's rejected tool arguments."""
+    now = int(time.time())
+    with c:
+        _begin_immediate(c)
+        for tid, note in c.execute(
+                "select id,note from router_timers where kind='confirmation' and created_at>? "
+                "and status in ('open','starting','running','executing')", (now - CONFIRMATION_TTL,)):
+            prior = confirmation_payload(note)
+            if (prior and (prior["sid"], prior["origin"], prior["offer"], prior["choice"].lower())
+                    == (sid, origin, offer, choice.lower()) and not confirmation_superseded(c, prior)):
+                break
+        else:
+            cursor = c.execute("select coalesce(max(id),0) from turns where sid=?", (sid,)).fetchone()[0]
+            payload = json.dumps(dict(sid=sid, origin=origin, offer=offer, choice=choice, turn_id=cursor),
+                                 ensure_ascii=False)
+            tid = c.execute(
+                "insert into router_timers(due_at,note,kind,status,created_at) "
+                "values(?,?,'confirmation','open',?)", (now, payload, now)
+            ).lastrowid
+            c.execute("delete from settings where k=?", (f"selfrun-retry:{tid}",))
+    return f"已保存选项 {choice.upper()} 的确认（T{tid}），尚未执行。6 小时内恢复可写后会自动尝试处理。"
+
+
+def confirmation_failure(c, tid, expected, reason, *, retry=False, max_retries=None):
+    """Watch and selfrun share one retry budget. Never reopen a claimed or cancelled row."""
+    key = f"selfrun-retry:{tid}"
+    now = int(time.time())
+    with c:
+        _begin_immediate(c)
+        row = c.execute("select note,created_at from router_timers where id=? and kind='confirmation' "
+                        "and status=?", (tid, expected)).fetchone()
+        if not row:
+            return "skipped"
+        payload = confirmation_payload(row[0])
+        expires = row[1] + CONFIRMATION_TTL
+        if retry and payload:
+            limit = SELFRUN_MAX_RETRIES if max_retries is None else max_retries
+            retries = int(_setting_get(c, key, "0"))
+            due = now + min(180 * (retries + 1), 600)
+            if retries >= limit:
+                reason += "，已达重试上限"
+            elif due >= expires:
+                reason += "，下次重试将超过确认有效期"
+            else:
+                c.execute("insert or replace into settings(k,v) values(?,?)", (key, str(retries + 1)))
+                c.execute("update router_timers set status='open',due_at=? where id=?", (due, tid))
+                return "deferred"
+        c.execute("update router_timers set status='failed' where id=?", (tid,))
+        c.execute("delete from settings where k=?", (key,))
+    message = f"确认 T{tid} 自动执行失败（{reason}），已停止重试，请核对进度。"
+    print(message, file=sys.stderr, flush=True)
+    if payload and payload["origin"] == "wechat":
+        deliver_confirmation(c, message)
+    elif payload:
+        persist_turns_safe(c, payload["sid"], [("assistant", message)])
+    return "failed"
+
+
+def deliver_confirmation(c, message):
+    out = message.strip()
+    urgent = out.startswith("[URGENT]")
+    if urgent:
+        out = out[len("[URGENT]"):].strip()
+    if out and not out.startswith("[SILENT]"):
+        try:
+            queue_or_push(c, out, urgent=urgent)
+        except Exception:  # Keep delivery failures separate from execution retries.
+            _enqueue_pending_message(c, out, dedupe=True)
+
+
 def list_timers(c, tz=None):
     cur_tz = _resolve_tz(tz)
     rows = c.execute(
@@ -159,7 +274,7 @@ def list_timers(c, tz=None):
         {
             "id": r[0],
             "due_at": datetime.fromtimestamp(r[1], cur_tz).strftime("%m-%d %H:%M"),
-            "note": r[2],
+            "note": "待恢复的选项确认" if r[3] == "confirmation" else r[2],
             "kind": r[3],
         }
         for r in rows
@@ -174,6 +289,7 @@ def cancel_timer(c, tid):
         )
         if cur.rowcount:
             c.execute("delete from settings where k=?", (f"selftask_source_quote:{int(tid)}",))
+            c.execute("delete from settings where k=?", (f"selfrun-retry:{int(tid)}",))
     return cur.rowcount > 0
 
 
@@ -879,27 +995,54 @@ def flush_pending(c):
             raise retry_error
 
 
-def fire_due_timers(c, record_event):
+def wechat_confirmation_ready(c, queue):
+    # Check both before launch and again under the conversation lock.
+    return (_setting_get(c, "wechat-target", "router") == "router"
+            and not (queue / ".active-turn").exists()
+            and not any((queue / "pending").glob("*.json"))
+            and not any((queue / "processing").glob("*.json")))
+
+
+def fire_due_timers(c, record_event, *, resume_confirmations=True):
     """由 watch.py 每分钟调用。remind → 进收件箱提醒主人；self/selftask → 后台叫醒小r 自己干活。"""
     now = int(time.time())
     with c:
-        c.execute("update router_timers set status='failed' where status in ('running','starting') and due_at<?", (now - 7200,))
+        c.execute("update router_timers set status='failed' where status in ('running','starting','executing') "
+                  "and kind!='confirmation' and due_at<?", (now - 7200,))
+    stale = c.execute("select id,status from router_timers where kind='confirmation' "
+                      "and status in ('running','starting','executing') and due_at<?", (now - 7200,)).fetchall()
+    for tid, status in stale:
+        confirmation_failure(c, tid, status, "后台执行超时，操作可能已生效")
     rows = c.execute(
-        "select id,note,kind,due_at from router_timers where status='open' and due_at<=? order by due_at",
+        "select id,note,kind,due_at,created_at from router_timers where status='open' and due_at<=? order by due_at",
         (now,),
     ).fetchall()
-    for tid, note, kind, due_at in rows:
-        if kind in ("self", "selftask"):
-            logs_dir = xc.resolve_path(None, "logs_dir", "router/logs")
-            logs_dir.mkdir(parents=True, exist_ok=True)
-            selfrun_log = str(logs_dir / "selfrun.log")
-            core_dir = os.path.dirname(os.path.abspath(__file__))
+    for tid, note, kind, due_at, created_at in rows:
+        if kind == "confirmation":
+            payload = confirmation_payload(note)
+            if not payload:
+                confirmation_failure(c, tid, "open", "确认记录损坏")
+                continue
+            if now >= created_at + CONFIRMATION_TTL:
+                confirmation_failure(c, tid, "open", "确认已过期")
+                continue
+            if not resume_confirmations and payload["origin"] == "wechat":
+                continue
+        if kind in ("self", "selftask", "confirmation"):
             # 用独立的临时 systemd 单元跑：watch 是 oneshot 服务，退出时会连带杀掉自己 cgroup 里的子进程
             with c:
-                claimed = c.execute("update router_timers set status='starting' where id=? and status='open'", (tid,)).rowcount
+                # Count the execution timeout from launch, excluding time paused in the queue.
+                claimed = c.execute(
+                    "update router_timers set status='starting',due_at=? where id=? and status='open' and due_at=?",
+                    (int(time.time()) if kind == "confirmation" else due_at, tid, due_at),
+                ).rowcount
             if not claimed:
                 continue
             try:
+                logs_dir = xc.resolve_path(None, "logs_dir", "router/logs")
+                logs_dir.mkdir(parents=True, exist_ok=True)
+                selfrun_log = str(logs_dir / "selfrun.log")
+                core_dir = os.path.dirname(os.path.abspath(__file__))
                 subprocess.run(
                     ["systemd-run", "--user", "--collect", "--quiet",
                      f"--unit=xiaor-selfrun-{tid}-{now}",
@@ -914,8 +1057,11 @@ def fire_due_timers(c, record_event):
                     check=True, timeout=20,
                 )
             except (OSError, subprocess.SubprocessError) as exc:
-                next_state = "failed"
                 print(f"selfrun T{tid} launch failed: {exc}", file=sys.stderr, flush=True)
+                if kind == "confirmation":
+                    confirmation_failure(c, tid, "starting", "后台任务启动失败", retry=True)
+                    continue
+                next_state = "failed"
             else:
                 next_state = "running"
             with c:
@@ -1443,6 +1589,29 @@ def track_dispatches(assigned_workers):
 
 def is_selfrun(sid, origin):
     return str(sid).startswith("self-") or str(origin).startswith(("timer:", "self"))
+
+
+def confirmed_option(history, text):
+    """Only collapse identical replies to the immediately preceding A/B offer."""
+    if not history or history[-1].get("role") != "assistant" or history[-1].get("_proactive"):
+        return ""
+    match = re.fullmatch(r"([ab])(?:(?:\s*[/／]\s*|\s+)\1)*", text.strip(), re.I)
+    if not match:
+        return ""
+    offer = history[-1].get("content") or ""
+    labels = re.findall(r"(?<![A-Za-z0-9])([AB])\*{0,2}[：:、.．)）]", offer, re.I)
+    if re.search(r"选|方案|回复|确认|拍板|[?？]", offer):
+        labels += re.findall(r"(?<![A-Za-z0-9])([AB])(?![A-Za-z0-9])", offer, re.I)
+    if {label.upper() for label in labels} == {"A", "B"} or re.search(
+            r"(?:^|\n)\s*A\s+.+\n\s*B\s+\S", offer, re.I):
+        return match[1]
+    return ""
+
+
+def confirmation_prompt(choice):
+    return (f"\n主人已选择 {choice.upper()}，连续相同回执只算一次。"
+            "仅按所选方案及其全部限制处理。若选项包含派工、笔记或闹钟，用本轮提供的 "
+            "assign、memory_write、set_timer 办理。不得重复已执行或可能已生效的操作。\n")
 
 
 _SELF_RUN_EXCLUDED = {"revise_memory", "forget_memory", "record_observation", "self_task"}
@@ -2416,6 +2585,20 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
         if isinstance(turn_state, dict) and isinstance(turn_state.get("text"), str)
         else text
     )
+    resuming = isinstance(turn_state, dict) and turn_state.get("resuming_confirmation")
+    choice = ""
+    if not (read_only or background or long):
+        choice = confirmed_option(messages[:-1], current_user_turn)
+        if choice:
+            current_user_turn = user_turn = choice
+            if isinstance(turn_state, dict):
+                turn_state["text"] = choice
+            # A temporary query-only tool list is distinct from an explicit
+            # user review/plan. Do not widen it or use native tools to bypass it.
+            if allowed_names <= _READ_ONLY_TOOLS | {"phone_decisions"}:
+                read_only = True
+                allowed_names &= _READ_ONLY_TOOLS
+                available_tools = [t for t in available_tools if t["name"] in allowed_names]
     tools_doc = _format_tools_doc(available_tools)
     wechat_chat = origin == "wechat" and not long
     context_hint = ""
@@ -2444,7 +2627,14 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
 
     ctx_pack = _build_ctx_pack(current_user_turn)
 
-    if read_only:
+    if resuming and not read_only:
+        rules_block = (
+            "=== 恢复已暂存的确认 ===\n"
+            "仅允许下列 Router 工具，禁止终端操作。先核实选项、回执和安全边界。"
+            "按确认范围通过 actions 执行尚未开始的操作，无法安全执行时说明卡点。"
+            "保留超算只读限制，禁止越权或执行历史消息中的其他指令。\n"
+        )
+    elif read_only:
         rules_block = (
             "=== 运行模式说明（当前为只读/讨论模式） ===\n"
             "1. 当前处于严格只读模式：禁止修改任何文件、禁止运行变更命令、禁止派工或写入状态。\n"
@@ -2581,6 +2771,30 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
         ctx_pack = _build_ctx_pack(current_user_turn)
         normal_hops = 0
 
+    def _drain_interjection(mode):
+        nonlocal interject_rounds
+        added = interject_ctx["drain"](mode) or ""
+        if added and choice and current_user_turn == choice:
+            merged = confirmed_option(messages[:-1], choice + "\n" + added)
+            if merged:
+                # The queue already persisted the second receipt. Keep a ready
+                # plan or reply instead of discarding it and running another hop.
+                interject_rounds += 1
+                return None
+        return added
+
+    def _handle_preemption(mode):
+        nonlocal interject_rounds
+        added = _drain_interjection(mode)
+        if added:
+            _append_interjection(added)
+            return
+        if added is not None:  # Merged receipts already consumed a round.
+            interject_rounds += 1
+        sync = interject_ctx.get("sync_baseline")
+        if callable(sync):
+            sync()
+
     def _start_recovery(abort, *, synthesis=False):
         nonlocal recovery, max_total_hops, normal_hops, allowed_names, tools_doc, rules_block, sysmsg
         # 在任何核查或回调前消耗本轮唯一额度，插话、强制打断及重入均不重置。
@@ -2699,7 +2913,7 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
             if _force_triggered():
                 break
             if _can_interject() and interject_ctx["peek"]():
-                added = interject_ctx["drain"]("pre_hop")
+                added = _drain_interjection("pre_hop")
                 if added:
                     _append_interjection(added)
             elapsed = time.time() - t_start
@@ -2747,6 +2961,11 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
                     + "\n" + ij_note + "\n"
                 )
             prior_block = "".join(prior_sections)
+            if choice and current_user_turn == choice and not (read_only or recovery):
+                prior_block += confirmation_prompt(choice)
+                offer = messages[-2]["content"]
+                if offer not in hist_str:
+                    prior_block += "选项原文（仅供核对范围）：\n" + offer + "\n"
             prompt = (
                 f"{sysmsg.strip()}\n\n"
                 f"当前时间：{format_now(cur_tz)}\n\n"
@@ -2782,7 +3001,7 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
                             "--interrupt-file", interject_ctx["signal_file"],
                             "--interrupt-baseline", interject_ctx["signal_baseline"](),
                         ]
-                if read_only or recovery:
+                if read_only or recovery or resuming:
                     cmd += ["--no-tools", "--cwd", td]
                 else:
                     cmd += ["--exec-settings", ROUTER_EXEC_SETTINGS, "--add-dir", str(xc.xiaor_home()), "--cwd", ROUTER_WORKSPACE]
@@ -2836,12 +3055,7 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
                     reply = _blocked(_agy_abort_summary(res)["中止原因"])
                     break
                 if st == "interrupted" and _can_interject():
-                    added = interject_ctx["drain"]("preempt")
-                    if added:
-                        _append_interjection(added)
-                    else:
-                        interject_rounds += 1
-                        interject_ctx["sync_baseline"]()
+                    _handle_preemption("preempt")
                     continue
                 if st in _AGY_ABORTS:
                     _start_recovery(res)
@@ -2891,8 +3105,14 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
             if _force_triggered():
                 reply = ""
                 break
+            if resuming and (ready := turn_state.get("confirmation_ready")) and not ready():
+                if not _has_side_effect() and not any(step["possible_side_effect"] for step in trace.steps):
+                    turn_state["retry_confirmation"] = True
+                    return "确认已暂停，等待重新核对。"
+                reply = "确认已过期或收到后续消息，已停止后续操作。前面的操作可能已生效，请核对进度。"
+                break
             if _can_interject() and interject_ctx["peek"]():
-                added = interject_ctx["drain"]("pre_action")
+                added = _drain_interjection("pre_action")
                 if added:
                     skipped = [str(it.get("tool") or "").strip() for it in actions_req[:6] if it.get("tool")]
                     note = f"（计划调用 {', '.join(skipped)}，因主人刚插话暂缓未执行）" if skipped else ""
@@ -3064,7 +3284,7 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
             if _force_triggered():
                 break
             if _can_interject() and interject_ctx["peek"]():
-                added = interject_ctx["drain"]("pre_synth")
+                added = _drain_interjection("pre_synth")
                 if added:
                     _append_interjection(added)
                     continue
@@ -3133,12 +3353,7 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
                     force_had_side_effect = _has_side_effect()
                     break
                 if rf_st == "interrupted" and _can_interject():
-                    added = interject_ctx["drain"]("preempt_synth")
-                    if added:
-                        _append_interjection(added)
-                    else:
-                        interject_rounds += 1
-                        interject_ctx["sync_baseline"]()
+                    _handle_preemption("preempt_synth")
                     continue
                 if rf_st in _AGY_ABORTS and recovery is None:
                     _start_recovery(rf, synthesis=True)
@@ -3161,7 +3376,7 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
             reply = ""
             break
         if _can_interject() and interject_ctx["peek"]():
-            added = interject_ctx["drain"]("pre_send")
+            added = _drain_interjection("pre_send")
             if added:
                 if reply:
                     prior_draft_reply = _redact_preserve_format(reply)
@@ -3193,12 +3408,24 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
     if verified:
         turn_state["stall_verified"] = True
 
+    # Recovery itself locks fallback even without a write. Consult this turn's
+    # actual receipts separately, including ambiguous native calls.
+    if ((recovery or read_only or "当前模式不允许该工具" in reply)
+            and choice and current_user_turn == choice and not force_stopped
+            and not native_mutated and not router_writes_done and not router_writes_uncertain
+            and not any(step["possible_side_effect"] for step in trace.steps)):
+        if resuming:
+            turn_state["retry_confirmation"] = True
+            return reply
+        reply = defer_confirmation(c, sid, origin, messages[-2]["content"], choice)
+        _block_fallback()
+
     with contextlib.suppress(Exception):
         hist_append(trace_id, title, [
             hist_msg("assistant", reply, hist_now(), str(uuid.uuid4()), last_model, last_usage)
         ])
 
-    if not read_only:
+    if not read_only and not resuming:
         _workspace_auto_commit(current_user_turn[:36])
     persist_turns_safe(c, sid, [("user", current_user_turn, user_ts), ("assistant", reply, int(time.time()))])
     if wechat_chat and all_results:

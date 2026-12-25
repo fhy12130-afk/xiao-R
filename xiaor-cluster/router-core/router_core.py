@@ -934,6 +934,13 @@ def ask(c, sid, text, origin, *, review=None, long=False, model_override=None):
                    "涉及 ml-train 实验必须自然带上 Idea 编号和一句话大白话（如 Idea 28a 止血三件套那版）。问用户做决定前，先直白讲清选每种做法实际会发生什么（跑什么、停什么、花不花钱）。"
                    "微信不渲染 Markdown，别用 **粗体**、# 标题或表格。自然分段就行，不要硬套一堆圆点列表和箭头模板。")
     base_history = list(messages)
+    # Match only after stripping the raw WeChat fragments. Keep them intact in
+    # the delivery ledger, including their individual timestamps and IDs.
+    choice = ""
+    if review is None and not long and not alwayson.is_selfrun(sid, origin):
+        choice = alwayson.confirmed_option(base_history, text)
+        if choice:
+            text = choice
     review_suffix = (
         "\n上条微信仍登记为待决的原记录：" + json.dumps(review, ensure_ascii=False)
         if review is not None else ""
@@ -979,7 +986,8 @@ def ask(c, sid, text, origin, *, review=None, long=False, model_override=None):
             with contextlib.suppress(Exception):
                 cur_item_txt = ictx["latest_text"]()
                 if isinstance(cur_item_txt, str) and cur_item_txt.strip() and cur_item_txt != turn_state["text"]:
-                    turn_state["text"] = cur_item_txt
+                    turn_state["text"] = (alwayson.confirmed_option(base_history, cur_item_txt)
+                                          if choice else "") or cur_item_txt
         return turn_state["text"]
 
     def _is_force_interrupted():
@@ -1077,12 +1085,23 @@ def ask(c, sid, text, origin, *, review=None, long=False, model_override=None):
     latest_text = _sync_latest_text()
     if _is_force_interrupted():
         return _force_stop_response()
-    cfg = json.loads((CONF / "model.json").read_text())
-    headers = {
-        "Authorization": "Bearer " + cfg["token"],
-        "Anthropic-Version": "2023-06-01",
-        "Content-Type": "application/json",
-    }
+
+    def _defer_choice():
+        reply = alwayson.defer_confirmation(c, sid, origin, base_history[-1]["content"], choice)
+        alwayson.persist_turns_safe(c, sid, [("user", choice, turn_user_ts), ("assistant", reply, int(time.time()))])
+        return reply
+
+    try:
+        cfg = json.loads((CONF / "model.json").read_text())
+        headers = {
+            "Authorization": "Bearer " + cfg["token"],
+            "Anthropic-Version": "2023-06-01",
+            "Content-Type": "application/json",
+        }
+    except (OSError, ValueError, KeyError):
+        if choice and latest_text == choice and not turn_state["mutated"]:
+            return _defer_choice()
+        raise
     from session_history import model_request
 
     trace_id = str(uuid.uuid4())
@@ -1107,10 +1126,14 @@ def ask(c, sid, text, origin, *, review=None, long=False, model_override=None):
     claude_messages.append({"role": "user", "content": latest_text + review_suffix})
     fallback_sysmsg_base = (
         sysmsg
-        + "\n\n【兜底模式声明】当前你处于只读/工具受限兜底模式，没有终端/Bash 工具，只能调用本请求显式提供的 JSON 工具。"
+        + "\n\n【兜底模式声明】没有终端/Bash 工具，只能调用本请求显式提供的 JSON 工具。"
         "严禁在正文中输出 shell/PowerShell 脚本（如 cat/ssh/scp/EOF）假装执行；确实需要执行命令时请直说稍后重试或交由对应 worker。"
         "历史用户消息开头的 [MM-DD HH:MM] 仅表示发送时间，回复正文不要模仿输出时间前缀。"
     )
+    if review is not None or text.startswith("仅讨论方案与只读查询"):
+        fallback_sysmsg_base += "\n本轮只读，禁止执行或派工。"
+    elif choice and latest_text == choice:
+        fallback_sysmsg_base += alwayson.confirmation_prompt(choice)
     for step in range(8):
         if _is_force_interrupted():
             return _force_stop_response()
@@ -1141,6 +1164,8 @@ def ask(c, sid, text, origin, *, review=None, long=False, model_override=None):
         except Exception as _mr_exc:
             if _is_force_interrupted():
                 return _force_stop_response()
+            if choice and latest_text == choice and not turn_state.get("mutated"):
+                return _defer_choice()
             if step == 0 and not actions and not turn_state.get("mutated"):
                 try:
                     fb_reply = alwayson.fallback_chat_with_gemini(
@@ -1205,6 +1230,9 @@ def ask(c, sid, text, origin, *, review=None, long=False, model_override=None):
 
             if _is_force_interrupted():
                 return _force_stop_response()
+            if (choice and latest_text == choice and "当前模式不允许该工具" in reply
+                    and not turn_state["mutated"]):
+                return _defer_choice()
             reply = _finish_reply(reply)
             alwayson.persist_turns_safe(c, sid, [("user", latest_text, turn_user_ts), ("assistant", reply, int(time.time()))])
             return reply
@@ -1389,7 +1417,7 @@ def _handle_message_body(c, sid, text, origin):
     if cmd in {"/help", "帮助"}:
         return HELP
     if cmd in {"/打断", "/interrupt"}:
-        return "当前没有正在进行的思考或执行。"
+        return alwayson.stop_session_confirmations(c, sid, origin) or "当前没有正在进行的思考或执行。"
     if cmd in {"/workers", "/agents"}:
         return "可选 worker：" + "、".join(workers())
     if cmd in {"/events", "待办"}:
@@ -1531,7 +1559,8 @@ def _handle_message_body(c, sid, text, origin):
             if w not in workers():
                 return "可选 worker：" + "、".join(workers())
             if task:
-                return worker_chat(c, w, task, new=True)
+                stopped = alwayson.stop_session_confirmations(c, sid, origin)
+                return worker_chat(c, w, task, new=True) + stopped
             save(c, "wechat-target", w)
             return "已切换到 " + w + "，普通消息交给它。/router 返回。"
         elif cmd.startswith("/"):
@@ -1546,7 +1575,8 @@ def _handle_message_body(c, sid, text, origin):
             if current not in workers():
                 save(c, "wechat-target", "router")
                 return "原目标已移除，已返回 Router。请重新发消息。"
-            return worker_chat(c, current, text)
+            stopped = alwayson.stop_session_confirmations(c, sid, origin)
+            return worker_chat(c, current, text) + stopped
     return ask(c, sid, text, origin)
 
 
@@ -1669,7 +1699,7 @@ def mac(c, args, text):
         )
 
 
-SELFRUN_MAX_RETRIES = int(os.environ.get("ROUTER_SELFRUN_MAX_RETRIES", "6"))
+SELFRUN_MAX_RETRIES = alwayson.SELFRUN_MAX_RETRIES
 
 
 def _is_transient_selfrun_error(exc):
@@ -1680,11 +1710,92 @@ def _is_transient_selfrun_error(exc):
     return bool(re.match(r"^gemini chat hop0 (?:preflight (?:busy|cooldown|rate_limited)|busy):", msg))
 
 
+def _resume_confirmation(c, tid, payload):
+    """Run an isolated Router plan once, without native tools or backend fallback."""
+    from session_history import previous_stall
+
+    sid, origin = payload["sid"], payload["origin"]
+    choice, offer = payload["choice"], payload["offer"]
+    history = [{"role": "assistant", "content": offer}]
+    if alwayson.confirmed_option(history, choice) != choice or not choice:
+        raise ValueError("待恢复的选项不明确")
+    if alwayson.confirmation_superseded(c, payload):
+        return f"收到后续消息或无法核对期间的对话，待恢复的确认 T{tid} 已停止自动执行。"
+    if origin == "wechat" and not alwayson.wechat_confirmation_ready(c, STATE / "wechat-queue"):
+        return None
+
+    def still_current():
+        # A message may be queued while the model plans under the conversation lock.
+        row = c.execute("select created_at from router_timers where id=? and status='executing'", (tid,)).fetchone()
+        return (row and time.time() < row[0] + alwayson.CONFIRMATION_TTL
+                and not alwayson.confirmation_superseded(c, payload)
+                and (origin != "wechat" or alwayson.wechat_confirmation_ready(c, STATE / "wechat-queue")))
+
+    state = {"resuming_confirmation": True, "previous_stall": previous_stall(c, origin, sid),
+             "confirmation_ready": still_current}
+    allowed = (alwayson._READ_ONLY_TOOLS - {"web_search"}) | {"assign", "memory_write", "set_timer"}
+    prompt = (PERSONA.read_text() + "\n" + INSTRUCTIONS.read_text()
+              + alwayson.stalled_prompt(state["previous_stall"]))
+    reply = alwayson.chat_with_gemini(
+        c, sid, choice, origin, sysmsg=prompt,
+        messages=history + [{"role": "user", "content": choice}],
+        available_tools=[t for t in TOOLS if t["name"] in allowed],
+        tool_fn=partial(tool, event_id=f"confirmation:{tid}"), workers_list=workers(),
+        turn_state=state,
+    )
+    return None if state.get("retry_confirmation") else reply
+
+
+def _run_confirmation(c, tid, note, created_at):
+    # The service may start before watch changes starting to running.
+    with c:
+        claimed = c.execute(
+            "update router_timers set status='executing' where id=? and status in ('starting','running')",
+            (tid,),
+        ).rowcount
+    if not claimed:
+        return "skipped"
+    try:
+        payload = alwayson.confirmation_payload(note)
+        if not payload:
+            return alwayson.confirmation_failure(c, tid, "executing", "确认记录损坏")
+        origin, sid = payload["origin"], payload["sid"]
+        lock_name = {"wechat": "wechat", "mac": "mac:" + sid}.get(origin, sid)
+        with lock(lock_name):
+            # The service can spend time waiting for a foreground conversation.
+            if not c.execute("select 1 from router_timers where id=? and status='executing'", (tid,)).fetchone():
+                return "skipped"
+            if int(time.time()) >= created_at + alwayson.CONFIRMATION_TTL:
+                return alwayson.confirmation_failure(c, tid, "executing", "确认已过期")
+            reply = _resume_confirmation(c, tid, payload)
+            if reply is None:
+                return alwayson.confirmation_failure(c, tid, "executing", "尚未恢复可写执行",
+                                                     retry=True, max_retries=SELFRUN_MAX_RETRIES)
+            # Finish under the conversation lock before attempting delivery.
+            with c:
+                if not c.execute("update router_timers set status='done' where id=? and status='executing'",
+                                 (tid,)).rowcount:
+                    return "skipped"
+                c.execute("delete from settings where k=?", (f"selfrun-retry:{tid}",))
+    except Exception as exc:
+        transient = _is_transient_selfrun_error(exc)
+        if not transient:
+            with contextlib.suppress(Exception):
+                evolve_client.record_failure(ROOT, "selfrun", f"确认 T{tid} 执行失败", type(exc).__name__)
+        return alwayson.confirmation_failure(c, tid, "executing", "后台处理异常",
+                                             retry=transient, max_retries=SELFRUN_MAX_RETRIES)
+    if origin == "wechat":
+        alwayson.deliver_confirmation(c, reply)
+    return "done"
+
+
 def run_selfrun(c, tid):
-    row = c.execute("select id,note,kind from router_timers where id=?", (tid,)).fetchone()
+    row = c.execute("select id,note,kind,created_at from router_timers where id=?", (tid,)).fetchone()
     if not row:
         raise ValueError("找不到闹钟 T" + str(tid))
-    _, note, kind = row
+    _, note, kind, created_at = row
+    if kind == "confirmation":
+        return _run_confirmation(c, tid, note, created_at)
     cur_cfg = xc.load_config()
     ws_dir = xc.resolve_path(cur_cfg, "workspace", "router/workspace")
     qh = (cur_cfg.get("patrol") or {}).get("quiet_hours") or cur_cfg.get("quiet_hours") or {"start": "00:00", "end": "09:00"}
@@ -1736,7 +1847,8 @@ def run_selfrun(c, tid):
                 f"后台任务 T{tid} 执行失败",
                 f"{type(e).__name__}: {safe_err}",
             )
-        reply = (f"{callname}，后台任务 T{tid} 没做完：{safe_err[:160]}" if kind == "selftask" else "[SILENT]")
+        reply = (f"{callname}，后台任务 T{tid} 没做完：{safe_err[:160]}"
+                 if kind == "selftask" else "[SILENT]")
     with c:
         c.execute("delete from settings where k=?", (retry_key,))
     out = (reply or "").strip()

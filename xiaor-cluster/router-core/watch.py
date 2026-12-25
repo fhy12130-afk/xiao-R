@@ -806,6 +806,12 @@ def wake_inbox(c):
     save(c, "inbox-last-wake", str(now))
 
 
+def fire_timers(c):
+    # Let pending owner corrections and target changes reach Router first.
+    ready = alwayson.wechat_confirmation_ready(c, STATE / "wechat-queue")
+    alwayson.fire_due_timers(c, record_event, resume_confirmations=ready)
+
+
 def run_watch(c):
     from session_history import sync_wechat
 
@@ -813,7 +819,7 @@ def run_watch(c):
     for name, step, args in (
         ("sync_wechat", sync_wechat, (c,)),
         ("collect", collect, (c,)),
-        ("fire_due_timers", alwayson.fire_due_timers, (c, record_event)),
+        ("fire_due_timers", fire_timers, (c,)),
         ("completions", completions, (c,)),
         ("run_handoffs", casebook.run_handoffs, (c, dispatch, record_event)),
         ("wake_inbox", wake_inbox, (c,)),

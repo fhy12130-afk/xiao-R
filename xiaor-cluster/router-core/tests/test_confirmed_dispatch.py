@@ -1,0 +1,525 @@
+"""Offline WeChat confirmations, including the watch -> selfrun boundary."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import time
+import unittest
+from unittest.mock import Mock, patch
+
+import alwayson
+import router_core
+import session_history
+import watch
+
+
+OFFER = "选哪一项？\nA：派 shop-ops 排查超新星，记笔记，20 分钟后提醒。\nB：暂缓。"
+SID = "wechat-owner"
+ACTIONS = [
+    ("assign", {"worker": "shop-ops", "task": "排查超新星"}),
+    ("memory_write", {"text": "已安排超新星排查"}),
+    ("set_timer", {"when": "+20m", "note": "跟进超新星"}),
+]
+
+
+def plan(reply, actions=()):
+    return {"ok": True, "data": {
+        "mode": "act" if actions else "reply", "reply": reply, "need_followup": False,
+        "actions": [{"tool": name, "args_json": json.dumps(args)} for name, args in actions],
+    }}
+
+
+class ConfirmedDispatchTests(unittest.TestCase):
+    def replace(self, target, **kwargs):
+        change = patch(target, **kwargs)
+        self.addCleanup(change.stop)
+        return change.start()
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        identity = self.root / "identity.md"
+        identity.write_text("test", encoding="utf-8")
+        for name in ("STATE", "ROOT", "CONF"):
+            self.replace("router_core." + name, new=self.root)
+        for name in ("PERSONA", "INSTRUCTIONS"):
+            self.replace("router_core." + name, new=identity)
+        env = patch.dict(os.environ, ROUTER_BACKEND="gemini")
+        env.start()
+        self.addCleanup(env.stop)
+        self.replace("watch.STATE", new=self.root)
+        self.replace("router_core.workers", return_value=["shop-ops"])
+        self.replace("router_core.xc.list_mounted_skills", return_value=[])
+        self.replace("router_core.stickers.prompt_block", return_value="")
+        self.replace("alwayson._compact_context_pack", return_value="")
+        self.replace("alwayson._workspace_auto_commit")
+        self.replace("alwayson._workspace_changes", return_value="")
+        self.replace("alwayson.live_state", return_value="本地实况")
+        self.replace("alwayson.flush_pending")
+        self.replace("alwayson.AGY_LOGS", new=[])
+        self.replace("memory_index.auto_recall", return_value="")
+        self.replace("session_history.append")
+        self.replace("session_history.label_auto")
+        self.history = self.replace("session_history.recent_wechat", return_value=[])
+        self.launch = self.replace("router_core.ctl", return_value={"job": "20261226-100000-test"})
+        self.note = self.replace("memory_daily.memory_write", return_value={"ok": True})
+        self.push = self.replace("alwayson.queue_or_push")
+        self.replace("evolve_client.record_failure")
+        self.replace("session_history.model_request", side_effect=OSError("offline"))
+        self.prompts = []
+        self.responses = []
+        self.replace("alwayson.subprocess.run", side_effect=self.backend)
+        self.db = router_core.db()
+        self.addCleanup(self.db.close)
+
+    def backend(self, cmd, *, input, **kwargs):
+        self.prompts.append((cmd, input))
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(self.responses.pop(0)))
+
+    def offer(self):
+        alwayson.persist_turns_safe(self.db, SID, [("assistant", OFFER)])
+
+    def send(self, parts, *responses, ctx=None):
+        self.responses.extend(responses)
+        token = router_core._WECHAT_BATCH_PARTS.set(parts)
+        steer = router_core._WECHAT_INTERJECT_CTX.set(ctx)
+        try:
+            return router_core._handle_message(
+                self.db, SID, router_core._merge_wechat_texts(parts), "wechat")
+        finally:
+            router_core._WECHAT_INTERJECT_CTX.reset(steer)
+            router_core._WECHAT_BATCH_PARTS.reset(token)
+
+    def assert_executed_once(self):
+        self.launch.assert_called_once_with("start", "shop-ops", "--initiator", "weclaw", prompt="排查超新星")
+        self.note.assert_called_once_with("已安排超新星排查", kind="daily", origin="wechat",
+                                          sid=SID, user_text="a")
+        (kind, note, interval), = self.db.execute(
+            "select kind,note,due_at-created_at from router_timers where status='open'")
+        self.assertEqual((kind, note), ("remind", "跟进超新星"))
+        self.assertAlmostEqual(interval, 1200, delta=1)
+        self.assertEqual(alwayson.fetch_turns(self.db, SID, 2)[0][:2], ("user", "a"))
+
+    def test_two_logged_fragments_become_one_writable_choice(self):
+        self.history.return_value = [{"role": "assistant", "content": OFFER},
+                                     {"role": "user", "content": "a"}, {"role": "user", "content": "a"}]
+        reply = self.send(["a", "a"], plan("已派工", ACTIONS))
+        self.assertIn("20261226-100000-test", reply)
+        self.assertNotIn("当前模式不允许", reply)
+        (cmd, prompt), = self.prompts
+        self.assertNotIn("--no-tools", cmd)
+        self.assertIn("=== 用户本次消息 ===\na\n", prompt)
+        self.assertNotIn("a\n\na", prompt)
+        for name, _ in ACTIONS:
+            self.assertIn(f"- {name}(", prompt)
+        self.assert_executed_once()
+
+    def test_previous_stall_then_offer_and_double_confirmation(self):
+        self.send(["核查进展"], {"status": "stalled"}, plan(OFFER))
+        self.assertIsNotNone(session_history.previous_stall(self.db, "wechat", SID))
+        self.assertIn("--no-tools", self.prompts[-1][0])
+        self.send(["a", "a"], plan("已派工", ACTIONS))
+        cmd, prompt = self.prompts[-1]
+        self.assertNotIn("--no-tools", cmd)
+        self.assertIn("[stalled_turn_side_effects]", prompt)
+        self.assertIn("主人已选择 A", prompt)
+        self.assert_executed_once()
+
+    def test_duplicate_between_planning_and_action_keeps_plan(self):
+        self.offer()
+        ctx = {"peek": Mock(side_effect=[False, True, False]), "drain": Mock(return_value="A")}
+        self.send(["a"], plan("已派工", ACTIONS), ctx=ctx)
+        ctx["drain"].assert_called_once_with("pre_action")
+        self.assertEqual(len(self.prompts), 1)
+        self.assert_executed_once()
+
+    def test_preempted_duplicate_b_preserves_selected_option(self):
+        self.offer()
+        ctx = {"peek": lambda: False, "drain": Mock(return_value="b"), "sync_baseline": Mock()}
+        self.send(["b"], {"status": "interrupted"}, plan("暂缓"), ctx=ctx)
+        ctx["drain"].assert_called_once_with("preempt")
+        ctx["sync_baseline"].assert_called_once_with()
+        cmd, prompt = self.prompts[-1]
+        self.assertIn("主人已选择 B", prompt)
+        self.assertNotIn("--no-tools", cmd)
+        self.assertNotIn("插话补充的新消息", prompt)
+        self.launch.assert_not_called()
+        self.assertEqual(alwayson.fetch_turns(self.db, SID, 2)[0][:2], ("user", "b"))
+
+    def test_synthesis_preemption_syncs_baseline_after_merged_receipt(self):
+        self.offer()
+        ctx = {"peek": lambda: False, "drain": Mock(return_value="A"), "sync_baseline": Mock()}
+        read = plan("", [("list_timers", {})])
+        reply = self.send(["a"], read, read, {"status": "interrupted"},
+                          {"ok": True, "text": "查询完成"}, ctx=ctx)
+        self.assertIn("查询完成", reply)
+        ctx["drain"].assert_called_once_with("preempt_synth")
+        ctx["sync_baseline"].assert_called_once_with()
+        self.launch.assert_not_called()
+
+    def test_only_pending_unambiguous_choices_are_merged(self):
+        offer = {"role": "assistant", "content": OFFER}
+        self.assertEqual(alwayson.confirmed_option([offer], "a/a"), "a")
+        for raw in ("a\n\nb", "a\n\n取消", "a1", "a/"):
+            self.assertFalse(alwayson.confirmed_option([offer], raw))
+        for history in ([], [dict(offer, role="user")], [dict(offer, _proactive=True)],
+                        [offer, {"role": "assistant", "content": "处理完毕"}]):
+            self.assertFalse(alwayson.confirmed_option(history, "a\n\na"))
+
+    def test_fallback_keeps_router_writes_and_one_confirmation(self):
+        self.offer()
+        os.environ["ROUTER_BACKEND"] = "claude"
+        cfg = {"model": "offline", "token": "".join(["test", "-only"])}
+        (self.root / "model.json").write_text(json.dumps(cfg), encoding="utf-8")
+        calls = [{"type": "tool_use", "id": name, "name": name, "input": args}
+                 for name, args in ACTIONS]
+        with patch("session_history.model_request", side_effect=[
+            {"content": calls}, {"content": [{"type": "text", "text": "已处理"}]},
+        ]) as request:
+            self.send(["a", "a"])
+        body = request.call_args_list[0].args[2]
+        self.assertIn("主人已选择 A", body["system"])
+        self.assertNotIn("只读/工具受限兜底模式", body["system"])
+        self.assert_executed_once()
+
+    def test_fallback_defers_after_reads_and_blocked_calls_but_never_after_a_write(self):
+        os.environ["ROUTER_BACKEND"] = "claude"
+        cfg = {"model": "offline", "token": "".join(["test", "-only"])}
+        (self.root / "model.json").write_text(json.dumps(cfg), encoding="utf-8")
+        for name, args in [("list_timers", {}), ("unavailable", {}), ACTIONS[0]]:
+            with self.subTest(tool=name):
+                self.offer()
+                call = {"type": "tool_use", "id": name, "name": name, "input": args}
+                with patch("session_history.model_request", side_effect=[
+                    {"content": [call]}, {"content": [{"type": "text", "text": "当前模式不允许该工具"}]},
+                ]):
+                    reply = self.send(["a", "a"])
+                if name == "assign":
+                    self.launch.assert_called_once()
+                    self.assertEqual(alwayson.list_timers(self.db), [])
+                else:
+                    self.assertIn("已保存选项 A", reply)
+                    timer, = alwayson.list_timers(self.db)
+                    self.assertTrue(alwayson.cancel_timer(self.db, timer["id"]))
+
+    def test_gateway_outage_queues_choice_and_cancellation_stops_replay(self):
+        self.offer()
+        self.send(["a", "a"], {"ok": False, "status": "busy"})
+        timer, = alwayson.list_timers(self.db)
+        self.assertEqual(timer["kind"], "confirmation")
+        self.assertTrue(alwayson.cancel_timer(self.db, timer["id"]))
+        self.tick().assert_not_called()
+        self.assertEqual(router_core.run_selfrun(self.db, timer["id"]), "skipped")
+        self.launch.assert_not_called()
+
+    def test_temporary_read_only_tools_defer_even_without_a_model_action(self):
+        self.offer()
+        readonly = [tool for tool in router_core.TOOLS if tool["name"] in alwayson._READ_ONLY_TOOLS]
+        with patch.object(router_core, "TOOLS", readonly):
+            reply = self.send(["a", "a"], plan("当前模式不允许该工具"))
+        self.assertIn("已保存选项 A", reply)
+        self.assertIn("--no-tools", self.prompts[-1][0])
+        self.assertEqual([t["kind"] for t in alwayson.list_timers(self.db)], ["confirmation"])
+        self.launch.assert_not_called()
+
+    def tick(self, error=None):
+        with patch("alwayson.xc.resolve_path", return_value=self.root), \
+                patch("alwayson.subprocess.run", side_effect=error) as start:
+            watch.fire_timers(self.db)
+        return start
+
+    def defer(self):
+        self.offer()
+        self.send(["a", "a"], plan("当前模式不允许该工具"))
+        timer, = alwayson.list_timers(self.db)
+        self.assertEqual(timer["kind"], "confirmation")
+        return timer["id"]
+
+    def timer_state(self, tid):
+        return self.db.execute("select status,due_at,created_at from router_timers where id=?", (tid,)).fetchone()
+
+    def make_due(self, tid):
+        with self.db:
+            self.db.execute("update router_timers set due_at=0 where id=?", (tid,))
+
+    def test_recovery_queues_once_and_watch_resumes_after_restart(self):
+        self.offer()
+        reply = self.send(["a", "a"], {"status": "stalled"}, plan("草稿", ACTIONS))
+        self.assertIn("已保存选项 A", reply)
+        self.launch.assert_not_called()
+        self.note.assert_not_called()
+        self.assertIn("--no-tools", self.prompts[-1][0])
+        self.db.close()
+        self.db = router_core.db()
+        self.addCleanup(self.db.close)
+        (tid, body), = self.db.execute("select id,note from router_timers where status='open'")
+        cursor = self.db.execute("select id from turns where sid=? and text=?", (SID, OFFER)).fetchone()[0]
+        self.assertEqual(json.loads(body), dict(choice="a", offer=OFFER, sid=SID, origin="wechat", turn_id=cursor))
+        router_core.save(self.db, "wechat-target", "other")
+        self.tick().assert_not_called()
+        router_core.save(self.db, "wechat-target", "router")
+        start = self.tick()
+        self.assertEqual(start.call_args.args[0][-2:], ["selfrun", str(tid)])
+        self.tick().assert_not_called()
+        self.responses.append(plan("已派工", ACTIONS))
+        with patch("builtins.print"):
+            self.assertEqual(router_core.run_selfrun(self.db, tid), "done")
+            self.assertEqual(router_core.run_selfrun(self.db, tid), "skipped")
+        self.assertIn("派 shop-ops 排查超新星", self.prompts[-1][1])
+        self.assertIn("--no-tools", self.prompts[-1][0])
+        self.assertNotIn("- create_worker(", self.prompts[-1][1])
+        self.push.assert_called_once()
+        self.assert_executed_once()
+        with self.db:
+            self.db.execute("update router_timers set due_at=? where kind='remind'", (int(time.time()) - 1,))
+        with patch("watch.record_event") as event:
+            self.tick()
+            self.tick()
+            event.assert_called_once()
+            self.assertIn("跟进超新星", event.call_args.args[-1])
+
+    def test_another_restricted_attempt_keeps_same_timer_and_honors_correction(self):
+        self.offer()
+        self.send(["a", "a"], plan("当前模式不允许该工具，稍后再派"))
+        timer, = alwayson.list_timers(self.db)
+        tid = timer["id"]
+        self.tick().assert_called_once()
+        self.responses.extend([{"status": "timeout"}, plan("仍在核查")])
+        self.assertEqual(router_core.run_selfrun(self.db, tid), "deferred")
+        self.assertEqual([t["id"] for t in alwayson.list_timers(self.db)], [tid])
+        self.push.assert_not_called()
+        with self.db:
+            self.db.execute("update router_timers set due_at=0 where id=?", (tid,))
+        self.tick().assert_called_once()
+        alwayson.persist_turns_safe(self.db, SID, [("user", "取消，不要派工")])
+        with patch("builtins.print"):
+            router_core.run_selfrun(self.db, tid)
+        self.launch.assert_not_called()
+        self.note.assert_not_called()
+        self.assertIn("已停止", self.push.call_args.args[1])
+
+    def test_any_intervening_user_change_stops_replay_even_before_a_later_duplicate(self):
+        for change in ("取消，不要派工", "b", "先不用了", "等一下别派", "已手动安排 shop-ops", "先查其他事"):
+            with self.subTest(change=change):
+                tid = self.defer()
+                self.tick().assert_called_once()
+                alwayson.persist_turns_safe(self.db, SID, [
+                    ("user", "A"), ("user", change), ("assistant", "收到"), ("user", "a"),
+                ])
+                prompts = len(self.prompts)
+                with patch("builtins.print"):
+                    self.assertEqual(router_core.run_selfrun(self.db, tid), "done")
+                self.assertEqual(len(self.prompts), prompts)
+                self.assertIn("已停止", self.push.call_args.args[1])
+                self.tick().assert_not_called()
+        self.launch.assert_not_called()
+        self.note.assert_not_called()
+
+    def test_manual_redispatch_and_followup_cannot_be_replayed(self):
+        tid = self.defer()
+        self.send(["请直接派 shop-ops 排查超新星"], plan("已派工", ACTIONS[:1]))
+        self.send(["还有进展吗"], plan("等待中"))
+        self.tick().assert_called_once()
+        with patch("builtins.print"):
+            self.assertEqual(router_core.run_selfrun(self.db, tid), "done")
+        self.assertIn("已停止", self.push.call_args.args[1])
+        self.launch.assert_called_once()
+        self.assertEqual(len(self.prompts), 3)
+
+    def test_commands_bypassing_turn_history_stop_pending_and_launched_confirmations(self):
+        with patch("router_core.evolve_client.handle_owner_command", return_value=None):
+            tid = self.defer()
+            self.assertIn(f"T{tid}", self.send(["/打断"]))
+            self.assertEqual(self.timer_state(tid)["status"], "cancelled")
+            tid = self.defer()
+            self.tick().assert_called_once()
+            reply = self.send(["/worker shop-ops 排查超新星"])
+            self.assertIn(f"T{tid}", reply)
+            self.assertEqual(self.timer_state(tid)["status"], "cancelled")
+            self.assertEqual(router_core.run_selfrun(self.db, tid), "skipped")
+        self.launch.assert_called_once()
+        self.note.assert_not_called()
+
+    def test_new_pending_message_after_launch_blocks_replay_until_processed(self):
+        tid = self.defer()
+        self.tick().assert_called_once()
+        pending = self.root / "wechat-queue" / "pending" / "reply.json"
+        pending.parent.mkdir(parents=True)
+        pending.write_text("{}", encoding="utf-8")
+        self.assertEqual(router_core.run_selfrun(self.db, tid), "deferred")
+        self.make_due(tid)
+        self.tick().assert_not_called()
+        alwayson.persist_turns_safe(self.db, SID, [("user", "先不用了")])
+        pending.unlink()
+        self.tick().assert_called_once()
+        self.assertEqual(router_core.run_selfrun(self.db, tid), "done")
+        self.assertIn("已停止", self.push.call_args.args[1])
+        self.assertEqual(len(self.prompts), 1)
+        self.launch.assert_not_called()
+
+    def test_correction_during_planning_prevents_first_write(self):
+        tid = self.defer()
+        self.tick().assert_called_once()
+        self.responses.append(plan("已派工", ACTIONS))
+
+        def interrupted_plan(*args, **kwargs):
+            alwayson.persist_turns_safe(self.db, SID, [("user", "等一下别派"), ("user", "a")])
+            return self.backend(*args, **kwargs)
+
+        with patch("alwayson.subprocess.run", side_effect=interrupted_plan):
+            self.assertEqual(router_core.run_selfrun(self.db, tid), "deferred")
+        self.make_due(tid)
+        self.tick().assert_called_once()
+        self.assertEqual(router_core.run_selfrun(self.db, tid), "done")
+        self.assertIn("已停止", self.push.call_args.args[1])
+        self.launch.assert_not_called()
+        self.note.assert_not_called()
+        self.assertEqual(alwayson.list_timers(self.db), [])
+
+    def test_pause_over_two_hours_refreshes_launch_time_and_preserves_original_expiry(self):
+        tid = self.defer()
+        old = int(time.time()) - 3 * 3600
+        with self.db:
+            self.db.execute("update router_timers set created_at=?,due_at=? where id=?", (old, old, tid))
+        router_core.save(self.db, "wechat-target", "other")
+        self.tick().assert_not_called()
+        router_core.save(self.db, "wechat-target", "router")
+        alwayson.persist_turns_safe(self.db, SID, [("user", "A / A")])
+        alwayson.persist_turns_safe(self.db, "elsewhere", [("user", "取消")])
+        alwayson.defer_confirmation(self.db, SID, "wechat", OFFER, "A")
+        self.assertEqual([t["id"] for t in alwayson.list_timers(self.db)], [tid])
+        now = int(time.time())
+        self.tick().assert_called_once()
+        self.tick().assert_not_called()
+        status, due_at, created_at = self.timer_state(tid)
+        self.assertEqual((status, created_at), ("running", old))
+        self.assertGreaterEqual(due_at, now)
+        self.responses.append(plan("已派工", ACTIONS))
+        with patch("builtins.print"):
+            self.assertEqual(router_core.run_selfrun(self.db, tid), "done")
+        self.assert_executed_once()
+
+    def test_repeated_restrictions_consume_retry_budget_and_notify_once(self):
+        tid = self.defer()
+        key = f"selfrun-retry:{tid}"
+        with patch.object(router_core, "SELFRUN_MAX_RETRIES", 2), patch("builtins.print"):
+            for attempt in (1, 2):
+                self.tick().assert_called_once()
+                self.responses.extend([{"status": "timeout"}, plan("仍在核查")])
+                now = int(time.time())
+                self.assertEqual(router_core.run_selfrun(self.db, tid), "deferred")
+                self.assertEqual(router_core.setting(self.db, key), str(attempt))
+                self.assertGreaterEqual(self.timer_state(tid)["due_at"], now + 180 * attempt)
+                self.tick().assert_not_called()
+                self.push.assert_not_called()
+                self.make_due(tid)
+            self.tick().assert_called_once()
+            self.responses.append(plan("当前模式不允许该工具"))
+            self.assertEqual(router_core.run_selfrun(self.db, tid), "failed")
+            self.assertEqual(router_core.run_selfrun(self.db, tid), "skipped")
+        self.assertEqual(self.timer_state(tid)["status"], "failed")
+        self.assertEqual(router_core.setting(self.db, key), "")
+        self.tick().assert_not_called()
+        self.push.assert_called_once()
+        self.assertIn("重试上限", self.push.call_args.args[1])
+        self.launch.assert_not_called()
+
+    def test_launch_failures_back_off_and_stop_even_if_notification_fails(self):
+        tid = self.defer()
+        self.push.side_effect = OSError("offline")
+        now = int(time.time())
+        with patch.object(alwayson, "SELFRUN_MAX_RETRIES", 1), patch("builtins.print"):
+            self.tick(OSError("unavailable")).assert_called_once()
+            self.assertGreaterEqual(self.timer_state(tid)["due_at"], now + 180)
+            self.assertEqual(router_core.setting(self.db, f"selfrun-retry:{tid}"), "1")
+            self.tick().assert_not_called()
+            self.make_due(tid)
+            self.tick(subprocess.TimeoutExpired("launch", 20)).assert_called_once()
+        self.assertEqual(self.timer_state(tid)["status"], "failed")
+        self.assertEqual(router_core.setting(self.db, f"selfrun-retry:{tid}"), "")
+        self.tick().assert_not_called()
+        self.push.assert_called_once()
+        (message,), = self.db.execute("select text from pending_messages where status='pending'")
+        self.assertIn("重试上限", message)
+        self.assertNotIn(OFFER, message)
+
+    def test_launch_and_model_failures_share_budget(self):
+        tid = self.defer()
+        with patch.object(router_core, "SELFRUN_MAX_RETRIES", 1), patch("builtins.print"):
+            self.tick(OSError("offline")).assert_called_once()
+            self.make_due(tid)
+            self.tick().assert_called_once()
+            self.responses.append({"status": "busy"})
+            self.assertEqual(router_core.run_selfrun(self.db, tid), "failed")
+        self.assertIn("重试上限", self.push.call_args.args[1])
+        self.tick().assert_not_called()
+        self.launch.assert_not_called()
+
+    def test_expiration_while_paused_after_launch_and_before_next_retry(self):
+        for phase in ("paused", "launched", "retry"):
+            with self.subTest(phase=phase), patch("builtins.print"):
+                tid = self.defer()
+                if phase == "paused":
+                    router_core.save(self.db, "wechat-target", "other")
+                else:
+                    self.tick().assert_called_once()
+                created = int(time.time()) - alwayson.CONFIRMATION_TTL + (60 if phase == "retry" else -1)
+                with self.db:
+                    self.db.execute("update router_timers set created_at=? where id=?", (created, tid))
+                prompts = len(self.prompts)
+                if phase == "paused":
+                    self.tick().assert_not_called()
+                    router_core.save(self.db, "wechat-target", "router")
+                else:
+                    if phase == "retry":
+                        self.responses.append(plan("当前模式不允许该工具"))
+                    self.assertEqual(router_core.run_selfrun(self.db, tid), "failed")
+                self.assertEqual(len(self.prompts), prompts + int(phase == "retry"))
+                self.assertEqual(self.timer_state(tid)["status"], "failed")
+                self.tick().assert_not_called()
+                self.push.assert_called_once()
+                self.assertIn("期", self.push.call_args.args[1])
+                self.push.reset_mock()
+        self.launch.assert_not_called()
+
+    def test_malformed_confirmation_cannot_block_other_timers_or_stick_in_execution(self):
+        tid = self.defer()
+        with self.db:
+            self.db.execute("update router_timers set note='{',due_at=0 where id=?", (tid,))
+        alwayson.add_timer(self.db, "+0m", "正常提醒")
+        with patch("watch.record_event") as event, patch("builtins.print"):
+            self.tick().assert_not_called()
+            event.assert_called_once()
+            self.assertIn("正常提醒", event.call_args.args[-1])
+        self.assertEqual(self.timer_state(tid)["status"], "failed")
+        for malformed in ("{", "null", "[]", "{}"):
+            with self.subTest(note=malformed), patch("builtins.print"):
+                tid = self.defer()
+                self.tick().assert_called_once()
+                with self.db:
+                    self.db.execute("update router_timers set note=? where id=?", (malformed, tid))
+                self.assertEqual(router_core.run_selfrun(self.db, tid), "failed")
+                self.assertEqual(self.timer_state(tid)["status"], "failed")
+        self.launch.assert_not_called()
+        self.push.assert_not_called()
+
+    def test_explicit_review_and_plan_never_authorize_future_writes(self):
+        for text, review in (("a\n\na", []), ("仅讨论方案与只读查询，禁止执行或派工。\na", None)):
+            self.offer()
+            self.responses.extend([plan("草稿", ACTIONS), plan("已核查")])
+            router_core.ask(self.db, SID, text, "wechat", review=review)
+            self.assertIn("--no-tools", self.prompts[-1][0])
+            self.assertNotIn("- assign(", self.prompts[-1][1])
+        self.assertEqual(alwayson.list_timers(self.db), [])
+        self.launch.assert_not_called()
+        self.note.assert_not_called()
+
+    def test_uncertain_writes_and_force_stop_are_never_replayed(self):
+        for result in ({"status": "stalled", "had_side_effect_tool": True},
+                       {"status": "stalled", "last_tool": "write_file"}, {"status": "force_interrupted"}):
+            self.offer()
+            replies = [] if result["status"] == "force_interrupted" else [plan("已核查")]
+            self.send(["a", "a"], result, *replies)
+            self.assertEqual(alwayson.list_timers(self.db), [])
