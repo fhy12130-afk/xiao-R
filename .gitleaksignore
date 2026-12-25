@@ -1,0 +1,14 @@
+# Synthetic unit-test fixtures verifying credential redaction (no real secrets)
+a6d2842820ef2290ad5e5c34e6256675635665db:tests/test_xiaor_agy_task.py:curl-auth-user:115
+a6d2842820ef2290ad5e5c34e6256675635665db:xiaor-cluster/router-core/tests/test_alwayson_recovery.py:curl-auth-user:596
+a6d2842820ef2290ad5e5c34e6256675635665db:xiaor-cluster/router-core/tests/test_patrol_proactive.py:curl-auth-user:192
+b6ad8a5993267cd467d5d93580e129d5f7d8a79b:tests/test_xiaor_perf_and_models.py:curl-auth-header:98
+b6ad8a5993267cd467d5d93580e129d5f7d8a79b:tests/test_xiaor_perf_and_models.py:curl-auth-header:99
+b6ad8a5993267cd467d5d93580e129d5f7d8a79b:tests/test_xiaor_perf_and_models.py:generic-api-key:125
+b6ad8a5993267cd467d5d93580e129d5f7d8a79b:tests/test_xiaor_perf_and_models.py:generic-api-key:132
+b6ad8a5993267cd467d5d93580e129d5f7d8a79b:tests/test_xiaor_perf_and_models.py:generic-api-key:562
+b6ad8a5993267cd467d5d93580e129d5f7d8a79b:tests/test_xiaor_perf_and_models.py:curl-auth-user:98
+b6ad8a5993267cd467d5d93580e129d5f7d8a79b:tests/test_xiaor_perf_and_models.py:curl-auth-user:109
+b6ad8a5993267cd467d5d93580e129d5f7d8a79b:tests/test_xiaor_perf_and_models.py:curl-auth-user:110
+b6ad8a5993267cd467d5d93580e129d5f7d8a79b:tests/test_xiaor_perf_and_models.py:curl-auth-user:111
+b6ad8a5993267cd467d5d93580e129d5f7d8a79b:tests/test_xiaor_perf_and_models.py:curl-auth-user:163

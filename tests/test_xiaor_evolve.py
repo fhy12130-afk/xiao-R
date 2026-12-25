@@ -23,9 +23,8 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 CLUSTER = ROOT / "xiaor-cluster"
 ROUTER = CLUSTER / "router-core"
-if str(ROUTER) not in sys.path:
-    sys.path.insert(0, str(ROUTER))
-runner = importlib.import_module("xiaor-cluster.evolve.evolver_runner")
+with mock.patch.object(sys, "path", [str(ROUTER), *sys.path]):
+    runner = importlib.import_module("xiaor-cluster.evolve.evolver_runner")
 review_gate = runner.gate
 release_mgr = runner.releases
 
@@ -36,6 +35,21 @@ def read_jsonl(path):
 
 class IsolatedHome(unittest.TestCase):
     def setUp(self):
+        prev_tests = sys.modules.get("tests")
+        path_patch = mock.patch.object(sys, "path", [str(ROUTER), *sys.path])
+        path_patch.start()
+
+        def _restore_sys():
+            path_patch.stop()
+            if prev_tests is None:
+                cur = sys.modules.get("tests")
+                cur_file = getattr(cur, "__file__", "") or ""
+                if cur_file and Path(cur_file).resolve().is_relative_to(ROUTER.resolve()):
+                    sys.modules.pop("tests", None)
+            else:
+                sys.modules["tests"] = prev_tests
+
+        self.addCleanup(_restore_sys)
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.home = Path(temporary.name).resolve()
@@ -2711,6 +2725,31 @@ class GitHubAutoSyncTests(IsolatedHome):
             patrol_mod = importlib.import_module("patrol")
             issues = patrol_mod._check_public_sync_queue(self.home)
         self.assertTrue(any("20261225-err" in s and "ssh timeout" in s for s in issues), issues)
+
+    def test_candidate_preflight_blocks_unused_imports_for_ci_safety(self):
+        cand = self.home / "cand-lint"
+        cand.mkdir()
+        (cand / "router_core.py").write_text(
+            "import glob\n"
+            "from pathlib import Path\n"
+            'print("pong", Path.cwd().name, "ok")\n',
+            encoding="utf-8",
+        )
+        ruff_bin = runner._find_ruff_bin()
+        self.assertTrue(ruff_bin, "ruff should be available in test environment")
+        with mock.patch.dict(os.environ, XIAOR_ALLOW_LOCAL_STAGING="1"):
+            bad = runner.test_candidate(cand)
+        self.assertFalse(bad["ok"])
+        self.assertIn("F401", bad["output"])
+
+        (cand / "router_core.py").write_text(
+            "from pathlib import Path\n"
+            'print("pong", Path.cwd().name, "ok")\n',
+            encoding="utf-8",
+        )
+        with mock.patch.dict(os.environ, XIAOR_ALLOW_LOCAL_STAGING="1"):
+            good = runner.test_candidate(cand)
+        self.assertTrue(good["ok"], good["output"])
 
 
 if __name__ == "__main__":

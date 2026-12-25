@@ -22,9 +22,6 @@ REPO = Path(__file__).resolve().parents[1]
 ROUTER_CORE = REPO / "xiaor-cluster" / "router-core"
 CONTROL_PLANE = REPO / "xiaor-cluster" / "control-plane"
 
-if str(ROUTER_CORE) not in sys.path:
-    sys.path.insert(0, str(ROUTER_CORE))
-
 
 def _load_script(name: str, path: Path):
     loader = importlib.machinery.SourceFileLoader(name, str(path))
@@ -34,7 +31,27 @@ def _load_script(name: str, path: Path):
     return mod
 
 
-class ModelTieringAndDefaultsTests(unittest.TestCase):
+class _RouterCoreTestCase(unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        prev_tests = sys.modules.get("tests")
+        path_patch = mock.patch.object(sys, "path", [str(ROUTER_CORE), *sys.path])
+        path_patch.start()
+
+        def _restore():
+            path_patch.stop()
+            if prev_tests is None:
+                cur = sys.modules.get("tests")
+                cur_file = getattr(cur, "__file__", "") or ""
+                if cur_file and Path(cur_file).resolve().is_relative_to(ROUTER_CORE.resolve()):
+                    sys.modules.pop("tests", None)
+            else:
+                sys.modules["tests"] = prev_tests
+
+        self.addCleanup(_restore)
+
+
+class ModelTieringAndDefaultsTests(_RouterCoreTestCase):
     def test_agy_task_tiers_effective_tier_and_opencode_helium_mapping(self):
         agy_task = _load_script("agy_task_mod", CONTROL_PLANE / "agy-task")
         self.assertEqual(agy_task.TIERS["fast"][0], "gemini-helium-high")
@@ -88,7 +105,7 @@ class ModelTieringAndDefaultsTests(unittest.TestCase):
         self.assertIn("protected", doc)
 
 
-class PrivacyAndSideEffectGuardTests(unittest.TestCase):
+class PrivacyAndSideEffectGuardTests(_RouterCoreTestCase):
     def test_agentctl_only_exempts_numeric_llm_usage_counters(self):
         agentctl = _load_script("agentctl_usage", CONTROL_PLANE / "agentctl")
         sensitive = dict.fromkeys(("otp_token", "auth_token", "access_token", "api_token",
@@ -703,7 +720,7 @@ class PrivacyAndSideEffectGuardTests(unittest.TestCase):
         self.assertFalse((ROUTER_CORE / "state").exists())
 
 
-class PerfAuditTests(unittest.TestCase):
+class PerfAuditTests(_RouterCoreTestCase):
     def test_detects_e2e_queueing_hop1_thinking_hop2_timeouts_overflow_and_failed_proposal_reopen(self):
         import perf_audit
 
@@ -855,7 +872,7 @@ class PerfAuditTests(unittest.TestCase):
             self.assertIn("frozen", res_f["submitted"][0]["error"])
 
 
-class ProgressAndWorldStateTests(unittest.TestCase):
+class ProgressAndWorldStateTests(_RouterCoreTestCase):
     def test_agentctl_progress_handles_45_jobs_no_param_done_terminal_clear_bad_started_and_long_url(self):
         with tempfile.TemporaryDirectory() as td:
             old_env = os.environ.get("XIAOR_HOME")

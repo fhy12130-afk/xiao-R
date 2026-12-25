@@ -18,7 +18,7 @@
   world-state --show [scope]   # 读取快照（超过 180s 自动刷新）；scope=all|gpu|hpc|infra|workers|research|models
   world-state --fresh [scope]  # 强制立刻刷新并打印指定维度
 """
-import argparse, base64, fcntl, glob, json, os, re, shlex, shutil, sqlite3, stat, subprocess, sys, time
+import argparse, base64, fcntl, json, os, re, shlex, shutil, sqlite3, stat, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from zoneinfo import ZoneInfo

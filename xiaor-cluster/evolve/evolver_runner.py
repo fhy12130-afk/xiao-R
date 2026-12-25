@@ -263,6 +263,10 @@ def execute(worktree, proposal, feedback, *, home):
               "(matching `tests/test_*.py` or `tests/__init__.py`) in this isolated Router worktree. "
               "You MUST add or update unit tests in `tests/` covering every acceptance criterion in the proposal "
               "so `python3 -m unittest discover -s tests` exercises the new behavior and passes cleanly. "
+              "Every modified or added Python file MUST pass `ruff check --select F` (no unused imports F401, "
+              "no placeholder-less f-strings F541, no undefined names F821, no unused local variables F841), "
+              "and any synthetic credential fixtures in tests must be assembled dynamically (e.g. 'curl ' + '-u u:p') "
+              "so GitHub Actions CI (`ruff check --select F` + `gitleaks`) stays green after automatic git push. "
               "Do not import or execute candidate files, scripts, tests or hooks. The publisher "
               "runs static validation before sending the candidate to configured staging. "
               "Keep dependencies and interfaces compatible. Do not touch Git metadata, "
@@ -380,11 +384,60 @@ def staging_host():
     return host
 
 
+def _find_ruff_bin():
+    if os.getenv("XIAOR_DISABLE_RUFF_LINT") == "1":
+        return ""
+    explicit = os.getenv("XIAOR_RUFF_BIN", "").strip()
+    if explicit:
+        return explicit if os.path.isfile(explicit) and os.access(explicit, os.X_OK) else ""
+    found = shutil.which("ruff")
+    if found:
+        return found
+    for candidate in (
+        Path.home() / "opt/bin/ruff",
+        Path.home() / ".local/bin/ruff",
+        Path("/data/agents/router/bin/ruff"),
+    ):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return ""
+
+
+def lint_candidate(snapshot, entries=None):
+    """Run Pyflakes ('ruff check --select F') when ruff is installed so promoted releases pass GitHub CI."""
+    ruff_bin = _find_ruff_bin()
+    if not ruff_bin:
+        return {"ok": True, "skipped": True, "output": ""}
+    if entries is None:
+        entries = releases._tree_entries(snapshot)
+    py_files = [name for name, value in sorted(entries.items()) if value != b"D" and name.endswith(".py")]
+    if not py_files:
+        return {"ok": True, "skipped": False, "output": ""}
+    proc = subprocess.run(
+        [ruff_bin, "check", "--select", "F", "--no-cache", "--", *py_files],
+        cwd=snapshot,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        timeout=30,
+        check=False,
+    )
+    out = proc.stdout.decode("utf-8", "replace")
+    return {"ok": proc.returncode == 0, "skipped": False, "output": out}
+
+
 def test_candidate(snapshot, expected_sha=None):
     """Execute a preflighted snapshot on the configured target, checking its /ping identity."""
     host = staging_host()
     entries = releases._tree_entries(snapshot)
     expected_sha = releases.validate_sha(expected_sha or releases._tree_digest(entries))
+    lint = lint_candidate(snapshot, entries=entries)
+    if not lint["ok"]:
+        return {
+            "ok": False,
+            "host": socket.gethostname(),
+            "output": "=== [0/3] Ruff Pyflakes Preflight (--select F) FAILED ===\n" + lint["output"],
+        }
     if host == "local":
         command = [sys.executable, "-I", "-c", STAGING_SCRIPT, expected_sha]
     else:
