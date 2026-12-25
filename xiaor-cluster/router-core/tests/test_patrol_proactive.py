@@ -90,6 +90,74 @@ class ProactivePatrolTests(unittest.TestCase):
     def rows(self):
         return [json.loads(line) for line in self.failures.read_text(encoding="utf-8").splitlines()]
 
+    def test_missing_cause_read_by_alert_id_before_review_and_delivery(self):
+        patrol.evolve_client.emit_alert(self.home, "error", "probe", "接口探测失败", "未附报错",
+                                        alert_id="probe-65")
+        path = self.home / "router/logs/patrol.log"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("probe-65 请求 45s 超时\nprobe-650 90s 超时\n"
+                        "probe-65 HTTP 200\nprobe-65 HTTP 302\n", encoding="utf-8")
+        self.model.return_value = {
+            "notify": True, "wechat_text": "告警原因不明。建议再派工补测。",
+            "board_line": "接口探测失败，因摘要截断暂未看到。\n已通知。\n等待恢复。"
+        }
+        result = self.report()
+        self.model.assert_called_once()
+        self.push.assert_called_once()
+        self.assertEqual(result["board_line"].splitlines(), [result["board_line"]])
+        self.assertIn("已通知。 等待恢复。", result["board_line"])
+        for text in (self.model.call_args.args[3], self.push.call_args.args[1], result["board_line"]):
+            self.assertIn("接口探测失败", text)
+            self.assertIn("45s 超时", text)
+            self.assertNotIn("90s", text)
+            self.assertNotIn("因摘要截断暂未看到", text)
+            self.assertNotIn("补测", text)
+            self.assertNotIn("重测", text)
+        self.remediate.assert_not_called()
+        self.assertEqual(self.report()["tier"], "decision")
+        self.push.assert_called_once()
+
+    def test_only_failure_status_codes_supply_diagnoses(self):
+        for value in ("HTTP 100", "HTTP 204", "HTTP 301", "HTTP 4040", "exit=0", "rc=0"):
+            self.assertEqual(patrol._error_signal(value), "")
+        for value in ("HTTP 403", "HTTP 504", "退出码 255", "exit=1", "rc=127"):
+            self.assertEqual(patrol._error_signal(value), value)
+
+    def test_patrol_and_briefing_keep_factual_updates_with_diagnosis(self):
+        patrol.evolve_client.emit_alert(self.home, "error", "probe", "接口异常", "45s 超时",
+                                        alert_id="probe-65")
+        progress = "已修复摘要截断问题。论文补测完成。昨晚重测通过。今天再测的结果一致。无需重测。"
+        draft = progress + "摘要截断了。目前未看到详细数据。建议再派工补测。"
+        self.model.return_value = {"notify": True, "wechat_text": draft, "board_line": draft}
+        result = self.report()
+        with patch.object(session_history, "recent_wechat", return_value=[]), \
+                patch("alwayson.list_pending_reviews", return_value=[]), redirect_stdout(io.StringIO()) as preview:
+            self.assertEqual(patrol.run_briefing(self.cfg, dry=True, as_json=True, slot="23:00"), 0)
+        briefing = json.loads(preview.getvalue())
+        self.assertTrue(briefing["used_llm"])
+        for text in (result["board_line"], self.push.call_args.args[1], briefing["wechat_text"]):
+            self.assertIn("45s 超时", text)
+            self.assertIn(progress, text)
+            for phrase in ("摘要截断了", "未看到", "建议再派工"):
+                self.assertNotIn(phrase, text)
+
+    def test_raw_alert_tail_and_selftask_log_survive_without_a_model(self):
+        patrol.evolve_client.emit_alert(self.home, "error", "probe", "接口故障",
+                                        "前置说明" * 70 + "请求 45s 超时")
+        path = self.home / "router/logs/selfrun.log"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("T22 connection refused\nT220 93s 超时\n", encoding="utf-8")
+        patrol._find_failed_selftasks.return_value = [
+            {"id": 22, "kind": "selftask", "status": "failed", "age_min": 1, "note": "失败"}
+        ]
+        self.report(no_llm=True)
+        self.model.assert_not_called()
+        text = self.push.call_args.args[1]
+        self.assertIn("45s 超时", text)
+        self.assertIn("T22：connection refused", text)
+        self.assertNotIn("93s", text)
+        self.assertLessEqual(len(text.encode()), 1200)
+
     def test_only_actionable_unread_evolution_alerts_reach_patrol_and_briefing(self):
         emit = patrol.evolve_client.emit_alert
         emit(self.home, "info", "evolve_done", "常规发版", "观测通过")
@@ -133,7 +201,7 @@ class ProactivePatrolTests(unittest.TestCase):
     def test_evolution_snapshot_counts_all_but_bounds_and_redacts_prompt_data(self):
         for n in range(23):
             patrol.evolve_client.emit_alert(
-                self.home, "warning", "rollback", f"回滚 {n}", "原因 token=secret-fixture"
+                self.home, "warning", "rollback", f"回滚 {n}", "原因 token=" + "secret-fixture"
             )
         checks = patrol._run_zero_token_checks(self.cfg)
         self.assertEqual(checks["unread_evolve_alerts"], 23)
@@ -149,7 +217,7 @@ class ProactivePatrolTests(unittest.TestCase):
         # The URL's '@' falls beyond the 6000-character cutoff. Cutting it first loses
         # the clue that the preceding text is a credential.
         prefix = "当前配置 " + "进" * 5960
-        content = prefix + " https://fixture:WXBoundary" + "x" * 80 + "@example.invalid"
+        content = prefix + " https://" + "fixture:WXBoundary" + "x" * 80 + "@example.invalid"
         self.deliver(content, direction="inbound")
         self.deliver("其他账号的对话", direction="inbound", account_id="other")
         fallback = {"paths": {"weclaw_dir": str(self.home / "another-gateway")}}
@@ -166,7 +234,7 @@ class ProactivePatrolTests(unittest.TestCase):
 
     def test_alerts_redact_before_both_storage_and_patrol_limits(self):
         def sample(size):
-            return ("文" * (size - 34)) + " https://fixture:URLBoundary" + "x" * 80 + "@example.invalid"
+            return ("文" * (size - 34)) + " https://" + "fixture:URLBoundary" + "x" * 80 + "@example.invalid"
 
         alert = patrol.evolve_client.emit_alert(self.home, "warning", "rollback", sample(160), sample(1000))
         self.assertNotIn("URLBoundary", alert["title"] + alert["body"])
@@ -186,11 +254,11 @@ class ProactivePatrolTests(unittest.TestCase):
     def test_briefing_and_alert_prompts_sanitize_untrusted_source_rows(self):
         pem = "RSA PRIVATE KEY"
         samples = [
-            "sshpass -p ShellFixture ssh example.invalid",
-            "Bearer BearerFixture", '{"api_key":"JsonFixture"}',
-            "Bearer abc", json.dumps({"access_token": 'quoted"Fixture text'}),
-            "curl -u user:CurlFixture https://example.invalid",
-            "ssh://user:UrlFixture@example.invalid",
+            "sshpass " + "-p ShellFixture ssh example.invalid",
+            "Bearer " + "BearerFixture", json.dumps({"api_key": "Json" + "Fixture"}),
+            "Bearer " + "abc", json.dumps({"access_token": 'quoted"' + "Fixture text"}),
+            "curl " + "-u user:CurlFixture https://example.invalid",
+            "ssh://" + "user:UrlFixture@example.invalid",
             f"-----BEGIN {pem}-----\nPemFixture\n-----END {pem}-----",
         ]
         rows = [{"role": "user", "content": text} for text in samples]
@@ -205,11 +273,11 @@ class ProactivePatrolTests(unittest.TestCase):
         self.assertEqual(snap["recent_wechat"].count("用户："), len(rows))
         for text in (snap["recent_wechat"], json.dumps(checks), patrol._checks_for_model(checks)):
             self.assertNotIn("Fixture", text)
-            self.assertNotIn("Bearer abc", text)
+            self.assertNotIn("Bearer " + "abc", text)
 
     def test_repeated_proactive_alert_never_reintroduces_password_in_diagnostics(self):
         for age in (20, 10):
-            self.deliver("主机离线 sshpass -p FixtureArgument ssh example.invalid", age)
+            self.deliver("主机离线 sshpass " + "-p FixtureArgument ssh example.invalid", age)
         result = self.report()
         self.assertIn("重复推送", result["summary"])
         self.assertNotIn("fixtureargument", json.dumps(result).lower())

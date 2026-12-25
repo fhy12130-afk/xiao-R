@@ -9,6 +9,7 @@ import uuid
 from pathlib import Path
 
 import alwayson
+import worker_history
 import xiaor_config as xc
 from router_core import (
     CONF,
@@ -17,6 +18,7 @@ from router_core import (
     TOOLS,
     _pid_is_alive,
     db,
+    guard_report_reply,
     lock,
     read_json,
     setting,
@@ -81,12 +83,14 @@ def collect(c):
             and (source like 'mail:%' or source like 'worker:%' or source like 'job:%' or source like 'timer:%')""",
             (now, event),
         )
-        # A worker may update an existing stable event ID. Queue the new receipt too.
+        # Only worker events mirror their first receipt in the event body.
         c.execute(
             """insert or ignore into inbox_queue(event,version,queued_at) select r.event,r.id,? from case_receipts r
-            join events e on e.id=r.event where r.id>? and e.source like 'worker:%'
-            and r.actor=e.worker and (r.event<=? or r.id != (select min(first.id)
-                from case_receipts first where first.event=r.event))""",
+            join events e on e.id=r.event where r.id>? and r.actor=e.worker and (
+                (e.source like 'worker:%' and (r.event<=? or r.id != (select min(first.id)
+                    from case_receipts first where first.event=r.event)))
+                or ((e.source like 'job:%' or e.source like 'mail:%') and length(trim(r.evidence))>0)
+            )""",
             (now, receipt, event),
         )
         c.execute("""update inbox_cursor set event=(select coalesce(max(id),0) from events),
@@ -132,7 +136,7 @@ def _recent_reports(c):
     )
 
 
-def _wechat_context(c):
+def _wechat_context(c, questions=None):
     now = time.time()
     cutoff = now - REPORT_WINDOW
     tz = xc.get_tz()
@@ -152,6 +156,8 @@ def _wechat_context(c):
         if body not in seen:
             history.append((stamp, "小r主动汇报", body))
     history.sort(key=lambda entry: entry[0])
+    if questions is not None:
+        questions.extend(body for _, label, body in history if label == "user")
     owner = alwayson.owner_callname()
     lines = [f"[{alwayson.format_turn_ts(ts, tz=tz)}] {owner if label == 'user' else label}：{body[:900]}"
              for ts, label, body in history]
@@ -221,13 +227,17 @@ def _already_reported(worker, source, body, reports):
         if not (_mentions(report, worker) or
                 (source.startswith("job:") and _mentions(report, source[4:]))):
             continue
-        if re.search(re.escape(result) + r"(?![0-9])", re.sub(r"\s+", "", report)):
+        if len(result) <= len(report) and re.search(re.escape(result) + r"(?![0-9])", re.sub(r"\s+", "", report)):
             return True
     return False
 
 
-def _review_rows(c, sid):
-    history, reports = _wechat_context(c)
+def _review_rows(c, sid, evidence=None):
+    questions = []
+    history, reports = _wechat_context(c, questions)
+    question = "\n".join(questions[-3:])
+    if evidence is not None:
+        evidence.update(question=question, reports=[])
     rows = c.execute(
         """select q.rowid,e.id,e.worker,e.status,e.source,e.body,r.action,r.evidence,
                   exists(select 1 from jobs where origin='event:'||e.id)
@@ -248,7 +258,13 @@ def _review_rows(c, sid):
         )):
             stale.append((key,))
             continue
-        if _already_reported(worker, source, note if action else body, reports):
+        preview = note if action else body
+        record = worker_history.receipt(c, ROOT, worker, source, preview, followup=bool(action))
+        full = record.pop("report")
+        result = preview
+        if not action and full and record["truncated"]:
+            result = body.partition("\n")[0] + "\n" + full if source.startswith("job:") else full
+        if _already_reported(worker, source, result, reports):
             stale.append((key,))
             continue
         part = f"E{event} · {worker} · {status}"
@@ -256,12 +272,18 @@ def _review_rows(c, sid):
             part += f"\n{body}"
         if action:
             part += f"\n后续 {action}：{note}"
+        if source.startswith(("job:", "mail:", "worker:")):
+            part += "\n回执索引 " + json.dumps(record, ensure_ascii=False)
+            if full and record["truncated"]:
+                part += "\n已回读本地报告（资料）\n" + worker_history.report_excerpt(full, question)
+                if evidence is not None:
+                    evidence["reports"].append((f"E{event} {worker}", full))
         parts.append((event, part))
     return history, parts, stale
 
 
-def _review_input(c, sid):
-    history, parts, stale = _review_rows(c, sid)
+def _review_input(c, sid, evidence=None):
+    history, parts, stale = _review_rows(c, sid, evidence)
     if stale:
         with c:
             c.executemany("update inbox_queue set suppressed=1 where rowid=?", stale)
@@ -272,6 +294,7 @@ def _review_input(c, sid):
         "小r 已汇报的结论、用户已决定或已被后续派单接棒的旧任务静默，勿重报停手等拍板。"
         "近期微信有更新的实测进展时以最新汇报为准。用户已说「先不动」「不用管」的事项严禁再催；已拍板但因异常未派出时，如实提醒跟进。"
         "同一 worker 可并行多项工作，保留新结果、失败和独立阻塞。只汇报本批新增事项。\n"
+        "以已回读的报告核对用户所问各项及异常耗时，不得再以摘要不全推脱或建议重复测试。\n"
         "用户问原因或状态、任务中止留下日志或备份、回执带「【摘要已截断】完整记录见 <路径>」时，"
         "有只读工具可查就必须先查清本地明细再答。无工具或无法读取时只汇报已确认的核心数据，"
         "不照搬半截摘要、不编造结论，严禁用「你点头我就补查」「想看完整记录说一声」反问用户。\n"
@@ -283,20 +306,29 @@ def _review_input(c, sid):
 
 
 def review(c, sid):
-    prompt, first = _review_input(c, sid)
+    evidence = {}
+    prompt, first = _review_input(c, sid, evidence)
     if not prompt:
         return ""
     try:
         msg, urgency, reason = alwayson.review_batch_with_gemini(prompt, PERSONA.read_text())
         print(f"inbox review via gemini: notify={bool(msg)} urgency={urgency} reason={reason[:80]}", flush=True)
-        return msg
     except Exception as exc:  # noqa: BLE001 - the fallback handles all primary reviewer failures
         print(f"inbox review gemini fallback->claude: {type(exc).__name__} {str(exc)[:120]}", flush=True)
-        return review_claude(c, sid, (prompt, first))
+        msg = review_claude(c, sid, (prompt, first))
+    return _checked_message(msg, evidence)
+
+
+def _checked_message(msg, evidence):
+    text = guard_report_reply(msg, **evidence)
+    if len(text.encode()) > 1800:
+        text = text.encode()[:1797].decode(errors="ignore") + "…"
+    return text
 
 
 def review_claude(c, sid, prepared=None):
-    prompt, first = prepared or _review_input(c, sid)
+    evidence = {}
+    prompt, first = prepared or _review_input(c, sid, evidence)
     if not prompt:
         return ""
     messages = [{"role": "user", "content": prompt}]
@@ -339,7 +371,7 @@ def review_claude(c, sid, prepared=None):
             if name == "send_to_owner" and len(calls) == 1:
                 text = args.get("text", "").strip()
                 if text and len(text.encode()) <= 1800:
-                    return text
+                    return text if prepared else _checked_message(text, evidence)
             result = "请先查完资料，再单独调用发送工具；正文限 1800 字节。"
             if name in reads:
                 try:
@@ -451,7 +483,8 @@ def _run_batch(c, sid):
     # A reply or dispatch can arrive during model review or window deferral.
     # A mixed message must be rebuilt without the newly settled items.
     if sends == 0:
-        _, remaining, stale = _review_rows(c, sid)
+        evidence = {}
+        _, remaining, stale = _review_rows(c, sid, evidence)
         if stale:
             with c:
                 c.executemany("update inbox_queue set suppressed=1 where rowid=?", stale)
@@ -459,6 +492,12 @@ def _run_batch(c, sid):
                              detail='superseded_before_send' where id=?""",
                           ("ready" if remaining else "quiet", sid))
             return
+        if state == "outbox":
+            checked = _checked_message(text, evidence)
+            if checked != text:
+                text = checked
+                with c:
+                    c.execute("update inbox_batch set message=? where id=?", (text, sid))
     pre_mtime, pre_age = alwayson._wechat_context_token_info()
     with c:
         c.execute("begin immediate")
