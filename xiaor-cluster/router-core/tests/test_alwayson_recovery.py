@@ -483,7 +483,8 @@ class GeminiRecoveryTests(unittest.TestCase):
     def test_native_mutation_interrupted_allows_new_writes_and_rejects_duplicates(self):
         ctx = {"peek": lambda: False, "drain": Mock(return_value="选a")}
         self.chat(
-            {"status": "interrupted", "had_side_effect_tool": True},
+            {"status": "interrupted", "had_side_effect_tool": True,
+             "completed_tools": [{"name": "run_command", "detail": "ssh hpc-me bjobs", "status": "DONE"}]},
             plan("", ("assign", {"worker": "demo", "task": "先列清单等确认"}),
                  ("memory_write", {"text": "A"}), ("set_timer", {"note": "A", "when": "+1h"}),
                  ("assign", {"worker": "demo", "task": "重复工单"}),
@@ -496,10 +497,11 @@ class GeminiRecoveryTests(unittest.TestCase):
         self.assertFalse(self.state.get("gemini_recovery_used"))
         self.assertEqual([call.args[1] for call in self.tool.call_args_list], ["assign", "memory_write", "set_timer"])
         for _, cmd, prompt in self.events[1:]:
-            self.assertIn("--no-tools", cmd)
-            self.assertNotIn("--exec-settings", cmd)
+            self.assertIn("--exec-settings", cmd)
+            self.assertNotIn("--no-tools", cmd)
             self.assertIn("- assign(", prompt)
-            self.assertIn("终端已关闭", prompt)
+            self.assertIn("本轮前序跳已执行过的终端/文件工具记录", prompt)
+            self.assertIn("ssh hpc-me bjobs", prompt)
             self.assertIn("选a", prompt)
         self.assertIn("防重保护", self.events[-1][2])
         self.assertIn("相同的 set_timer", self.events[-1][2])

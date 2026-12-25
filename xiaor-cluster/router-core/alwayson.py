@@ -2404,6 +2404,7 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
 
     all_results = []
     native_mutated = False
+    executed_native_ops = []
     router_writes_done = set()
     router_writes_uncertain = set()
     assigned_workers = set()
@@ -2593,11 +2594,17 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
                     + json.dumps(all_results, ensure_ascii=False, indent=2)[:18000]
                     + "\n"
                 )
-            if interjections or (native_mutated and interject_rounds):
+            if executed_native_ops:
+                prior_sections.append(
+                    "\n=== 本轮前序跳已执行过的终端/文件工具记录（已生效的修改操作严禁重复执行；纯只读查询无需重跑） ===\n"
+                    + "\n".join(f"- {op}" for op in executed_native_ops[-20:])
+                    + "\n"
+                )
+            if interjections:
                 if native_mutated and not recovery and not read_only:
                     ij_note = (
-                        "前面已执行过可能产生变更的原生命令，终端已关闭。切勿重复执行相同操作，"
-                        "请核对已有回执，正常响应最新插话中的新派工或记账请求，可使用本轮列出的 Router 工具。"
+                        "（注意：前面已执行过上方列出的终端/文件工具操作，已生效的修改严禁重复执行；"
+                        "请结合最新插话调整判断，可正常调用 Router 工具或执行新的只读/补充命令，并统一回复一次。）"
                     )
                 elif prior_draft_reply or all_results:
                     ij_note = (
@@ -2647,7 +2654,7 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
                             "--interrupt-file", interject_ctx["signal_file"],
                             "--interrupt-baseline", interject_ctx["signal_baseline"](),
                         ]
-                if read_only or recovery or (native_mutated and interject_rounds):
+                if read_only or recovery:
                     cmd += ["--no-tools", "--cwd", td]
                 else:
                     cmd += ["--exec-settings", ROUTER_EXEC_SETTINGS, "--add-dir", str(xc.xiaor_home()), "--cwd", ROUTER_WORKSPACE]
@@ -2676,6 +2683,18 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
             if isinstance(res, dict) and res.get("had_side_effect_tool"):
                 native_mutated = True
                 _block_fallback()
+                hop_ops = []
+                for item in (res.get("completed_tools") or [])[-12:]:
+                    if isinstance(item, dict) and item.get("name"):
+                        raw_op = " ".join(str(item.get(k) or "") for k in ("status", "name", "detail")).strip()
+                        hop_ops.append(_brief_evidence(_redact_preserve_format(raw_op), 240))
+                if res.get("active_tool_detail"):
+                    hop_ops.append(
+                        "ACTIVE " + _brief_evidence(_redact_preserve_format(str(res["active_tool_detail"])), 240)
+                    )
+                executed_native_ops.extend(hop_ops or [
+                    "前一跳曾调用终端或文件工具（日志未附具体命令），请勿重复执行已生效的修改命令"
+                ])
 
             st = str(res.get("status") or "")
             # 打断可能与模型返回动作同时发生，不能执行残留计划。

@@ -696,9 +696,9 @@ class PrivacyAndSideEffectGuardTests(unittest.TestCase):
         self.assertEqual(reply, "深度任务完成")
         models = [c[c.index("--model") + 1] for c in seen_cmds[:2]]
         self.assertEqual(models, ["gemini-4-neon-xhigh", "gemini-4-neon-xhigh"])
-        # Native tools stay off. The new structured timer is executed exactly once.
-        self.assertIn("--no-tools", seen_cmds[1])
-        self.assertNotIn("--exec-settings", seen_cmds[1])
+        # Normal interjection keeps native tools enabled with prior trace context; structured timer executes once.
+        self.assertIn("--exec-settings", seen_cmds[1])
+        self.assertNotIn("--no-tools", seen_cmds[1])
         self.assertEqual(tool_calls_made, ["set_timer"])
         self.assertFalse((ROUTER_CORE / "state").exists())
 
