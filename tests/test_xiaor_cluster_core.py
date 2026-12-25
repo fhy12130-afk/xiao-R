@@ -4,15 +4,14 @@ import importlib.machinery
 import importlib.util
 import json
 import os
-from pathlib import Path
 import sqlite3
 import subprocess
 import sys
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-
 
 CLUSTER = Path(__file__).resolve().parents[1] / "xiaor-cluster"
 PLANE = CLUSTER / "control-plane"
@@ -49,7 +48,7 @@ def worker(tmp_path):
 
 def agentctl(*args):
     result = subprocess.run(
-        [sys.executable, PLANE / "agentctl", *args], capture_output=True, text=True, timeout=15
+        [sys.executable, PLANE / "agentctl", *args], check=False, capture_output=True, text=True, timeout=15
     )
     return result.returncode, json.loads(result.stdout)
 
@@ -331,7 +330,7 @@ def test_world_state_hosts_are_opt_in(tmp_path, monkeypatch):
 
 def test_world_state_reports_probe_errors(monkeypatch):
     world = load_script("control-plane/world-state")
-    monkeypatch.setitem(sys.modules, "router_core", SimpleNamespace(systems=lambda: []))
+    monkeypatch.setitem(sys.modules, "router_core", SimpleNamespace(systems=list))
     monkeypatch.setattr(
         world.subprocess,
         "run",
@@ -396,7 +395,7 @@ def test_resume_reservation_and_cancel(tmp_path):
     def call(*args):
         return subprocess.run(
             [sys.executable, agentctl, *args],
-            env=env,
+            check=False, env=env,
             input="continue",
             capture_output=True,
             text=True,
@@ -432,7 +431,7 @@ def test_wnew_branch_conflict_cleans_only_new_worker(tmp_path):
         PATH=f"{tmp_path}:{os.environ['PATH']}",
     )
     env.pop("CODEX_BASE_URL", None)
-    result = subprocess.run(["bash", wnew, "sample", "codex"], env=env, capture_output=True)
+    result = subprocess.run(["bash", wnew, "sample", "codex"], check=False, env=env, capture_output=True)
     assert result.returncode != 0
     assert not (tmp_path / "workers/sample").exists()
     args = (tmp_path / "git-args").read_text().splitlines()
@@ -440,7 +439,7 @@ def test_wnew_branch_conflict_cleans_only_new_worker(tmp_path):
     existing = tmp_path / "workers" / "sample"
     existing.mkdir()
     (existing / "kept").touch()
-    assert subprocess.run(["bash", wnew, "sample", "codex"], env=env, capture_output=True).returncode
+    assert subprocess.run(["bash", wnew, "sample", "codex"], check=False, env=env, capture_output=True).returncode
     assert (existing / "kept").exists()
 
 
@@ -449,6 +448,7 @@ def router_db(tmp_path, monkeypatch):
     import router_core as core
 
     monkeypatch.setattr(core, "STATE", tmp_path / "state")
+    monkeypatch.setattr(core, "ROOT", tmp_path)
     connection = core.db()
     try:
         yield core, connection
@@ -501,7 +501,7 @@ def test_dispatch_rejection_reopens_event_and_phone_choice(router_db, monkeypatc
     with pytest.raises(core.DispatchRejected):
         core.decide(c, event, "retry me")
     assert c.execute("select status from events where id=?", (event,)).fetchone()[0] == "open"
-    item = dict(id=choice, event=event, title="t", facts="f", advice="a", question="q", owner="worker")
+    item = {"id": choice, "event": event, "title": "t", "facts": "f", "advice": "a", "question": "q", "owner": "worker"}
     mobile.apply_choice(c, item, "retry me")
     assert c.execute("select state from phone_choices where id=?", (choice,)).fetchone()[0] == "open"
 
@@ -517,7 +517,7 @@ def test_auto_resolution_requires_exact_source_and_open_choice(router_db, monkey
             "insert into phone_choices(event,slot,owner) values(?,1,'worker')", (event,)
         ).lastrowid
     monkeypatch.setattr(review, "sources", lambda *args: {"board": "原始记录明确写着任务已完成"})
-    response = dict(verdict="resolved", source="board", quote="任意伪造的引文", reason="有完成记录")
+    response = {"verdict": "resolved", "source": "board", "quote": "任意伪造的引文", "reason": "有完成记录"}
     monkeypatch.setattr(review.mobile, "structured", lambda *args: response)
     review.verify_choice(c, choice, {"title": "t"})
     assert c.execute("select state from phone_choices").fetchone()[0] == "open"
@@ -555,7 +555,7 @@ def test_briefing_offline_can_retry(router_db, tmp_path, monkeypatch):
     cfg = {"channels": {"wechat_enabled": True}, "patrol": {"enabled": True, "update_summary_md": False}}
     monkeypatch.setattr(patrol, "_state_dir", lambda cfg: tmp_path)
     monkeypatch.setattr(patrol, "_collect_briefing_snapshot", lambda *args: {})
-    data = dict(headline="headline", wechat_text="msg", board_line="line", summary_md="summary")
+    data = {"headline": "headline", "wechat_text": "msg", "board_line": "line", "summary_md": "summary"}
     monkeypatch.setattr(patrol, "_deterministic_briefing", lambda *args: data)
     monkeypatch.setattr(patrol, "_append_board", lambda *args: None)
     monkeypatch.setattr(patrol, "_append_history", lambda *args: None)
@@ -775,7 +775,7 @@ def test_codex_latest_total_includes_output_but_excludes_other_turns():
 
 def test_wrun_rejects_invalid_legacy_model_before_launch(worker):
     (worker / "worker.env").write_text("export WORKER_MODEL=legacy value\n")
-    result = subprocess.run(["bash", PLANE / "wrun", worker.name, "status"], capture_output=True, text=True)
+    result = subprocess.run(["bash", PLANE / "wrun", worker.name, "status"], check=False, capture_output=True, text=True)
     assert result.returncode and "WORKER_MODEL" in result.stderr
 
 
@@ -865,7 +865,7 @@ def test_agentctl_claude_passes_fork_session(tmp_path, worker, monkeypatch):
     monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
     proc = subprocess.run(
         [sys.executable, PLANE / "agentctl", "send", worker.name, "--resume", "source", "--fork"],
-        input="branch", capture_output=True, text=True, timeout=10,
+        check=False, input="branch", capture_output=True, text=True, timeout=10,
     )
     assert proc.returncode == 0, proc.stderr
     args = (tmp_path / "args").read_text().splitlines()
@@ -894,7 +894,7 @@ def test_agentctl_managed_skill_is_read_only(tmp_path, worker):
     for op in ("skill-del", "skill-add", "skill-save"):
         proc = subprocess.run(
             [sys.executable, PLANE / "agentctl", "config", op, worker.name, "managed"],
-            input="---\nname: managed\n---\nEdited", text=True, capture_output=True,
+            check=False, input="---\nname: managed\n---\nEdited", text=True, capture_output=True,
         )
         assert proc.returncode and (root / "managed").is_symlink()
         assert md.read_text() == result["text"]
@@ -1164,9 +1164,8 @@ def test_agy_task_selftask_lane_isolated_from_batch_lock(tmp_path, monkeypatch, 
     monkeypatch.setenv("AGY_QUOTA_GUARD_DISABLE", "1")
 
     # Hold batch .lock exclusively to simulate a legacy lock holder.
-    batch_lk = open(state / ".lock", "w")
-    fcntl.flock(batch_lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    try:
+    with (state / ".lock").open("w") as batch_lk:
+        fcntl.flock(batch_lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
         (tmp_path / "p.txt").write_text("hello", encoding="utf-8")
         (state / "cooldown.json").write_text(
             json.dumps({"until": time.time() + 60, "until_str": "2099-01-01 00:00:00", "reason": "test"}),
@@ -1237,8 +1236,6 @@ def test_agy_task_selftask_lane_isolated_from_batch_lock(tmp_path, monkeypatch, 
         st = json.loads(capsys.readouterr().out)
         assert st["last_5h"] == 1 and st["interactive_5h"] == 1 and st["selftask_5h"] == 2 and st["xiaor_bg_5h"] == 3
         assert "quota" in st and "opencode" in st and st["opencode"]["runs_24h"] == 0
-    finally:
-        batch_lk.close()
 
 
 def test_agentctl_excludes_selftask_from_batch_quota(tmp_path, monkeypatch):
@@ -1810,7 +1807,7 @@ elif mode == "run_cmd_hang":
                 "--force-interrupt-file", str(force), "--force-interrupt-baseline", "fbase",
                 "--timeout", "15",
             ],
-            input="测试消息",
+            check=False, input="测试消息",
             text=True,
             capture_output=True,
             env={**base_env, "FAKE_AGY_MODE": mode},
@@ -1838,7 +1835,7 @@ def test_chat_with_gemini_interject_layers_and_caps(router_db, tmp_path, monkeyp
     """验证 chat_with_gemini 三层插话：Layer 1 即时重思、Layer 2A 动作前拦截、Layer 2B 发前吞稿、/打断与上限保护。"""
     import alwayson
 
-    core, c = router_db
+    _core, c = router_db
     monkeypatch.setattr(alwayson, "_compact_context_pack", lambda *a, **kw: "ctx")
     monkeypatch.setattr(alwayson, "_workspace_auto_commit", lambda *a, **kw: None)
     monkeypatch.setattr(alwayson, "owner_callname", lambda: "老大")
@@ -2110,7 +2107,7 @@ elif mode == "readonly_hang":
     print(json.dumps({"sessionID": "ses_oc_2", "type": "tool_use", "part": {"tool": "read", "state": {"status": "completed", "input": {"path": "/tmp/a"}}}}), flush=True)
     time.sleep(10)
 elif mode == "bash_finish":
-    print(json.dumps({"sessionID": "ses_oc_3", "type": "tool_use", "part": {"tool": "bash", "state": {"status": "completed", "input": {"command": "echo hi"}}}}), flush=True)
+    print(json.dumps({"sessionID": "ses_oc_3", "type": "tool_use", "part": {"tool": "bash", "state": {"status": "completed", "input": {"command": "echo hi > result.txt"}}}}), flush=True)
     time.sleep(1.0)
     print(json.dumps({"sessionID": "ses_oc_3", "type": "text", "part": {"text": "bash-done"}}), flush=True)
 elif mode == "quota_err":
@@ -2131,7 +2128,7 @@ elif mode == "quota_err":
     # 1) --quota 抓取并落盘 quota.json，<=1% 激活守卫
     pq = subprocess.run(
         [sys.executable, str(agy_task), "--quota"],
-        capture_output=True, text=True, env={**base_env, "FAKE_WEEKLY_FRAC": "0.005"}, timeout=15,
+        check=False, capture_output=True, text=True, env={**base_env, "FAKE_WEEKLY_FRAC": "0.005"}, timeout=15,
     )
     assert pq.returncode == 0
     q = json.loads(pq.stdout)
@@ -2145,7 +2142,7 @@ elif mode == "quota_err":
             "--name", "dream-test", "--lane", "xiaor-bg", "--model", "gemini-4-neon-high",
             "--no-tools", "--schema", str(schema_file),
         ],
-        input="测试转交 OpenCode", text=True, capture_output=True,
+        check=False, input="测试转交 OpenCode", text=True, capture_output=True,
         env={**base_env, "FAKE_OC_MODE": "schema"}, timeout=15,
     )
     assert p_oc.returncode == 0
@@ -2156,7 +2153,7 @@ elif mode == "quota_err":
     assert r_oc["usage"]["total_tokens"] == 120
 
     # 3) --status 展示四锁道（OpenCode 不计入 xiaor_bg_5h）+ quota + opencode.runs_24h=1
-    ps = subprocess.run([sys.executable, str(agy_task), "--status"], capture_output=True, text=True, env=base_env, timeout=15)
+    ps = subprocess.run([sys.executable, str(agy_task), "--status"], check=False, capture_output=True, text=True, env=base_env, timeout=15)
     assert ps.returncode == 0
     st = json.loads(ps.stdout)
     assert st["xiaor_bg_5h"] == 0 and st["selftask_5h"] == 0 and st["interactive_5h"] == 0 and st["last_5h"] == 0
@@ -2180,7 +2177,7 @@ elif mode == "quota_err":
             "--name", "oc-int", "--lane", "interactive", "--model", "gemini-4-neon-medium",
             "--interrupt-file", str(sig), "--interrupt-baseline", "base", "--timeout", "15",
         ],
-        input="插话测试", text=True, capture_output=True,
+        check=False, input="插话测试", text=True, capture_output=True,
         env={**base_env, "FAKE_OC_MODE": "readonly_hang"}, timeout=15,
     )
     t1.join(timeout=2)
@@ -2198,7 +2195,7 @@ elif mode == "quota_err":
             "--name", "oc-bash", "--lane", "interactive", "--model", "gemini-4-neon-medium",
             "--interrupt-file", str(sig2), "--interrupt-baseline", "base", "--timeout", "15",
         ],
-        input="副作用保护测试", text=True, capture_output=True,
+        check=False, input="副作用保护测试", text=True, capture_output=True,
         env={**base_env, "FAKE_OC_MODE": "bash_finish"}, timeout=15,
     )
     t2.join(timeout=2)
@@ -2208,7 +2205,7 @@ elif mode == "quota_err":
     # 5) OPENCODE_DISABLE=1 时退回 preflight=True / status=quota_low 交由上层退回 Claude API
     p_dis = subprocess.run(
         [sys.executable, str(agy_task), "--name", "tier3-test", "--lane", "selftask", "--model", "gemini-4-neon-medium"],
-        input="禁用 opencode 测试", text=True, capture_output=True,
+        check=False, input="禁用 opencode 测试", text=True, capture_output=True,
         env={**base_env, "OPENCODE_DISABLE": "1"}, timeout=15,
     )
     assert p_dis.returncode == 1
@@ -2219,7 +2216,7 @@ elif mode == "quota_err":
     # 6) OpenCode 429 写入 opencode-cooldown.json，且 --clear-cooldown 可同步清除
     p_cd = subprocess.run(
         [sys.executable, str(agy_task), "--name", "oc-429", "--lane", "batch", "--model", "gemini-4-carbon-medium"],
-        input="429 测试", text=True, capture_output=True,
+        check=False, input="429 测试", text=True, capture_output=True,
         env={**base_env, "FAKE_OC_MODE": "quota_err"}, timeout=15,
     )
     assert p_cd.returncode == 1
@@ -2227,7 +2224,7 @@ elif mode == "quota_err":
     assert r_cd["engine"] == "opencode" and r_cd["status"] == "cooldown"
     assert (home / ".local" / "state" / "agy-task" / "opencode-cooldown.json").is_file()
 
-    p_clr = subprocess.run([sys.executable, str(agy_task), "--clear-cooldown"], capture_output=True, text=True, env=base_env, timeout=15)
+    p_clr = subprocess.run([sys.executable, str(agy_task), "--clear-cooldown"], check=False, capture_output=True, text=True, env=base_env, timeout=15)
     assert p_clr.returncode == 0
     assert not (home / ".local" / "state" / "agy-task" / "opencode-cooldown.json").exists()
 
@@ -2235,8 +2232,9 @@ elif mode == "quota_err":
 def test_turns_ts_migration_and_legacy_table_compat(tmp_path, monkeypatch):
     """验证旧版无 ts 列的 turns 表能无损迁移，且 alwayson 读写 helper 兼容未迁移旧表。"""
     import sqlite3
-    import router_core as core
+
     import alwayson
+    import router_core as core
 
     # 1) 旧表无 ts 列时，alwayson.fetch_turns / insert_turns 必须安全降级不报错
     legacy_conn = sqlite3.connect(":memory:")
@@ -2272,11 +2270,12 @@ def test_turns_ts_migration_and_legacy_table_compat(tmp_path, monkeypatch):
 
 def test_wechat_recent_preserves_ts_without_breaking_dedupe_and_formats_history(tmp_path, monkeypatch):
     """验证 recent_wechat() 保留 _ts 但不污染 content（确保合并去重不失效），且 _format_history_messages 正确带时间前缀。"""
-    from datetime import datetime, timezone
+    from datetime import datetime
     from zoneinfo import ZoneInfo
+
+    import alwayson
     import router_core as core
     import session_history as sh
-    import alwayson
 
     weclaw_dir = tmp_path / "weclaw"
     logs_dir = weclaw_dir / "logs"
@@ -2329,9 +2328,9 @@ def test_router_claude_fallback_injects_time_and_strips_internal_ts_key(router_d
     """验证小r 走 Claude 兜底通道时：system 含当前时间、messages 严格不含 _ts（防 400）、历史 user 带时间前缀且不给 assistant/当前条加前缀。"""
     from datetime import datetime
     from zoneinfo import ZoneInfo
-    import session_history as sh
-    import router_core as core
+
     import alwayson
+    import session_history as sh
 
     core_mod, c = router_db
     persona = tmp_path / "persona.md"
@@ -2349,7 +2348,7 @@ def test_router_claude_fallback_injects_time_and_strips_internal_ts_key(router_d
     monkeypatch.setattr(core_mod, "CONF", conf_dir)
     monkeypatch.setattr(core_mod, "ROOT", tmp_path)
     monkeypatch.setattr(core_mod, "BOARD", tmp_path / "board")
-    monkeypatch.setattr(core_mod, "workers", lambda: [])
+    monkeypatch.setattr(core_mod, "workers", list)
     monkeypatch.setenv("ROUTER_BACKEND", "claude")
 
     tz_sh = ZoneInfo("Asia/Shanghai")
@@ -2389,8 +2388,9 @@ def test_db_concurrent_ts_migration_and_pragma_error_not_swallowed(tmp_path, mon
     """P1-1 & P2-1: 并发打开旧库迁移 ts 列不抛 duplicate column；_turns_has_ts 不静默吞掉非缺列 DB 异常。"""
     import sqlite3
     import threading
-    import router_core as core
+
     import alwayson
+    import router_core as core
 
     state_dir = tmp_path / "state_conc"
     state_dir.mkdir(parents=True)
@@ -2410,7 +2410,7 @@ def test_db_concurrent_ts_migration_and_pragma_error_not_swallowed(tmp_path, mon
             barrier.wait(timeout=5)
             conn = core.db()
             conn.close()
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - collect all thread failures for assertion
             errs.append(exc)
 
     threads = [threading.Thread(target=_worker) for _ in range(4)]
@@ -2434,8 +2434,9 @@ def test_interject_preserved_on_claude_fallback_and_no_double_assign_on_turns_lo
     """
     import sqlite3
     import subprocess
-    import session_history as sh
+
     import alwayson
+    import session_history as sh
 
     core_mod, c = router_db
     persona = tmp_path / "persona.md"
@@ -2455,7 +2456,7 @@ def test_interject_preserved_on_claude_fallback_and_no_double_assign_on_turns_lo
     monkeypatch.setattr(core_mod, "BOARD", tmp_path / "board")
     monkeypatch.setattr(core_mod, "workers", lambda: ["ml-train"])
     monkeypatch.setenv("ROUTER_BACKEND", "gemini")
-    monkeypatch.setattr(sh, "recent_wechat", lambda: [])
+    monkeypatch.setattr(sh, "recent_wechat", list)
 
     # --- 场景 1 (P0-1): Gemini 在 pre_hop 消费插话，随后 agy-task 报 busy -> 回退 Claude ---
     interject_pending = ["更正，不要安排A"]
@@ -2533,8 +2534,9 @@ def test_wechat_dedupe_bounds_and_slash_router_prefix_and_fallback_context(route
     3) 末级 fallback_chat_with_gemini 完整保留微信历史、复核清单与原始接收时间，主通道 turns 不存复核原清单 JSON。
     """
     import subprocess
-    import session_history as sh
+
     import alwayson
+    import session_history as sh
 
     core_mod, c = router_db
     # 1) 两条不同时间的“好”
@@ -2573,7 +2575,7 @@ def test_wechat_dedupe_bounds_and_slash_router_prefix_and_fallback_context(route
     monkeypatch.setattr(core_mod, "CONF", conf_dir)
     monkeypatch.setattr(core_mod, "ROOT", tmp_path)
     monkeypatch.setattr(core_mod, "BOARD", tmp_path / "board")
-    monkeypatch.setattr(core_mod, "workers", lambda: [])
+    monkeypatch.setattr(core_mod, "workers", list)
     monkeypatch.setenv("ROUTER_BACKEND", "claude")
     monkeypatch.setattr(sh, "recent_wechat", lambda: [
         {"role": "assistant", "content": "主动提醒：清单1号待拍板", "_ts": t_old},
@@ -2608,9 +2610,10 @@ def test_real_dispatch_jobs_lock_prevents_replay_and_clears_tx(tmp_path, monkeyp
     """P0-A: 保留真实 dispatch()，仅 mock ctl()，用双连接真实 SQLite 写锁验证 jobs 写锁后同轮 Gemini 与跨模型 Claude 均不二次派工。"""
     import sqlite3
     import subprocess
+
+    import alwayson
     import router_core as core
     import session_history as sh
-    import alwayson
 
     state_dir = tmp_path / "state_lock"
     state_dir.mkdir(parents=True)
@@ -2700,6 +2703,7 @@ def test_real_dispatch_jobs_lock_prevents_replay_and_clears_tx(tmp_path, monkeyp
     assert started_jobs[0][0][0] == "start" and started_jobs[0][1] == "任务1"
     assert claude_hits == []
     assert "已经执行了一部分动作" in ans
+    assert started_jobs[0][2] in ans and "本地登记失败" in ans
 
     # P1-5: 非 OperationalError（例如重复 job_id 触发 IntegrityError）也必须回滚事务且不锁死第二连接
     c_main.execute("insert into jobs(id,worker,origin) values('DUP-J1','ml-train','mac')")
@@ -2727,8 +2731,9 @@ def test_wechat_queue_e2e_unlink_fail_force_interrupt_stale_batch_and_tz_timer(r
     import subprocess
     from datetime import datetime
     from zoneinfo import ZoneInfo
-    import session_history as sh
+
     import alwayson
+    import session_history as sh
 
     core_mod, c = router_db
     queue = tmp_path / "wechat_e2e"
@@ -2753,7 +2758,7 @@ def test_wechat_queue_e2e_unlink_fail_force_interrupt_stale_batch_and_tz_timer(r
     monkeypatch.setenv("ROUTER_WECHAT_NO_DEBOUNCE", "1")
     monkeypatch.setattr(core_mod.alwayson, "_push_wechat", lambda _t: None)
     monkeypatch.setattr(alwayson, "live_state", lambda *_a, **_kw: "live-snap")
-    monkeypatch.setattr(sh, "recent_wechat", lambda: [])
+    monkeypatch.setattr(sh, "recent_wechat", list)
 
     # --- 1) P0-1a: 插话 pending unlink 失败，保留残留文件连续跑两次 run_wechat_queue 验证跨 runner 0 重放 ---
     (queue / "pending").mkdir(parents=True)
@@ -2961,7 +2966,7 @@ def test_wechat_queue_e2e_unlink_fail_force_interrupt_stale_batch_and_tz_timer(r
     tz_box = {"tz": ZoneInfo("Asia/Shanghai")}
     monkeypatch.setattr(core_mod.xc, "get_tz", lambda *_a, **_kw: tz_box["tz"])
     monkeypatch.setattr(alwayson.xc, "get_tz", lambda *_a, **_kw: tz_box["tz"])
-    monkeypatch.setattr(sh, "recent_wechat", lambda: [])
+    monkeypatch.setattr(sh, "recent_wechat", list)
     claude_step = [0]
 
     def fake_claude_tz_switch(cfg, headers, body, **kw):
@@ -2994,8 +2999,9 @@ def test_wechat_recovery_matrix_eio_sqlite_fallback_and_midbatch_audit(router_db
     """
     import hashlib
     import subprocess
-    import session_history as sh
+
     import alwayson
+    import session_history as sh
 
     core_mod, c = router_db
     queue = tmp_path / "wechat_matrix"
@@ -3079,7 +3085,7 @@ def test_wechat_recovery_matrix_eio_sqlite_fallback_and_midbatch_audit(router_db
 
     # --- 3) P1-2: 微信日志为空回退 SQLite 历史时，连续两轮同文“好”不误删上轮用户原话 ---
     monkeypatch.setenv("ROUTER_BACKEND", "claude")
-    monkeypatch.setattr(sh, "recent_wechat", lambda: [])
+    monkeypatch.setattr(sh, "recent_wechat", list)
     t_prev = 1797417000
     alwayson.insert_turns(c, "sid-sql-fb", [("user", "好", t_prev), ("assistant", "已安排任务A", t_prev + 5)])
     c.commit()
@@ -3242,9 +3248,10 @@ def test_wechat_eio_legacy_collision_proactive_dedup_and_long_audit(tmp_path, mo
     import subprocess
     from datetime import datetime
     from zoneinfo import ZoneInfo
+
+    import alwayson
     import router_core as core_mod
     import session_history as sh
-    import alwayson
 
     state_dir = tmp_path / "state"
     state_dir.mkdir()
@@ -3485,7 +3492,7 @@ def test_wechat_eio_legacy_collision_proactive_dedup_and_long_audit(tmp_path, mo
 
     # --- P1-3: >7500 字符 read_file 真实读取成功后接 assign 遇真实 SQLite 写锁 + 打断，审计裁剪读结果并保留独立 job_ids ---
     monkeypatch.setenv("ROUTER_BACKEND", "gemini")
-    monkeypatch.setattr(sh, "recent_wechat", lambda: [])
+    monkeypatch.setattr(sh, "recent_wechat", list)
     monkeypatch.setattr(core_mod, "READ_ROOT", tmp_path.resolve())
     big_file = tmp_path / "big_log.txt"
     big_file.write_text("\n".join(f"line-{i:04d}-" + ("X" * 120) for i in range(80)), encoding="utf-8")
@@ -3556,8 +3563,8 @@ def test_wechat_partial_backfill_done_expiry_record_eio_and_midround_fifo(tmp_pa
     - P0-2b: processing 记录自身发生 EIO 时保留原文件不覆盖空中断提示，恢复后正常投递原回复；
     - P1-1: 同轮内旧回复重试失败后网络恢复，新回复落盘暂缓投递，下轮严格按 A -> B 顺序送达。
     """
-    import router_core as core_mod
     import alwayson
+    import router_core as core_mod
 
     state_dir = tmp_path / "state"
     state_dir.mkdir()
@@ -3572,7 +3579,6 @@ def test_wechat_partial_backfill_done_expiry_record_eio_and_midround_fifo(tmp_pa
     c = core_mod.db()
 
     handled = []
-    orig_handle = core_mod.handle
     monkeypatch.setattr(core_mod, "handle", lambda conn, sid, txt, orig: (handled.append(txt), f"reply:{txt}")[1])
     orig_read_bytes = Path.read_bytes
     orig_read_text = Path.read_text
@@ -3748,8 +3754,8 @@ def test_wechat_multi_evidence_scandir_stat_eio_and_triple_fifo(tmp_path, monkey
     - P1-1: 同名 A/B/C 三条消息跨两轮断网并发生文件名复用，仍严格按 A -> B -> C 送达且各处理一次；
     - P1-2: 多片领取 unlink 失败后 stat 抛 EIO 或账本落盘失败，不中断已领取批次进入 handle()。
     """
-    import router_core as core_mod
     import alwayson
+    import router_core as core_mod
 
     state_dir = tmp_path / "state"
     state_dir.mkdir()
@@ -4184,6 +4190,7 @@ def test_push_wechat_parses_http_500_body_and_classifies_window_vs_transient(tmp
     import io
     import urllib.error
     import urllib.request
+
     import alwayson
 
     weclaw = tmp_path / "weclaw"
@@ -4310,6 +4317,7 @@ def test_inbox_replay_only_discards_resolved_requests(
 ):
     import io
     import urllib.error
+
     import alwayson
     import casebook
     import inbox_review
@@ -4531,16 +4539,17 @@ def test_wechat_window_defer_alert_and_auto_flush_on_token_refresh(tmp_path, mon
 
 
 def test_briefing_deferred_window_marks_sent_and_watch_inbox_respect_window(router_db, tmp_path, monkeypatch):
-    from datetime import datetime
     import io
     import urllib.error
+    from datetime import datetime
+
     import alwayson
     import evolve_client
     import inbox_review
     import patrol
     import watch
 
-    core, c = router_db
+    _core, c = router_db
     home = tmp_path / "agents"
     (home / "router" / "evolve").mkdir(parents=True)
     weclaw = tmp_path / "weclaw"
@@ -4567,7 +4576,7 @@ def test_briefing_deferred_window_marks_sent_and_watch_inbox_respect_window(rout
     # 1) Real queue_or_push through patrol.run_briefing -> returns 0, marks briefings_sent, second --if-due skips
     monkeypatch.setattr(patrol, "_state_dir", lambda _cfg: tmp_path)
     monkeypatch.setattr(patrol, "_collect_briefing_snapshot", lambda *args: {})
-    data = dict(headline="headline", wechat_text="午间简报正文", board_line="line", summary_md="summary")
+    data = {"headline": "headline", "wechat_text": "午间简报正文", "board_line": "line", "summary_md": "summary"}
     monkeypatch.setattr(patrol, "_deterministic_briefing", lambda *args: data)
     monkeypatch.setattr(patrol, "_append_board", lambda *args: None)
     history = []
@@ -4586,7 +4595,7 @@ def test_briefing_deferred_window_marks_sent_and_watch_inbox_respect_window(rout
     # 2) watch.send_verified while blocked -> does NOT raise (preserves watch heartbeat)
     watch_calls = []
     monkeypatch.setattr(watch, "read_json", lambda *a, **kw: watch_calls.append(a) or {"status": "ok"})
-    watch.send_verified(c, [(1, {"notice": "n", "items": []}, [])], "msg", [], datetime.now())
+    watch.send_verified(c, [(1, {"notice": "n", "items": []}, [])], "msg", [], datetime.now(patrol.xc.get_tz(cfg)))
     assert watch_calls == []
 
     # 3) inbox_review when window expires on send -> keeps state='outbox' and does NOT burn sends budget
@@ -4623,6 +4632,7 @@ def wechat_delivery(tmp_path, monkeypatch):
     import io
     import urllib.error
     import urllib.request
+
     import alwayson
 
     (tmp_path / "router-owner.json").write_text('{"User":"demo"}', encoding="utf-8")
@@ -4763,6 +4773,7 @@ def test_wechat_transient_failure_retries_pending_message(wechat_delivery, statu
 @pytest.fixture
 def wechat_reminder(router_db, tmp_path, monkeypatch):
     from datetime import datetime
+
     import alwayson
 
     core, db = router_db
@@ -5119,10 +5130,19 @@ def test_agy_task_removes_blanket_60_tool_cap_and_dream_nightly_policy():
     agy_src = (repo_root / "xiaor-cluster/control-plane/agy-task").read_text(encoding="utf-8")
     assert "if tool_total > 60:" not in agy_src
     assert "单回合工具调用超限" not in agy_src
-    # True loop guards remain intact.
-    assert "if consec_tool_err >= 6:" in agy_src
+    # Verify actual guard behavior, including calls after the old limit.
+    agy = load_script("control-plane/agy-task")
+    trace = agy._ToolTrace(max_repeat=5)
+    for i in range(61):
+        assert trace.record("read_file", {"path": str(i)}, "DONE", i) is None
+    for i in range(4):
+        assert trace.record("read_file", {"path": "same"}, "DONE", i + 61) is None
+    assert trace.record("read_file", {"path": "same"}, "DONE", 65)[0] == "loop"
+    errors = agy._ToolTrace(max_repeat=5)
+    for i in range(5):
+        assert errors.record("read_file", {"path": str(i)}, "ERROR", i) is None
+    assert errors.record("read_file", {"path": "5"}, "ERROR", 5)[0] == "loop"
     assert "_has_text_loop(text_acc)" in agy_src
-    assert "len(set(list(recent_tools)[-max_repeat:])) == 1" in agy_src
 
     dream_src = (repo_root / "xiaor-cluster/control-plane/dream-nightly").read_text(encoding="utf-8")
     assert "timeout=300" in dream_src

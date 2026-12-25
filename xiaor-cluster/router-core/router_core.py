@@ -19,8 +19,8 @@ import xml.etree.ElementTree as ET
 from functools import partial
 from pathlib import Path
 
-import casebook
 import alwayson
+import casebook
 import evolve_client
 import memory_daily
 import memory_index
@@ -134,7 +134,7 @@ class SideEffectCommitError(RuntimeError):
 def ctl(*args, prompt=""):
     proc = subprocess.run(
         [BIN / "agentctl", *args],
-        input=prompt,
+        check=False, input=prompt,
         text=True,
         capture_output=True,
         timeout=60,
@@ -150,9 +150,48 @@ def ctl(*args, prompt=""):
     return data
 
 
+def _pid_is_alive(pid_str: str) -> bool:
+    if not pid_str or not pid_str.isascii() or not pid_str.isdigit() or len(pid_str) > 10:
+        return False
+    pid = int(pid_str)
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except PermissionError:
+        return True
+    except (OSError, OverflowError):
+        return False
+    return True
+
+
+def _running_jobs(worker):
+    """派工前的只读快照。历史任务很多，先跳过已结束的目录，再查元数据和 PID。"""
+    running = []
+    try:
+        entries = list((ROOT / "jobs").iterdir())
+    except OSError:
+        return running
+    for job in entries:
+        try:
+            if job.is_symlink() or (job / "exit").exists() or not (job / "pid").is_file():
+                continue
+            meta = json.loads((job / "meta.json").read_text(encoding="utf-8"))
+            if isinstance(meta, dict) and meta.get("target") == worker and _pid_is_alive(
+                (job / "pid").read_text(encoding="ascii").strip()
+            ):
+                running.append(job.name)
+        except (OSError, ValueError):
+            continue  # 任务可能在扫描期间归档或刚开始写入
+    return sorted(running)
+
+
 def dispatch(c, worker, task, origin):
     if worker not in workers() or not task.strip():
         raise DispatchRejected("需要现有 worker 和任务说明")
+    turn = alwayson._ACTIVE_DISPATCHES.get()
+    if turn is not None and worker in turn[0]:
+        raise DispatchRejected(f"防重保护：本轮已向 {worker} 派工，请先核对派工回执")
     if (
         c.execute(
             "select count(*) from jobs where reported=0 and worker=?", (worker,)
@@ -172,6 +211,9 @@ def dispatch(c, worker, task, origin):
         # Popen could not execute the local agentctl program.
         raise DispatchRejected(f"无法启动 agentctl: {exc}") from exc
     jid = result["job"]
+    if turn is not None:
+        # 即使随后 jobs 登记失败，agentctl 已启动，不能让其他工具再派一次。
+        turn[1].add(worker)
     last_exc = None
     for attempt in range(3):
         try:
@@ -461,7 +503,7 @@ TOOLS = [
          "note": {"type": "string", "description": "提醒内容；self 闹钟写清到时要查什么、怎么判断"},
          "kind": {"type": "string", "enum": ["remind", "self"], "description": "默认 remind"}},
          "required": ["when", "note"]}},
-    tool_spec("self_task", "交给后台的你自己慢慢做的一次性活（整理资料、做追踪表、批量查网页等，几分钟到二十分钟），做完会自动把结果发给主人",
+    tool_spec("self_task", "交给后台的你自己慢慢做的一次性活（整理资料、做追踪表、批量查网页等，几分钟到二十分钟），做完会自动把结果发给用户",
               {"task": "要做什么、成果放哪、做到什么程度算完"}),
     tool_spec("list_timers", "查看当前所有待触发的定时器", {}),
     tool_spec("patrol_status", "查看小r 巡检与定时简报开关、时段、免打扰设置及最近巡检记录", {}),
@@ -510,12 +552,12 @@ TOOLS = [
               {"path": "memory_search 返回的 path", "start": {"type": "integer", "description": "起始行"},
                "end": {"type": "integer", "description": "结束行，可选"}},
               optional=("start", "end")),
-    tool_spec("memory_write", "把值得记住的事写进今天的每日笔记：老大交代的事、做出的决定、踩过的坑、配置与路径。"
-              "kind=long_term 表示老大本次明确要求长期记住，夜间整理会优先评估写入 MEMORY.md；不要写密钥",
+    tool_spec("memory_write", "把值得记住的事写进今天的每日笔记：用户交代的事、做出的决定、踩过的坑、配置与路径。"
+              "kind=long_term 表示用户本次明确要求长期记住，夜间整理会优先评估写入 MEMORY.md；不要写密钥",
               {"text": "一句独立可懂的要点（≤80 字）",
                "kind": {"type": "string", "enum": ["daily", "long_term"], "description": "默认 daily"}},
               optional=("kind",)),
-    tool_spec("remember", "保存本次用户原话中明确表达的长期偏好", {"rule": "含适用范围的规则", "quote": "本次用户原话的连续引文"}),
+    tool_spec("remember", "保存用户明确表达的长期偏好", {"rule": "含适用范围的规则", "quote": "当前用户连续原话，后台任务也可引用近期用户微信原话（至少4字）"}),
     tool_spec("revise_memory", "按用户明确要求修正一个已查到的偏好",
               {"id": "M编号", "previous": "该编号当前的完整规则", "rule": "新规则", "quote": "当前用户原话的连续引文"}),
     tool_spec("forget_memory", "按用户明确要求忘记指定偏好",
@@ -561,14 +603,14 @@ def read_tool(name, args):
         out = subprocess.run(["grep", "-rnIF", "--exclude-dir=.git", "--exclude-dir=sessions",
                               "--exclude-dir=session-env", "--exclude=*.jsonl", "--exclude=*.json",
                               "-m", "5", "--", needle, str(base)],
-                             capture_output=True, text=True, timeout=20).stdout
-        lines = [l[:300] for l in out.splitlines()
-                 if not any(part in l.split(":", 1)[0].lower() for part in SECRET_PARTS)]
+                             check=False, capture_output=True, text=True, timeout=20).stdout
+        lines = [line[:300] for line in out.splitlines()
+                 if not any(part in line.split(":", 1)[0].lower() for part in SECRET_PARTS)]
         return {"hits": lines[:60], "truncated": len(lines) > 60}
     path = safe_path(args["path"])
     if path.is_dir():
         entries = sorted(path.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True)
-        return [f"{e.name}{'/' if e.is_dir() else ''}  {datetime.datetime.fromtimestamp(e.stat().st_mtime):%m-%d %H:%M}"
+        return [f"{e.name}{'/' if e.is_dir() else ''}  {datetime.datetime.fromtimestamp(e.stat().st_mtime, xc.get_tz(CFG)):%m-%d %H:%M}"
                 for e in entries[:80]]
     if path.stat().st_size > 20 * 1024 * 1024:
         raise ValueError("文件超过 20 MB，不是文本资料")
@@ -576,14 +618,41 @@ def read_tool(name, args):
     start = max(1, int(args.get("start") or 1))
     chunk = lines[start - 1:start - 1 + 300]
     return {"path": str(path), "total_lines": len(lines), "from": start,
-            "text": "\n".join(f"{start + i}: {l[:400]}" for i, l in enumerate(chunk)),
+            "text": "\n".join(f"{start + i}: {line[:400]}" for i, line in enumerate(chunk)),
             "more": start - 1 + 300 < len(lines)}
+
+
+_NEGATED_QUOTE = re.compile(
+    r"(?:不|别|勿|莫|未|没|非|禁止|无需|严禁|切忌|拒绝|不要|不用|不是|不许|不准|不得|不必|不能|不可|没有|并非|从未)(?:再|去)?$"
+)
+
+
+def _selfrun_quote_matches(c, sid, origin, quote):
+    if len(quote) < 6:
+        return False
+    task = re.fullmatch(r"self-(\d+)", str(sid)) or re.fullmatch(r"timer:(\d+)", str(origin))
+    source = setting(c, f"selftask_source_quote:{task[1]}", None) if task else None
+    if source:
+        # 已绑定的任务只认自己的来源，不能借另一条旧消息绕过限制。
+        sources = [source]
+    else:
+        from session_history import recent_wechat
+
+        messages = recent_wechat(max_items=60, max_chars=40000)
+        sources = (msg["content"] for msg in reversed(messages)
+                   if msg.get("role") == "user" and isinstance(msg.get("content"), str))
+    for text in sources:
+        start = text.find(quote)
+        if start >= 0:
+            prefix = text[:start].rstrip(" \n\r\t“‘「『\"'")[-3:]
+            return not _NEGATED_QUOTE.search(prefix)
+    return False
 
 
 def tool(c, name, args, origin, sid="", user_text="", *, event_id=None, tz=None):
     if name == "record_observation":
         if origin not in {"wechat", "mac", "terminal", "workbench"} or sid.startswith("self-") or not user_text.strip():
-            return {"ok": False, "error": "画像观察需要当前主人消息"}
+            return {"ok": False, "error": "画像观察需要当前用户消息"}
         if event_id is None:
             # Direct callers without a turn ID can replay the same message safely.
             digest = hashlib.sha256(user_text.encode("utf-8")).hexdigest()
@@ -636,7 +705,7 @@ def tool(c, name, args, origin, sid="", user_text="", *, event_id=None, tz=None)
         result["preferences"] = [n for n in result["preferences"] if not person_store.is_vetoed(ROOT, n["text"])]
         try:
             result["long_memory"] = memory_index.search(query, k=5, origin=origin)
-        except Exception as exc:  # The index is an enhancement; never break legacy recall.
+        except Exception as exc:  # noqa: BLE001 - 索引增强不可影响原始召回
             result["long_memory_error"] = f"{type(exc).__name__}: {exc}"[:200]
         return result
     if name == "memory_search":
@@ -652,9 +721,16 @@ def tool(c, name, args, origin, sid="", user_text="", *, event_id=None, tz=None)
         return memory_daily.memory_write(args["text"], kind=args.get("kind") or "daily", origin=origin,
                                          sid=sid, user_text=user_text)
     if name in {"remember", "revise_memory", "forget_memory"}:
-        quote = args["quote"].strip()
-        if not quote or quote not in user_text:
-            raise ValueError("需要当前用户明确表达的原话")
+        quote = args.get("quote")
+        quote = quote.strip() if isinstance(quote, str) else ""
+        if alwayson.is_selfrun(sid, origin):
+            if name != "remember":
+                raise ValueError("后台任务只能新增偏好，修改或删除须由用户在当前同步对话中明确授权")
+            verified = _selfrun_quote_matches(c, sid, origin, quote)
+        else:
+            verified = bool(quote and quote in user_text)
+        if not verified:
+            raise ValueError("需要当前或近期用户明确表达的原话")
         if name == "remember":
             return memory.write(c, args["rule"], origin, sid, quote)
         match = re.fullmatch(r"M([1-9][0-9]{0,12})", args["id"])
@@ -695,10 +771,10 @@ def tool(c, name, args, origin, sid="", user_text="", *, event_id=None, tz=None)
             raise ValueError("kind 只能是 remind 或 self")
         return alwayson.add_timer(c, args["when"], args["note"], kind=kind, tz=tz)
     if name == "self_task":
-        if str(sid).startswith("self-"):
+        if alwayson.is_selfrun(sid, origin):
             raise ValueError("后台自运行任务中不可再嵌套创建 self_task")
-        t = alwayson.add_timer(c, "+0m", args["task"], kind="selftask", tz=tz)
-        return f"已交给后台的自己（T{t['id']}），一分钟内开工，做完把结果发给主人。"
+        t = alwayson.add_timer(c, "+0m", args["task"], kind="selftask", tz=tz, source_text=user_text)
+        return f"已交给后台的自己（T{t['id']}），一分钟内开工，做完把结果发给{alwayson.owner_callname()}。"
     if name == "list_timers":
         return alwayson.list_timers(c, tz=tz)
     if name == "patrol_status":
@@ -723,7 +799,15 @@ def tool(c, name, args, origin, sid="", user_text="", *, event_id=None, tz=None)
             raise ValueError("未知看板")
         return (BOARD / (target + ".md")).read_text()[-5500:]
     if name == "assign":
-        return dispatch(c, args["worker"], args["task"], origin)
+        worker = args["worker"]
+        running = _running_jobs(worker)
+        receipt = dispatch(c, worker, args["task"], origin)
+        jid = receipt.split()[-1]
+        others = [job for job in running if job != jid]
+        if others:
+            receipt += (f"（注意：{worker} 当前另有在途任务 {', '.join(others)} 正在并行运行；"
+                        "请勿对同一批目标下发冲突的宽口径写指令）")
+        return receipt
     if name == "create_worker":
         w = args["name"]
         if any(not isinstance(args.get(k),str) or not args[k].strip()
@@ -748,7 +832,7 @@ def tool(c, name, args, origin, sid="", user_text="", *, event_id=None, tz=None)
                     "--verify",
                     "--quiet",
                     "refs/heads/" + w,
-                ]
+                ], check=False,
             )
             if existing.returncode != 1:
                 raise ValueError("分支已存在或状态不明")
@@ -844,7 +928,7 @@ def ask(c, sid, text, origin, *, review=None, long=False, model_override=None):
                    "明确决定用 phone_decisions，不再重复 assign。同一句还有问题就继续答。"
                    "只有授权对象或范围确实分不清时才问，并说明差在哪。"
                    "凡是涉及现状查询（云卡空没空、队列排了啥、硬盘满没满、工位算没算、谁在干活、服务挂没挂、模型健康度），说话前必须先调 live_state 看此刻六维实时实况，不要拿几小时前的 SUMMARY 老黄历去猜或催用户。"
-                   "按人设的语气说话（温柔可爱的小宠物助手，称呼他主人），不要满嘴系统内部黑话（不许说复核池/落盘/消单/门禁/按口径结案/走手续），不要逼用户照抄固定口令，用户随便回行/算了/停吧都能接住办好。"
+                   f"按人设的语气说话，称呼用户为“{alwayson.owner_callname(PERSONA)}”。不要满嘴系统内部黑话（不许说复核池/落盘/消单/门禁/按口径结案/走手续），不要逼用户照抄固定口令，用户随便回行/算了/停吧都能接住办好。"
                    "涉及 ml-train 实验必须自然带上 Idea 编号和一句话大白话（如 Idea 28a 止血三件套那版）。问用户做决定前，先直白讲清选每种做法实际会发生什么（跑什么、停什么、花不花钱）。"
                    "微信不渲染 Markdown，别用 **粗体**、# 标题或表格。自然分段就行，不要硬套一堆圆点列表和箭头模板。")
     base_history = list(messages)
@@ -864,8 +948,8 @@ def ask(c, sid, text, origin, *, review=None, long=False, model_override=None):
         tools_list = [t for t in TOOLS if t["name"] in allowed or t["name"] == "web_search"]
     else:
         tools_list = TOOLS + ([PHONE_DECISIONS] if origin == "wechat" else [])
-        if sid.startswith("self-"):
-            tools_list = [spec for spec in tools_list if spec["name"] != "record_observation"]
+        if alwayson.is_selfrun(sid, origin):
+            tools_list = [spec for spec in tools_list if spec["name"] not in alwayson._SELF_RUN_EXCLUDED]
 
     # All tool hops and backend retries for this incoming turn share one evidence ID, fixed cur_tz and mutable turn_state.
     turn_tool = partial(tool, event_id=f"{origin}:{sid}:{uuid.uuid4().hex}", tz=cur_tz)
@@ -874,12 +958,10 @@ def ask(c, sid, text, origin, *, review=None, long=False, model_override=None):
 
     def _sync_latest_text():
         if ictx and callable(ictx.get("latest_text")):
-            try:
+            with contextlib.suppress(Exception):
                 cur_item_txt = ictx["latest_text"]()
                 if isinstance(cur_item_txt, str) and cur_item_txt.strip() and cur_item_txt != turn_state["text"]:
                     turn_state["text"] = cur_item_txt
-            except Exception:
-                pass
         return turn_state["text"]
 
     def _is_force_interrupted():
@@ -955,12 +1037,17 @@ def ask(c, sid, text, origin, *, review=None, long=False, model_override=None):
                 return reply
             # 若已执行过写入/派工等副作用，严禁回退给 Claude 重跑整轮导致重复派工
             if turn_state.get("mutated"):
-                reply = f"{alwayson.owner_callname(PERSONA)}，我前面已经执行了一部分动作，但收尾时出了点异常，没敢替你重跑。先发一句让我查一下现状确认结果好不好？\n[STICKER:baoqian]"
+                jobs = "、".join(turn_state.get("started_jobs", ()))
+                progress = (f"已经执行了一部分动作，任务 {jobs} 已启动，但本地登记失败"
+                            if jobs else "之前的操作可能已生效")
+                reply = (f"{alwayson.owner_callname(PERSONA)}，收尾时出了异常，{progress}，为避免重复执行没有重跑。"
+                         f"工作区核查结果为 {alwayson._workspace_changes()[:300]}。\n[STICKER:baoqian]")
                 alwayson.persist_turns_safe(c, sid, [("user", latest_text, turn_user_ts), ("assistant", reply, int(time.time()))])
                 return reply
             # 若 Gemini 已执行超过 120s 才报错（可能已产生工具副作用或长时间卡住），不再静默回退给无 Bash 的 Claude 兜底
             if time.time() - _ask_t0 > 120:
-                reply = f"{alwayson.owner_callname(PERSONA)}，我这边刚才卡住了没想完，稍等一会儿再发我一次，或者让我先查一下现状。\n[STICKER:baoqian]"
+                reply = (f"{alwayson.owner_callname(PERSONA)}，刚才这轮超时，没拿到完整的执行回执。"
+                         f"工作区核查结果为 {alwayson._workspace_changes()[:300]}。\n[STICKER:baoqian]")
                 alwayson.persist_turns_safe(c, sid, [("user", latest_text, turn_user_ts), ("assistant", reply, int(time.time()))])
                 return reply
 
@@ -977,6 +1064,7 @@ def ask(c, sid, text, origin, *, review=None, long=False, model_override=None):
 
     trace_id = str(uuid.uuid4())
     actions = set()
+    assigned_workers = set()
     final_only = False
     started = time.time()
     # Anthropic Messages API 禁止非标准键（如 _ts）；此处剥离内部字段，仅对历史 user 消息附简明时间前缀以保留间隔感且不诱导 assistant 复读
@@ -1049,7 +1137,7 @@ def ask(c, sid, text, origin, *, review=None, long=False, model_override=None):
                         c, sid, [("user", latest_text, turn_user_ts), ("assistant", fb_reply, int(time.time()))]
                     )
                     return fb_reply
-                except Exception:
+                except Exception:  # noqa: BLE001 - 备用通道失败后保留主错误
                     if _is_force_interrupted():
                         return _force_stop_response()
             if _is_force_interrupted():
@@ -1080,7 +1168,7 @@ def ask(c, sid, text, origin, *, review=None, long=False, model_override=None):
                 if not final_only:
                     final_only = True
                     continue
-                reply = "主人，刚才备用通道思考超限被截断，没能写完答复。请再发我一次，或者稍后我用主通道补齐。\n[STICKER:baoqian]"
+                reply = f"{alwayson.owner_callname()}，刚才备用通道思考超限被截断，没能写完答复。请再发我一次，或者稍后我用主通道补齐。\n[STICKER:baoqian]"
             if not reply:
                 if not final_only and result.get("stop_reason") not in {"refusal", "safety"}:
                     final_only = True
@@ -1106,20 +1194,23 @@ def ask(c, sid, text, origin, *, review=None, long=False, model_override=None):
             reserved_action = False
             try:
                 if cname not in {t["name"] for t in body.get("tools", [])}:
-                    raise ValueError("当前模式不允许该工具")
+                    if review is not None or text.startswith("仅讨论方案与只读查询"):
+                        raise ValueError(f"当前为只读核查，不能执行 {cname}，请先输出核查结论")
+                    raise ValueError(f"备用通道未提供工具 {cname}，请核对本轮可用工具列表")
                 if cname in {"assign", "create_worker"}:
                     if cname in actions:
-                        raise ValueError("本轮同类操作已执行，请先汇报结果")
+                        raise ValueError(f"防重保护：本轮已调用过 {cname}，请先核对回执，避免重复触发")
                     actions.add(cname)
                     reserved_action = True
-                answer = turn_tool(c, cname, call["input"], origin, sid, latest_text)
+                with alwayson.track_dispatches(assigned_workers):
+                    answer = turn_tool(c, cname, call["input"], origin, sid, latest_text)
                 if is_write_tool:
                     turn_state["mutated"] = True
             except DispatchRejected as e:
                 if reserved_action:
                     actions.discard(cname)
                 answer = "工具未完成：" + type(e).__name__ + " " + str(e)[:160]
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - 工具可能已生效，所有异常都要防重
                 if is_write_tool and cname in {t["name"] for t in body.get("tools", [])}:
                     # 写工具遇到不确定异常（例如任务已启动但 jobs 写锁失败）：保留防重标记，绝不二次执行
                     turn_state["mutated"] = True
@@ -1187,7 +1278,7 @@ def xiao3_chat(text):
     try:
         r = subprocess.run(
             [sys.executable, "-u", str(entry), "wechat"],
-            input=text or "",
+            check=False, input=text or "",
             capture_output=True,
             text=True,
             timeout=620,
@@ -1249,7 +1340,7 @@ def _handle_message_body(c, sid, text, origin):
                 "快捷命令：/router 或 /小r 切回小r；/小3 状态；/小3 启动；/小3 新对话；/小3 思考 开/关。"
             )
         return xiao3_chat("状态")
-    m_x3 = re.match(r"^小3(?:[：:,，]\s*|\s+)(.+)$", text, re.S)
+    m_x3 = re.match(r"^小3(?:[：:,，]\s*|\s+)(.+)$", text, re.DOTALL)
     if m_x3:
         return xiao3_chat(m_x3.group(1).strip())
     if text == "小3":
@@ -1312,7 +1403,7 @@ def _handle_message_body(c, sid, text, origin):
             if not ts:
                 return "当前没有待触发的定时提醒。用法：`/timers +2h 看看超算` 或 `/timers 21:00 核对实验`。"
             return "待触发提醒：\n" + "\n".join(f"• T{t['id']} · {t['due_at']} · {t['note']}" for t in ts)
-        if args.startswith("del ") or args.startswith("cancel "):
+        if args.startswith(("del ", "cancel ")):
             tid = args.split(None, 1)[1].lstrip("Tt")
             return f"已取消提醒 T{tid}。" if alwayson.cancel_timer(c, tid) else f"找不到待触发提醒 T{tid}。"
         when_s, _, note = args.partition(" ")
@@ -1323,7 +1414,10 @@ def _handle_message_body(c, sid, text, origin):
     if cmd == "/agy":
         return alwayson.agy_status_text()
     if cmd in {"/patrol", "巡检"}:
-        import io, contextlib, patrol
+        import contextlib
+        import io
+
+        import patrol
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             patrol.run_status(xc.load_config(), as_json=False)
@@ -1341,7 +1435,7 @@ def _handle_message_body(c, sid, text, origin):
         if not sid_req or sid_req not in smap:
             return stickers.list_text()
         st = smap[sid_req]
-        return f"给主人发一张「{st['label']}」~\n[STICKER:{st['id']}]"
+        return f"给{alwayson.owner_callname()}发一张「{st['label']}」~\n[STICKER:{st['id']}]"
     if cmd in {"/记忆状态", "/memstat"}:
         s = memory_index.stats()
         if not s.get("ok"):
@@ -1438,7 +1532,9 @@ def mac(c, args, text):
     sid = str(uuid.uuid4())
     if "--resume" in args and "--fork" not in args:
         sid = str(uuid.UUID(args[args.index("--resume") + 1]))
-    ts = lambda: datetime.datetime.now(datetime.timezone.utc).isoformat()
+    def ts():
+        return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
     user_recv_dt = datetime.datetime.now(datetime.timezone.utc)
     user_recv_iso = user_recv_dt.isoformat()
     user_recv_epoch = user_recv_dt.timestamp()
@@ -1589,7 +1685,7 @@ def run_selfrun(c, tid):
             else os.environ.get("ROUTER_SELF_CHECK_MODEL", "gemini-helium-high")
         )
         reply = ask(c, f"self-{tid}", text, "wechat", long=True, model_override=self_model)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - 后台任务入口统一记录失败并判断是否重试
         retries = int(setting(c, retry_key, "0") or "0")
         if _is_transient_selfrun_error(e) and retries < SELFRUN_MAX_RETRIES:
             retries += 1
@@ -1599,7 +1695,7 @@ def run_selfrun(c, tid):
                 c.execute("insert or replace into settings(k,v) values(?,?)", (retry_key, str(retries)))
                 c.execute("update router_timers set status='open', due_at=? where id=?", (next_due, tid))
             print(
-                datetime.datetime.now().strftime("%F %T"),
+                datetime.datetime.now(xc.get_tz(CFG)).strftime("%F %T"),
                 f"selfrun T{tid} {kind} deferred (retry {retries}/{SELFRUN_MAX_RETRIES}, +{delay}s):",
                 str(e)[:160],
                 flush=True,
@@ -1625,7 +1721,9 @@ def run_selfrun(c, tid):
         alwayson.queue_or_push(c, out, urgent=urgent)
     with c:
         c.execute("update router_timers set status=? where id=?", (status, tid))
-    print(datetime.datetime.now().strftime("%F %T"), f"selfrun T{tid} {kind} {status}:", out[:160], flush=True)
+        # 顺延重试时需保留来源，只有进入终态才移除额外的原话副本。
+        c.execute("delete from settings where k=?", (f"selftask_source_quote:{tid}",))
+    print(datetime.datetime.now(xc.get_tz(CFG)).strftime("%F %T"), f"selfrun T{tid} {kind} {status}:", out[:160], flush=True)
     return status
 
 
@@ -1636,7 +1734,7 @@ def main():
             enqueue_wechat(sys.argv[2])
             print(WECHAT_NOREPLY)
             return
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - 排队失败仍需保留同步处理路径
             wechat_log("enqueue_failed", error=str(e)[:240])
     c = db()
     mode = sys.argv[1]
@@ -1661,7 +1759,7 @@ def main():
         for st in sticker_items:
             try:
                 alwayson._push_wechat_media(st["url"])
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - 贴图投递不干扰正文
                 print(f"[xiaor-sticker] sync media {st['id']} failed: {e}", file=sys.stderr)
     elif mode == "selfrun":
         run_selfrun(c, int(sys.argv[2]))
@@ -1727,12 +1825,12 @@ _WECHAT_ZH_COMMANDS = frozenset({
     "帮助", "待办", "主机状态", "复核", "提醒", "巡检",
     "现状", "实况", "显卡", "算力", "表情包", "记住",
 })
-_WECHAT_XIAO3_PREFIX_RE = re.compile(r"^小3(?:[：:,，]\s*|\s+)(.+)$", re.S)
+_WECHAT_XIAO3_PREFIX_RE = re.compile(r"^小3(?:[：:,，]\s*|\s+)(.+)$", re.DOTALL)
 _WECHAT_XIAO3_CTRL_RE = re.compile(
     r"^(?:/status|/状态|状态|status|/start|/启动|启动(?:\s+(?:auto|gpu|cpu))?"
     r"|/stop|/停止|停止|/think|/思考|思考(?:\s+(?:on|off|1|0|true|false|开|关|开启|关闭))?"
     r"|新对话|重置|清空|reset|new|/new|/clear|/help|/帮助|帮助)$",
-    re.I,
+    re.IGNORECASE,
 )
 WECHAT_MAX_BATCH_ITEMS = 20
 
@@ -1861,9 +1959,7 @@ def _is_wechat_control_command(text, target="router"):
         return bool(_WECHAT_XIAO3_CTRL_RE.match(s))
     if s == "小3" or cmd in _WECHAT_ZH_COMMANDS:
         return True
-    if cmd == "回复" and bool(args.strip()):
-        return True
-    return False
+    return bool(cmd == "回复" and bool(args.strip()))
 
 
 def _is_wechat_force_command(text):
@@ -1922,12 +2018,7 @@ def _peek_wechat_interjection(c):
         return False
     target = setting(c, "wechat-target", "router")
     first = _read_pending_wechat_file(files[0])
-    if (first.get("_io_error")
-            or first.get("_corrupt")
-            or _is_wechat_control_command(first["text"], target)
-            or _is_wechat_xiao3_oneshot(first["text"])):
-        return False
-    return True
+    return not (first.get("_io_error") or first.get("_corrupt") or _is_wechat_control_command(first["text"], target) or _is_wechat_xiao3_oneshot(first["text"]))
 
 
 def _path_state(path):
@@ -2064,7 +2155,7 @@ def _item_referenced_pending_files(item, fallback_name=""):
                 if fn not in refs:
                     refs.append(fn)
     msigs = item.get("merged_sigs") if isinstance(item.get("merged_sigs"), dict) else {}
-    for fn in msigs.keys():
+    for fn in msigs:
         if isinstance(fn, str) and fn and fn not in refs:
             refs.append(fn)
     if not refs and fallback_name:
@@ -2097,7 +2188,7 @@ def _load_consumed_pending_files(io_errors=None):
                 io_errors.append((".consumed-pending.json", str(exc)[:160]))
             wechat_log("consumed_ledger_read_io_error", error=str(exc)[:160])
         if raw_ledger is not None:
-            try:
+            with contextlib.suppress(ValueError, RecursionError):
                 raw = json.loads(raw_ledger)
                 if isinstance(raw, dict):
                     for k, v in raw.items():
@@ -2109,8 +2200,6 @@ def _load_consumed_pending_files(io_errors=None):
                             for item_sig in v:
                                 if isinstance(item_sig, str) and item_sig:
                                     _add_consumed_sig(consumed, k, item_sig)
-            except Exception:
-                pass
     pending_dir = WECHAT_QUEUE / "pending"
     # 同步核对 processing/ 与 done/ 中每条记录：显式 os.scandir 枚举并按文件保留全部候选 SHA 与旧版元数据
     for sub in ("processing", "done"):
@@ -2134,7 +2223,7 @@ def _load_consumed_pending_files(io_errors=None):
                 it = json.loads(raw_txt)
                 if not isinstance(it, dict):
                     continue
-            except Exception:
+            except (ValueError, RecursionError):
                 continue
             msigs = it.get("merged_sigs") if isinstance(it.get("merged_sigs"), dict) else {}
             all_fnames = _item_referenced_pending_files(it)
@@ -2219,7 +2308,7 @@ def _legacy_pending_match_state(pending_path, item):
         return "read_error", ""
     try:
         data = json.loads(raw_bytes.decode("utf-8"))
-    except Exception:
+    except (ValueError, RecursionError):
         return "mismatch", ""
     if not isinstance(data, dict):
         return "mismatch", ""
@@ -2256,9 +2345,8 @@ def _legacy_pending_match_state(pending_path, item):
     ilast = item.get("last_received")
 
     for idx in candidate_idxs:
-        if mids:
-            if idx >= len(mids) or mids[idx] != pid:
-                continue
+        if mids and (idx >= len(mids) or mids[idx] != pid):
+            continue
         if raw_texts is not None:
             if idx >= len(raw_texts) or not isinstance(raw_texts[idx], str):
                 continue
@@ -2411,8 +2499,8 @@ def _read_pending_wechat_file(path):
         sig = hashlib.sha256(raw_bytes).hexdigest()
         data = json.loads(raw_bytes.decode("utf-8"))
         if not isinstance(data, dict):
-            raise ValueError("not a dict")
-    except Exception:
+            raise TypeError("not a dict")
+    except (TypeError, ValueError, RecursionError):
         return {"id": path.stem, "text": "", "_received": 0.0, "_corrupt": True, "_sig": ""}
     data.setdefault("id", path.stem)
     data["_sig"] = sig
@@ -2432,7 +2520,7 @@ def _next_wechat_claim_seq(min_seq=0):
     cur = 0
     try:
         cur = int(p.read_text(encoding="utf-8").strip())
-    except Exception:
+    except (OSError, ValueError):
         cur = 0
     nxt = max(cur, int(min_seq or 0)) + 1
     try:
@@ -2621,15 +2709,13 @@ def _claim_wechat_batch(files, items, *, consumed_map=None, min_seq=0):
 
 def wechat_log(event, **kw):
     """微信后台每条消息的处理日志（JSON 行）。"""
-    try:
+    with contextlib.suppress(OSError, TypeError, ValueError):
         path = xc.resolve_path(xc.load_config(), "router_logs_dir", "router/logs") / "wechat.log"
         path.parent.mkdir(parents=True, exist_ok=True)
         now_ts = time.time()
-        rec = {"ts": round(now_ts, 3), "time": datetime.datetime.fromtimestamp(now_ts).strftime("%F %T"), "event": event, **kw}
+        rec = {"ts": round(now_ts, 3), "time": datetime.datetime.fromtimestamp(now_ts, xc.get_tz(CFG)).strftime("%F %T"), "event": event, **kw}
         with path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-    except Exception:
-        pass
 
 
 def wechat_deferred_enabled():
@@ -2666,7 +2752,7 @@ def enqueue_wechat(text):
              f"--setenv=XIAOR_HOME={ROOT}", f"--setenv=XIAOR_STATE_DIR={STATE}", *runner],
             check=True, capture_output=True, timeout=20,
         )
-    except Exception as e:
+    except (OSError, subprocess.SubprocessError, ValueError) as e:
         wechat_log("spawn_fallback", id=mid, error=str(e)[:200])
         subprocess.Popen(runner, env={**os.environ, "ROUTER_DEFERRED": "1"}, start_new_session=True,
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -2696,7 +2782,7 @@ def _deliver_wechat_reply(path, item, *, allow_send=True):
         persist()
         try:
             alwayson._push_wechat(fallback_text)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - 所有投递失败均须记录未送达状态
             item["sent"] = "failed: " + str(exc)[:160]
             persist()
             wechat_log("delivery_failed", id=item["id"], sent=item["sent"])
@@ -2708,7 +2794,7 @@ def _deliver_wechat_reply(path, item, *, allow_send=True):
         persist()
         wechat_log("delivery_failed", id=item["id"], sent=item["sent"])
         return False
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - 所有投递失败均须记录未送达状态
         item["sent"] = "failed: " + str(exc)[:160]
         persist()
         wechat_log("delivery_failed", id=item["id"], sent=item["sent"])
@@ -2736,6 +2822,101 @@ def _deliver_wechat_reply(path, item, *, allow_send=True):
         done_kw["interjects"] = item["interject_count"]
     wechat_log("done", **done_kw)
     return True
+
+
+def _wechat_interject_context(c, proc_path, item, consumed_map, batch_parts_ref, batch_times_ref):
+    """让插话回调始终绑定此轮领取的消息、信号基线与队列文件。"""
+    cfg_now = wechat_coalesce_config()
+    force_base = _read_wechat_signal(".force-interrupt")
+    sig_base = [_read_wechat_signal(".interject")]
+    cur_target = setting(c, "wechat-target", "router")
+    can_steer = (
+        cfg_now["enabled"]
+        and cfg_now["interject_enabled"]
+        and cfg_now["interject_max_rounds"] > 0
+        and cur_target == "router"
+        and not _is_wechat_control_command(item["text"], cur_target)
+        and not _is_wechat_xiao3_oneshot(item["text"])
+    )
+
+    drain_failed_flag = [False]
+
+    def _drain_interject(mode="steer"):
+        ij_deb = cfg_now["interject_debounce"]
+        ij_media = min(cfg_now["media_debounce"], max(ij_deb, 8.0)) if ij_deb > 0 else 0.0
+        ij_files, ij_items, ij_wait = _collect_wechat_batch(
+            c,
+            existing_texts=item.get("raw_texts") or [item["text"]],
+            debounce_override=ij_deb,
+            media_debounce_override=ij_media,
+            allow_control_head=False,
+            consumed_map=consumed_map,
+        )
+        if not ij_files:
+            sig_base[0] = _read_wechat_signal(".interject")
+            return ""
+        try:
+            added_text = _append_wechat_interjection(
+                proc_path,
+                item,
+                ij_files,
+                ij_items,
+                consumed_map=consumed_map,
+            )
+        except Exception:
+            drain_failed_flag[0] = True
+            raise
+        batch_parts_ref[:] = item.get("raw_texts") or [item["text"]]
+        batch_times_ref[:] = item.get("raw_received") or [item.get("received")] * len(batch_parts_ref)
+        sig_base[0] = _read_wechat_signal(".interject")
+        wechat_log(
+            "interject",
+            id=item["id"],
+            mode=mode,
+            added=len(ij_items),
+            added_ids=[it["id"] for it in ij_items],
+            total_merged=item.get("merged_count", 1),
+            debounce=round(ij_wait, 1),
+        )
+        return added_text
+
+    def _peek_non_consumed():
+        pending_dir = WECHAT_QUEUE / "pending"
+        try:
+            all_pending = _list_json_files_strict(pending_dir)
+        except OSError:
+            return False
+        head = None
+        for f in all_pending:
+            cst = _resolve_consumed_state(f, consumed_map)
+            if cst == "match":
+                continue
+            if cst == "read_error":
+                return False
+            head = f
+            break
+        if head is None:
+            return False
+        first = _read_pending_wechat_file(head)
+        if first.get("_io_error") or first.get("_corrupt"):
+            return False
+        if _is_wechat_control_command(first["text"], setting(c, "wechat-target", "router")):
+            return False
+        return not _is_wechat_xiao3_oneshot(first["text"])
+
+    return {
+        "signal_file": str(WECHAT_QUEUE / ".interject") if can_steer else "",
+        "signal_baseline": lambda: sig_base[0],
+        "sync_baseline": lambda: sig_base.__setitem__(0, _read_wechat_signal(".interject")),
+        "force_file": str(WECHAT_QUEUE / ".force-interrupt"),
+        "force_baseline": lambda: force_base,
+        "force_triggered": lambda: _read_wechat_signal(".force-interrupt") != force_base,
+        "peek": _peek_non_consumed if can_steer else (lambda: False),
+        "drain": _drain_interject if can_steer else (lambda _mode="": ""),
+        "latest_text": lambda: item.get("text", "") if item.get("interject_count") else "",
+        "drain_failed": lambda: drain_failed_flag[0],
+        "max_rounds": cfg_now["interject_max_rounds"] if can_steer else 0,
+    }
 
 
 def run_wechat_queue(c):
@@ -2774,8 +2955,8 @@ def run_wechat_queue(c):
                 try:
                     item = json.loads(raw_proc)
                     if not isinstance(item, dict):
-                        raise ValueError("not a dict")
-                except Exception:
+                        raise TypeError("not a dict")
+                except (TypeError, ValueError, RecursionError):
                     item = {"id": f.stem, "text": ""}
                 cseq = item.get("claim_seq")
                 if isinstance(cseq, int) and cseq > max_claim_seq:
@@ -2844,9 +3025,9 @@ def run_wechat_queue(c):
                 mc = int(item.get("merged_count") or 1)
                 if mc > 1:
                     preview = " ".join((item.get("text") or "").split())[:30]
-                    item["reply"] = f"主人，刚才连发的 {mc} 条消息（「{preview}」）我想到一半被打断了，没想完。还需要的话再发我一次。"
+                    item["reply"] = f"{alwayson.owner_callname()}，刚才连发的 {mc} 条消息（「{preview}」）我想到一半被打断了，没想完。还需要的话再发我一次。"
                 else:
-                    item["reply"] = f"主人，刚才那条「{(item.get('text') or '')[:30]}」我想到一半被打断了，没想完。还需要的话再发我一次。"
+                    item["reply"] = f"{alwayson.owner_callname()}，刚才那条「{(item.get('text') or '')[:30]}」我想到一半被打断了，没想完。还需要的话再发我一次。"
                 item["status"] = "interrupted"
             if not _deliver_wechat_reply(f, item, allow_send=not delivery_blocked):
                 delivery_blocked = True
@@ -2893,109 +3074,17 @@ def run_wechat_queue(c):
                 batch_times_ref = list(item.get("raw_received") or [item.get("received")] * len(batch_parts_ref))
                 token = _WECHAT_BATCH_PARTS.set(batch_parts_ref)
                 times_token = _WECHAT_BATCH_TIMES.set(batch_times_ref)
-                cfg_now = wechat_coalesce_config()
                 active_marker = WECHAT_QUEUE / ".active-turn"
-                force_base = _read_wechat_signal(".force-interrupt")
-                sig_base = [_read_wechat_signal(".interject")]
-                cur_target = setting(c, "wechat-target", "router")
-                can_steer = (
-                    cfg_now["enabled"]
-                    and cfg_now["interject_enabled"]
-                    and cfg_now["interject_max_rounds"] > 0
-                    and cur_target == "router"
-                    and not _is_wechat_control_command(item["text"], cur_target)
-                    and not _is_wechat_xiao3_oneshot(item["text"])
-                )
-
-                drain_failed_flag = [False]
-
-                def _drain_interject(mode="steer"):
-                    ij_deb = cfg_now["interject_debounce"]
-                    ij_media = min(cfg_now["media_debounce"], max(ij_deb, 8.0)) if ij_deb > 0 else 0.0
-                    ij_files, ij_items, ij_wait = _collect_wechat_batch(
-                        c,
-                        existing_texts=item.get("raw_texts") or [item["text"]],
-                        debounce_override=ij_deb,
-                        media_debounce_override=ij_media,
-                        allow_control_head=False,
-                        consumed_map=consumed_map,
-                    )
-                    if not ij_files:
-                        sig_base[0] = _read_wechat_signal(".interject")
-                        return ""
-                    try:
-                        added_text = _append_wechat_interjection(
-                            proc_path,
-                            item,
-                            ij_files,
-                            ij_items,
-                            consumed_map=consumed_map,
-                        )
-                    except Exception:
-                        drain_failed_flag[0] = True
-                        raise
-                    batch_parts_ref[:] = item.get("raw_texts") or [item["text"]]
-                    batch_times_ref[:] = item.get("raw_received") or [item.get("received")] * len(batch_parts_ref)
-                    sig_base[0] = _read_wechat_signal(".interject")
-                    wechat_log(
-                        "interject",
-                        id=item["id"],
-                        mode=mode,
-                        added=len(ij_items),
-                        added_ids=[it["id"] for it in ij_items],
-                        total_merged=item.get("merged_count", 1),
-                        debounce=round(ij_wait, 1),
-                    )
-                    return added_text
-
-                def _peek_non_consumed():
-                    pending_dir = WECHAT_QUEUE / "pending"
-                    try:
-                        all_pending = _list_json_files_strict(pending_dir)
-                    except OSError:
-                        return False
-                    head = None
-                    for f in all_pending:
-                        cst = _resolve_consumed_state(f, consumed_map)
-                        if cst == "match":
-                            continue
-                        if cst == "read_error":
-                            return False
-                        head = f
-                        break
-                    if head is None:
-                        return False
-                    first = _read_pending_wechat_file(head)
-                    if first.get("_io_error") or first.get("_corrupt"):
-                        return False
-                    if _is_wechat_control_command(first["text"], setting(c, "wechat-target", "router")):
-                        return False
-                    if _is_wechat_xiao3_oneshot(first["text"]):
-                        return False
-                    return True
-
-                interject_ctx = {
-                    "signal_file": str(WECHAT_QUEUE / ".interject") if can_steer else "",
-                    "signal_baseline": lambda: sig_base[0],
-                    "sync_baseline": lambda: sig_base.__setitem__(0, _read_wechat_signal(".interject")),
-                    "force_file": str(WECHAT_QUEUE / ".force-interrupt"),
-                    "force_baseline": lambda: force_base,
-                    "force_triggered": lambda: _read_wechat_signal(".force-interrupt") != force_base,
-                    "peek": _peek_non_consumed if can_steer else (lambda: False),
-                    "drain": _drain_interject if can_steer else (lambda _mode="": ""),
-                    "latest_text": lambda: item.get("text", "") if item.get("interject_count") else "",
-                    "drain_failed": lambda: drain_failed_flag[0],
-                    "max_rounds": cfg_now["interject_max_rounds"] if can_steer else 0,
-                }
+                interject_ctx = _wechat_interject_context(c, proc_path, item, consumed_map, batch_parts_ref, batch_times_ref)
                 ij_token = _WECHAT_INTERJECT_CTX.set(interject_ctx)
                 recv_token = _TURN_RECEIVED_TS.set(item.get("received", t0))
                 try:
                     active_marker.write_text(str(item["id"]), encoding="utf-8")
                     save(c, "wechat-ready", "1")
                     reply = handle(c, "wechat-owner", item["text"], "wechat")
-                except Exception as e:
+                except Exception as e:  # noqa: BLE001 - 单条消息故障不能阻塞后续队列
                     status = "error"
-                    reply = f"主人，这条我没处理好：{alwayson._brief_evidence(str(e), 160)}。过程记在日志里了，你可以再发一次。"
+                    reply = f"{alwayson.owner_callname()}，这条我没处理好：{alwayson._brief_evidence(str(e), 160)}。过程记在日志里了，你可以再发一次。"
                 finally:
                     with contextlib.suppress(OSError):
                         active_marker.unlink()
@@ -3024,7 +3113,7 @@ def run_wechat_queue(c):
                     continue
                 try:
                     done_it = json.loads(raw_done)
-                except Exception:
+                except (ValueError, RecursionError):
                     done_it = None
                 if isinstance(done_it, dict):
                     ref_names = _item_referenced_pending_files(done_it, fallback_name=f.name)
@@ -3041,7 +3130,7 @@ def run_wechat_queue(c):
 if __name__ == "__main__":
     try:
         main()
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - CLI 统一输出错误回执
         err = "Router 未完成：" + str(e)[:240]
         if sys.argv[1:2] == ["mac"]:
             print(jsonline({"type": "result", "is_error": True, "result": err}))

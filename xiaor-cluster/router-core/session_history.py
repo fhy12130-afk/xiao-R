@@ -4,8 +4,9 @@ import datetime as dt
 import fcntl
 import json
 import os
-from pathlib import Path
+import urllib.error
 import uuid
+from pathlib import Path
 
 import xiaor_config as xc
 
@@ -137,16 +138,19 @@ def proactive_wechat(cfg, since, until):
             continue
 
 
-def recent_wechat(max_items=32, max_chars=32000):
-    """Read delivered exchanges in append order, including notifications between replies."""
+def recent_wechat(max_items=32, max_chars=32000, cfg=None, *, redact=None):
+    """Read owner exchanges in append order. Prompt callers can redact before clipping.
+
+    Leave content untouched by default so exact-quote checks still see the user's words.
+    """
     if max_items <= 0 or max_chars <= 0:
         return []
-    directory = xc.resolve_path(None, "weclaw_dir", "~/.weclaw")
+    directory = xc.resolve_path(cfg, "weclaw_dir", "~/.weclaw")
     recent = []
     remaining = max_chars
     try:
         owner = json.loads((directory / "router-owner.json").read_text())
-        if not owner.get("User") or not owner.get("Account"):
+        if not isinstance(owner, dict) or not owner.get("User") or not owner.get("Account"):
             return []
         for path in sorted((directory / "logs").glob("????-??-??.jsonl"), reverse=True)[:3]:
             with path.open("rb") as stream:
@@ -168,6 +172,8 @@ def recent_wechat(max_items=32, max_chars=32000):
                 stamp = stamp.strip() if isinstance(stamp, str) and stamp.strip() else ""
                 is_proactive = record.get("direction") == "proactive"
                 for role, content in reversed(owner_messages(record, owner)):
+                    if redact is not None:
+                        content = redact(content)
                     item = {"role": role, "content": content[:min(remaining, 9000)]}
                     if stamp:
                         item["_ts"] = stamp
@@ -239,7 +245,7 @@ def model_request(cfg, headers, body, *, title, prompt, timeout, sid=None):
     try:
         try:
             response = _model_post(cfg["url"], headers, body, timeout)
-        except Exception as first:
+        except urllib.error.HTTPError as first:
             response = _backup_key(headers, body, timeout, first)
     except Exception as error:
         detail = f"模型调用失败 · {type(error).__name__}"
@@ -315,6 +321,7 @@ def import_briefs(c):
 
 if __name__ == "__main__":
     import sys
+
     from router_core import db
 
     conn = db()
@@ -332,7 +339,6 @@ _FAILLOG = _SECRETS / "key_failover.log"
 
 
 def _backup_key(headers, body, timeout, first):
-    import urllib.error
     code = getattr(first, "code", None)
     if not isinstance(first, urllib.error.HTTPError) or code not in (400, 401, 402, 403, 404, 429, 502, 503) or not _BACKUP.exists():
         raise first
@@ -342,7 +348,7 @@ def _backup_key(headers, body, timeout, first):
     h["Authorization"] = "Bearer " + env["ANTHROPIC_AUTH_TOKEN"]
     try:
         with open(_FAILLOG, "a") as f:
-            f.write(f"{dt.datetime.now():%Y-%m-%d %H:%M:%S} router {code} 主 key 失败，换备用 key 重试\n")
+            f.write(f"{dt.datetime.now(xc.get_tz()):%Y-%m-%d %H:%M:%S} router {code} 主 key 失败，换备用 key 重试\n")
     except OSError:
         pass
     return _model_post(url, h, body, timeout)
@@ -353,7 +359,6 @@ _MODEL_PROXY = os.environ.get("ROUTER_MODEL_PROXY", "http://127.0.0.1:7890")
 
 
 def _model_post(url, headers, body, timeout):
-    import urllib.error
     import urllib.request
     req = urllib.request.Request(url, headers=headers or {}, data=json.dumps(body).encode())
     if _MODEL_PROXY:

@@ -13,6 +13,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import alwayson
 import casebook
 import inbox_review as inbox
 import router_core
@@ -72,6 +73,104 @@ class InboxFixture(unittest.TestCase):
     def message(self, body, age=1440, role="assistant", proactive=True):
         return {"_ts": datetime.fromtimestamp(self.now - age, timezone.utc).isoformat(),
                 "role": role, "content": body, "_proactive": proactive}
+
+
+class WatchCompletionTests(InboxFixture):
+    def complete(self, jid, log):
+        job = self.job(jid, worker="shop-ops")
+        (job / "events.jsonl").write_text(log, encoding="utf-8")
+        (job / "exit").write_text("0")
+        with patch.object(watch, "workers", return_value=["shop-ops"]):
+            watch.completions(self.c)
+        self.assertEqual(self.c.execute(
+            "select reported from jobs where id=?", (jid,)
+        ).fetchone()[0], 1)
+        return self.c.execute(
+            "select body from events where source=?", ("job:" + jid,)
+        ).fetchone()[0]
+
+    def test_antigravity_response_reaches_inbox_review(self):
+        summary = "库存核对完成。\n有两件商品需要补货。"
+        result = {"event": "result", "result": {"status": "SUCCESS", "response": summary}}
+        body = self.complete("stock", json.dumps(result, ensure_ascii=False) + "\n")
+        self.assertEqual(body, "shop-ops 任务 stock 结束。\n" + summary)
+        inbox.run(self.c)
+        self.gemini.assert_called_once()
+        self.assertIn(body, self.gemini.call_args.args[0])
+
+    def test_long_summaries_reach_both_batch_reviewers(self):
+        summaries = {
+            "comparison": "商品对比\n" * 600 + "核对完毕",
+            "exact": "货" * 4499 + "📦",
+            "over": "价" * 4500 + "尾",
+        }
+        bodies = []
+        for jid, summary in summaries.items():
+            with self.subTest(jid=jid):
+                result = {"type": "result", "result": summary}
+                body = self.complete(jid, json.dumps(result, ensure_ascii=False) + "\n")
+                expected = f"shop-ops 任务 {jid} 结束。\n" + summary
+                if jid == "over":
+                    log = self.root / "jobs" / jid / "events.jsonl"
+                    expected = f"shop-ops 任务 over 结束。\n{'价' * 4500}\n【摘要已截断】完整记录见 {log.absolute()}"
+                self.assertEqual(body, expected)
+                bodies.append(body)
+
+        (self.root / "model.json").write_text('{"token":"test","model":"test"}')
+        self.gemini.side_effect = RuntimeError("offline")
+        self.claude.return_value = {"stop_reason": "end_turn",
+                                    "content": [{"type": "text", "text": "已读"}]}
+        inbox.run(self.c)
+        self.gemini.assert_called_once()
+        self.claude.assert_called_once()
+        prompt = self.gemini.call_args.args[0]
+        self.assertEqual(self.claude.call_args.args[2]["messages"][0]["content"], prompt)
+        for body in bodies:
+            self.assertIn(body, prompt)
+
+    def test_result_larger_than_log_tail_keeps_prefix_and_path(self):
+        summary = "库存" * 12000
+        result = {"event": "result", "result": {"response": summary}}
+        log = json.dumps({"event": "progress"}) + "\n" + json.dumps(result, ensure_ascii=False) + "\n"
+        body = self.complete("large", log)
+        path = self.root / "jobs" / "large" / "events.jsonl"
+        self.assertEqual(body, "shop-ops 任务 large 结束。\n" + summary[:4500]
+                         + f"\n【摘要已截断】完整记录见 {path.absolute()}")
+
+    def test_completion_rejects_unknown_worker_and_preserves_existing_event(self):
+        job = self.job("retry", worker="shop-ops")
+        (job / "exit").write_text("0")
+        with patch.object(watch, "workers", return_value=[]), self.assertRaises(ValueError):
+            watch.completions(self.c)
+        self.assertEqual(self.c.execute("select reported from jobs").fetchone()[0], 0)
+        self.assertEqual(self.c.execute("select count(*) from events").fetchone()[0], 0)
+
+        self.event("job:retry", "原汇报", worker="shop-ops")
+        with patch.object(watch, "workers", return_value=["shop-ops"]):
+            watch.completions(self.c)
+        self.assertEqual(self.c.execute("select reported from jobs").fetchone()[0], 1)
+        self.assertEqual([row[0] for row in self.c.execute("select body from events")], ["原汇报"])
+
+    def test_last_valid_result_in_64k_tail_for_both_clis(self):
+        # The tail starts inside the progress record, before the complete result lines.
+        progress = json.dumps({"event": "progress", "text": "x" * 70000})
+        for cli, result in (
+            ("claude", {"type": "result", "result": "订单已核对"}),
+            ("agy", {"event": "result", "result": {"response": "订单已核对"}}),
+        ):
+            with self.subTest(cli=cli):
+                log = "\n".join([
+                    progress,
+                    '{"type":"result","result":"earlier"}',
+                    json.dumps(result, ensure_ascii=False),
+                    '{"event":"progress","result":{"response":"ignore"}}',
+                    '{"event":"result","result":"ignore"}',
+                    '{"event":"result","result":{"response":null}}',
+                    'null',
+                    '{"type":"result","result":""}',
+                ]) + "\n"
+                body = self.complete(cli, log)
+                self.assertEqual(body, f"shop-ops 任务 {cli} 结束。\n订单已核对")
 
 
 class InboxReviewTests(InboxFixture):
@@ -198,7 +297,7 @@ class InboxReviewTests(InboxFixture):
         inbox.run(self.c)
         prompt = self.gemini.call_args.args[0]
         self.assertEqual(prompt, self.claude.call_args.kwargs["prompt"])
-        for item in ("主人：继续写", "小r：paper 论文2摸底完成", "小r主动汇报：paper 已派初稿",
+        for item in (f"{alwayson.owner_callname()}：继续写", "小r：paper 论文2摸底完成", "小r主动汇报：paper 已派初稿",
                      "paper 最新派单 draft", "写第二篇初稿", "已结束待回收",
                      "parallel (wechat，在跑)", "ops 最新派单 backup", "previous 失败", "预算超支"):
             self.assertIn(item, prompt)
@@ -239,7 +338,7 @@ class InboxReviewTests(InboxFixture):
         inbox.run(self.c)
         self.history.assert_called_once_with()
         prompt = self.gemini.call_args.args[0]
-        for line in ("主人：边界提问", "小r：边界回答", "小r主动汇报：边界推送",
+        for line in (f"{alwayson.owner_callname()}：边界提问", "小r：边界回答", "小r主动汇报：边界推送",
                      "小r主动汇报：刚刚推送", "小r主动汇报：已确认批报", "[已发送] 已确认批报"):
             self.assertIn(line, prompt)
         for excluded in ("过期推送", "未来推送", "过期批报", "未来批报", "无日期批报", "未确认推送"):

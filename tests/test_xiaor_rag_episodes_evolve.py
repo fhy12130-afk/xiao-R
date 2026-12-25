@@ -13,7 +13,6 @@ from unittest.mock import Mock
 
 import pytest
 
-
 CLUSTER = Path(__file__).resolve().parents[1] / "xiaor-cluster"
 CORE = CLUSTER / "router-core"
 
@@ -104,7 +103,7 @@ def test_offline_episode_markdown_cards_and_real_rag(tmp_path, monkeypatch):
             msg("assistant", "未互动警报\n冗余", now-4500),
             msg("user", "另一个工程", now-3000), msg("assistant", "停用分组", now-2900)]
     state = tmp_path / "router/state"
-    args = dict(home=tmp_path, state=state, now_ts=now, use_llm=False, messages=rows)
+    args = {"home": tmp_path, "state": state, "now_ts": now, "use_llm": False, "messages": rows}
     assert ep.flush_sealed_episodes(**args)["written"] == 3
     assert ep.flush_sealed_episodes(**args)["written"] == 0
     with closing(sqlite3.connect(mi.index_path(state))) as c:
@@ -343,7 +342,7 @@ def test_ask_uses_retrievable_rules_and_omits_directory(tmp_path, db, monkeypatc
         rc.memory.command(db, "/remember", f"禁止操作样本{i}", "wechat", "owner")
     monkeypatch.setattr(rc, "PERSONA", CORE / "persona.md")
     monkeypatch.setattr(rc, "INSTRUCTIONS", CORE / "instructions.md")
-    monkeypatch.setattr(rc, "workers", lambda: [])
+    monkeypatch.setattr(rc, "workers", list)
     monkeypatch.setattr(session_history, "recent_wechat", lambda: [msg("assistant", "未互动", time.time()-1400)])
     chat = Mock(return_value="完成")
     monkeypatch.setattr(alwayson, "chat_with_gemini", chat)
@@ -364,7 +363,7 @@ def test_compact_prompt_includes_recent_facts_and_limits_static_context(tmp_path
     import memory_daily
     import router_memory
 
-    monkeypatch.setattr(alwayson, "list_pending_reviews", lambda: [])
+    monkeypatch.setattr(alwayson, "list_pending_reviews", list)
     monkeypatch.setattr(alwayson, "live_state", lambda *a, **kw: "实"*1600)
     monkeypatch.setattr(casebook, "choices", lambda c: [])
     longterm = tmp_path / "router/longterm"
@@ -505,11 +504,24 @@ def test_inspection_grounding_dry_dedupe_failed_reopen_and_frozen(tmp_path, insp
     assert len(list((evolve / "inbox").glob("*.md"))) == 1
 
 
-def test_inspector_prioritizes_high_and_limits_even_after_retry(tmp_path, inspection):
-    result = inspection(finding("third", severity="medium"), finding("first"), finding("second"))
-    assert [item["code"] for item in result["submitted"]] == ["first", "second"]
-    inspection(finding("another"))
-    assert len(list((tmp_path / "router/evolve/inbox").glob("*.md"))) == 2
+def test_inspector_prioritizes_high_and_submits_all_grounded_findings(tmp_path, inspection):
+    result = inspection(finding("last", severity="medium"), finding("first"), finding("second"),
+                        finding("third"), finding("third"))
+    assert [item["code"] for item in result["submitted"]] == ["first", "second", "third", "last"]
+    assert all(item["ok"] for item in result["submitted"])
+    retry = inspection(finding("second"), finding("another"))
+    assert retry["submitted"][0]["existing"] and retry["submitted"][1]["ok"]
+    assert len(list((tmp_path / "router/evolve/inbox").glob("*.md"))) == 5
+
+
+def test_inspector_only_stops_for_freeze(inspection, monkeypatch):
+    import evolve_client
+
+    submit = Mock(side_effect=[{"ok": False, "error": "quota"}, {"ok": True, "id": "new"},
+                               {"ok": False, "error": "frozen：进化已冻结"}])
+    monkeypatch.setattr(evolve_client, "submit_proposal", submit)
+    result = inspection(finding("first"), finding("second"), finding("third"), finding("fourth"))
+    assert [item["code"] for item in result["submitted"]] == ["first", "second", "third"]
 
 
 def test_inspector_filters_window_redacts_and_reads_real_hops(tmp_path, monkeypatch):
@@ -580,7 +592,7 @@ def test_review_report_reaches_morning_briefing_only(tmp_path, monkeypatch, insp
         assert "自我复盘" not in evolve_client.format_morning_diff(tmp_path)
 
 
-def test_nightly_runs_inspection_after_perf(tmp_path, monkeypatch):
+def test_nightly_runs_inspection_before_perf(tmp_path, monkeypatch):
     import evolve_inspector
     import perf_audit
 
@@ -596,5 +608,5 @@ def test_nightly_runs_inspection_after_perf(tmp_path, monkeypatch):
 
     monkeypatch.setattr(evolve_inspector, "run_nightly_dialogue_inspection", inspector)
     ok, summary = nightly["run_person_distill_and_evolve"](dry=True)
-    assert ok and calls == ["perf", "inspect"] and DIGEST in summary
+    assert ok and calls == ["inspect", "perf"] and DIGEST in summary
     assert not (tmp_path / "router/evolve/reports").exists()

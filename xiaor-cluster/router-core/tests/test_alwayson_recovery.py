@@ -1,15 +1,16 @@
 """Exercise Gemini recovery with local log fixtures and no real backends."""
 import inspect
 import json
-from pathlib import Path
 import sqlite3
 import subprocess
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import alwayson
-
+import mobile
+import router_core
 
 OLD_RECHECK_QUESTION = "你让我先查一眼现状再继续好不好？"
 
@@ -46,6 +47,7 @@ class GeminiRecoveryTests(unittest.TestCase):
         self.text = "核对巡检结果，确认报告已生成"
         for target, kwargs in (
             ("alwayson.AGY_LOGS", {"new": []}),
+            ("alwayson.ROUTER_WORKSPACE", {"new": tmp.name}),
             ("alwayson._compact_context_pack", {"return_value": "旧快照"}),
             ("memory_index.auto_recall", {"return_value": ""}),
             ("session_history.append", {}),
@@ -76,7 +78,8 @@ class GeminiRecoveryTests(unittest.TestCase):
             self.db, "self-45" if long else "chat", self.text, origin, sysmsg="test",
             messages=[{"role": "user", "content": self.text}], review=review,
             available_tools=[{"name": name} for name in
-                             ("patrol_status", "report", "assign", "set_timer", "self_task", "record_fact")],
+                             ("patrol_status", "report", "assign", "set_timer", "self_task", "record_fact", "memory_write",
+                              "propose_evolve", "phone_decisions", "remember", "revise_memory", "forget_memory")],
             tool_fn=self.tool, workers_list=[], long=long, turn_state=self.state,
             interject_ctx=interject_ctx,
         )
@@ -461,3 +464,158 @@ class GeminiRecoveryTests(unittest.TestCase):
         self.assertFalse(self.state.get("mutated"))
         self.assertFalse(self.state.get("gemini_recovery_used"))
         self.assertFalse(self.state.get("gemini_active"))
+
+    def test_read_only_shell_interrupted_keeps_both_toolsets(self):
+        ctx = {"peek": lambda: False, "drain": Mock(return_value="选a")}
+        self.chat(
+            {"status": "interrupted", "had_side_effect_tool": False},
+            plan("已交办", ("assign", {"worker": "demo", "task": "先列清单等确认"})),
+            interject_ctx=ctx,
+        )
+        ctx["drain"].assert_called_once_with("preempt")
+        _, cmd, prompt = self.events[-1]
+        self.assertIn("--exec-settings", cmd)
+        self.assertNotIn("--no-tools", cmd)
+        self.assertIn("- assign(", prompt)
+        self.assertIn("选a", self.tool.call_args.args[-1])
+        self.assertFalse(self.state.get("gemini_recovery_used"))
+
+    def test_native_mutation_interrupted_allows_new_writes_and_rejects_duplicates(self):
+        ctx = {"peek": lambda: False, "drain": Mock(return_value="选a")}
+        self.chat(
+            {"status": "interrupted", "had_side_effect_tool": True},
+            plan("", ("assign", {"worker": "demo", "task": "先列清单等确认"}),
+                 ("memory_write", {"text": "A"}), ("set_timer", {"note": "A", "when": "+1h"}),
+                 ("assign", {"worker": "demo", "task": "重复工单"}),
+                 ("set_timer", {"when": "+1h", "note": "A"})),
+            plan("已按选项办理"),
+            interject_ctx=ctx,
+        )
+        ctx["drain"].assert_called_once_with("preempt")
+        self.assertTrue(self.state["mutated"])
+        self.assertFalse(self.state.get("gemini_recovery_used"))
+        self.assertEqual([call.args[1] for call in self.tool.call_args_list], ["assign", "memory_write", "set_timer"])
+        for _, cmd, prompt in self.events[1:]:
+            self.assertIn("--no-tools", cmd)
+            self.assertNotIn("--exec-settings", cmd)
+            self.assertIn("- assign(", prompt)
+            self.assertIn("终端已关闭", prompt)
+            self.assertIn("选a", prompt)
+        self.assertIn("防重保护", self.events[-1][2])
+        self.assertIn("相同的 set_timer", self.events[-1][2])
+        self.assertIn("已向 demo", self.events[-1][2])
+
+    def test_router_writes_without_native_mutation_only_block_duplicate_across_hops(self):
+        ctx = {"peek": lambda: False, "drain": Mock(return_value="另记一条")}
+        self.chat(plan("", ("memory_write", {"text": "A"})),
+                  {"status": "interrupted"},
+                  plan("", ("memory_write", {"text": "A"}), ("memory_write", {"text": "B"})),
+                  plan("已记录"), interject_ctx=ctx)
+        self.assertIn("--exec-settings", self.events[2][1])
+        self.assertEqual([call.args[2]["text"] for call in self.tool.call_args_list], ["A", "B"])
+        self.assertIn("相同的 memory_write", self.events[-1][2])
+
+    def test_phone_decision_then_interjected_assign_cannot_dispatch_same_worker_twice(self):
+        self.text = "只核对清单，等我确认"
+        ctx = {"peek": lambda: False, "drain": Mock(return_value="选a")}
+        with patch.object(router_core, "STATE", self.log.parent), \
+                patch.object(router_core, "ROOT", self.log.parent), \
+                patch.object(router_core, "workers", return_value=["demo"]), \
+                patch.object(router_core, "ctl", return_value={"job": "started"}) as start:
+            self.db = router_core.db()
+            self.addCleanup(self.db.close)
+            event = router_core.record_event(self.db, "phone-case", "demo", "先列清单")
+            brief = {"items": [{"title": "检查", "facts": "待核对", "advice": "只查", "question": "确认范围"}]}
+            with self.db:
+                self.db.execute("update events set sent=1,attempt=1 where id=?", (event,))
+                self.db.execute("insert into phone_briefs values(?,?)", (event, json.dumps(brief)))
+                choice = self.db.execute("insert into phone_choices(event,slot,owner) values(?,1,'demo')", (event,)).lastrowid
+                mobile.remember_view(self.db, [choice])
+            self.tool = Mock(wraps=router_core.tool)
+            part = {"ref": f"P{choice}", "kind": "instruction", "quote": self.text}
+            self.chat(plan("", ("phone_decisions", {"parts": [part]})),
+                      {"status": "interrupted"},
+                      plan("", ("assign", {"worker": "demo", "task": "再派一次"})),
+                      plan("已受理"), interject_ctx=ctx)
+            start.assert_called_once()
+            self.assertEqual(self.db.execute("select origin from jobs").fetchone()[0], f"phone:{choice}")
+            self.assertEqual([call.args[1] for call in self.tool.call_args_list], ["phone_decisions"])
+            self.assertIn("已向 demo", self.events[-1][2])
+            self.assertIsNone(alwayson._ACTIVE_DISPATCHES.get())
+
+    def test_canonical_write_keys_deduplicate_implicit_defaults_and_trim_nested_values(self):
+        ctx = {"peek": lambda: False, "drain": Mock(return_value="接着办")}
+        self.chat(
+            plan("", ("set_timer", {"when": "+1h", "note": "稍后提醒"}),
+                 ("memory_write", {"text": "用户已确认"}),
+                 ("propose_evolve", {"title": "提案", "modules": ["watch.py"]})),
+            {"status": "interrupted"},
+            plan("", ("set_timer", {"note": "稍后提醒  ", "kind": "remind", "when": " +1h"}),
+                 ("memory_write", {"kind": "daily", "text": " 用户已确认\n"}),
+                 ("propose_evolve", {"title": "提案 ", "modules": [" watch.py "], "risk": "low"}),
+                 ("set_timer", {"note": "稍后提醒", "kind": "self", "when": "+1h"})),
+            plan("已处理"), interject_ctx=ctx,
+        )
+        self.assertEqual([call.args[1] for call in self.tool.call_args_list],
+                         ["set_timer", "memory_write", "propose_evolve", "set_timer"])
+        for name in ("set_timer", "memory_write", "propose_evolve"):
+            self.assertIn(f"相同的 {name}", self.events[-1][2])
+        self.assertNotIn("kind", self.tool.call_args_list[0].args[2])
+
+    def test_background_hides_preference_mutations_even_if_advertised(self):
+        self.chat(plan("", ("forget_memory", {}), ("revise_memory", {})), plan("无法修改偏好"), long=True)
+        self.tool.assert_not_called()
+        prompt = self.events[0][2]
+        self.assertIn("- remember(", prompt)
+        self.assertIn("不能作为用户原话", prompt)
+        for name in ("forget_memory", "revise_memory"):
+            self.assertNotIn(f"- {name}(", prompt)
+
+    def test_read_only_review_blocks_write_even_if_caller_advertised_it(self):
+        self.chat(plan("", ("assign", {"worker": "demo"})), plan("已核查"), review={})
+        self.tool.assert_not_called()
+        self.assertNotIn("- assign(", self.events[0][2])
+        self.assertIn("当前为只读核查，不能执行 assign", self.events[-1][2])
+
+    def test_recovery_includes_sanitized_completed_active_and_workspace_evidence(self):
+        abort = {"status": "timeout",
+                 "completed_tools": [{"name": "run_command", "detail": "build --token private-fixture", "status": "DONE"},
+                                     {"name": "inspect", "detail": "check", "status": "ERROR"}],
+                 "active_tool_detail": "run_command deploy --password hidden-fixture"}
+        with patch("alwayson._workspace_changes", return_value=" M notes/check.md") as snapshot:
+            reply = self.chat(abort, {"status": "timeout"})
+        snapshot.assert_called_once()
+        for output in (self.events[-1][2], reply):
+            for expected in ("DONE", "ERROR", "build", "deploy", "工作区近期变动", "notes/check.md"):
+                self.assertIn(expected, output)
+            self.assertNotIn("private-fixture", output)
+            self.assertNotIn("hidden-fixture", output)
+        self.assertIn("严禁把已完成步骤说成没开始", self.events[-1][2])
+
+    def test_recovery_redacts_credentials_in_raw_tool_fields_before_clipping_and_reporting(self):
+        commands = ["curl -u user:CurlFixture https://example.invalid",
+                    "sshpass -p 'Pass Fixture' ssh demo", "expect -c 'send \"ExpectFixture\"'",
+                    "TOKEN=TokenFixture API_KEY=KeyFixture PASSWORD='pass word'ExtraFixture ls",
+                    "custom+test://user:UrlFixture@example.invalid", "mysql -p MysqlFixture",
+                    json.dumps({"api_key": 'test"JsonFixture value'}), "Bearer abc",
+                    "redis-cli -a RedisFixture", "x" * 210 + " sshpass -p " + "TailFixture" * 40]
+        abort = {"status": "timeout", "completed_tools": [
+            {"name": "bash", "detail": cmd, "status": "DONE"} for cmd in commands
+        ], "active_tool_detail": "run_command sshpass -pActiveFixture ssh demo"}
+        reply = self.chat(abort, {"status": "timeout"})
+        for output in (self.events[-1][2], reply):
+            self.assertIn("DONE bash", output)
+            self.assertIn("中止时仍在运行", output)
+            self.assertNotIn("Fixture", output)
+            self.assertNotIn("Bearer abc", output)
+        self.assertEqual(alwayson._redact_preserve_format("I expect a response"), "I expect a response")
+
+    def test_interactive_prompt_requires_async_work_verification_and_scoped_dispatch(self):
+        self.chat(plan("收到"))
+        prompt = self.events[0][2]
+        for part in ("45 秒", "首跳", "self_task", "1200s", "任务号", "选a", "保护前提", "排除正在测试的目标 ID",
+                     "先查再答", "【摘要已截断】", "先读原文"):
+            self.assertIn(part, prompt)
+        rules = (Path(alwayson.__file__).parent / "instructions.md").read_text(encoding="utf-8")
+        for part in ("45 秒", "首跳", "1200s", "【摘要已截断】", "先查再答"):
+            self.assertIn(part, rules)

@@ -1,16 +1,18 @@
 """Exercise the real zero-token patrol with isolated gateway logs and Router state."""
-from contextlib import closing, redirect_stderr, redirect_stdout
-from datetime import datetime, timezone
 import io
 import json
 import os
-from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing, redirect_stderr, redirect_stdout
+from datetime import datetime, timezone
+from pathlib import Path
 from unittest.mock import patch
 
+import alwayson
 import patrol
+import session_history
 
 
 class ProactivePatrolTests(unittest.TestCase):
@@ -53,7 +55,9 @@ class ProactivePatrolTests(unittest.TestCase):
             self.replace(name, None)
         self.replace("_check_mem_sync", {"state": "synced"})
         self.replace("_check_gpu_idle", ([], []))
-        self.replace("collect_usage", {"consecutive_failures": []})
+        self.replace("collect_usage", {
+            "consecutive_failures": [], "claude_cost_usd": 0.0, "gemini_runs": 0, "markdown": "无用量",
+        })
         self.disks = self.replace("_check_disks", [])
         self.push = self.replace("_push_via_alwayson", "sent")
         self.model = self.replace("_call_agy", None)
@@ -85,6 +89,176 @@ class ProactivePatrolTests(unittest.TestCase):
 
     def rows(self):
         return [json.loads(line) for line in self.failures.read_text(encoding="utf-8").splitlines()]
+
+    def test_only_actionable_unread_evolution_alerts_reach_patrol_and_briefing(self):
+        emit = patrol.evolve_client.emit_alert
+        emit(self.home, "info", "evolve_done", "常规发版", "观测通过")
+        emit(self.home, "warning", "wechat_window", "窗口过期", "不再推送")
+        emit(self.home, "critical", "old", "已确认", "旧告警")
+        patrol.evolve_client.ack_alerts_by_kind(self.home, "old")
+        clean = self.report()
+        self.assertEqual(clean["tier"], "clean")
+        self.assertEqual(clean["checks"]["unread_evolve_alerts"], 0)
+        self.assertEqual(clean["checks"]["decision_issues"], [])
+        self.assertEqual(clean["checks"]["evolve_alerts_detail"], [])
+        self.push.assert_not_called()
+        self.model.assert_not_called()
+
+        for level in ("warning", "critical", "error"):
+            emit(self.home, level, "rollback", f"{level}回滚", f"{level}原因")
+        checks = patrol._run_zero_token_checks(self.cfg)
+        self.assertEqual(checks["unread_evolve_alerts"], 3)
+        details = checks["evolve_alerts_detail"]
+        self.assertEqual({item["level"] for item in details}, {"critical", "warning", "error"})
+        self.assertEqual(self.report(dry=True)["evolve_alerts_detail"], details)
+        self.assertEqual(self.report()["tier"], "decision")
+        patrol_prompt = self.model.call_args.args[3]
+        with patch.object(session_history, "recent_wechat", return_value=[]), \
+                patch("alwayson.list_pending_reviews", return_value=[]), redirect_stdout(io.StringIO()):
+            self.assertEqual(patrol.run_briefing(self.cfg, dry=True, slot="23:00"), 0)
+        self.assertEqual(self.model.call_args.args[1], "xiaor-briefing")
+        briefing_prompt = self.model.call_args.args[3]
+        for prompt in (patrol_prompt, briefing_prompt):
+            self.assertIn('"evolve_alerts_detail":', prompt)
+            for item in details:
+                self.assertIn(item["id"], prompt)
+        for item in details:
+            for text in ("\n".join(checks["decision_issues"]), patrol_prompt, briefing_prompt,
+                         self.push.call_args.args[1]):
+                for value in (item["ts"], item["level"], item["title"], item["body"]):
+                    self.assertIn(value, text)
+                self.assertNotIn("常规发版", text)
+                self.assertNotIn("窗口过期", text)
+
+    def test_evolution_snapshot_counts_all_but_bounds_and_redacts_prompt_data(self):
+        for n in range(23):
+            patrol.evolve_client.emit_alert(
+                self.home, "warning", "rollback", f"回滚 {n}", "原因 token=secret-fixture"
+            )
+        checks = patrol._run_zero_token_checks(self.cfg)
+        self.assertEqual(checks["unread_evolve_alerts"], 23)
+        self.assertEqual(len(checks["evolve_alerts_detail"]), 20)
+        self.assertEqual(checks["evolve_alerts_detail"][0]["title"], "回滚 22")
+        self.assertIn("另有 3 条", checks["decision_issues"][-1])
+        prompt = patrol._checks_for_model(checks)
+        self.assertNotIn("secret-fixture", prompt)
+        self.assertNotIn("secret-fixture", "\n".join(checks["decision_issues"]))
+        self.assertEqual(prompt.count("回滚 22"), 1)
+
+    def test_briefing_reads_only_configured_owner_and_redacts_before_history_budget(self):
+        # The URL's '@' falls beyond the 6000-character cutoff. Cutting it first loses
+        # the clue that the preceding text is a credential.
+        prefix = "当前配置 " + "进" * 5960
+        content = prefix + " https://fixture:WXBoundary" + "x" * 80 + "@example.invalid"
+        self.deliver(content, direction="inbound")
+        self.deliver("其他账号的对话", direction="inbound", account_id="other")
+        fallback = {"paths": {"weclaw_dir": str(self.home / "another-gateway")}}
+        with patch.object(patrol.xc, "load_config", return_value=fallback), \
+                patch.object(alwayson, "list_pending_reviews", return_value=[]):
+            self.assertEqual(session_history.recent_wechat(), [])
+            source, = session_history.recent_wechat(cfg=self.cfg)
+            self.assertEqual(source["content"], content)
+            chat = patrol._collect_briefing_snapshot(self.cfg, "23:00")["recent_wechat"]
+        self.assertIn("用户：当前配置", chat)
+        self.assertIn("已脱敏", chat)
+        self.assertNotIn("WXBoundary", chat)
+        self.assertNotIn("其他账号", chat)
+
+    def test_alerts_redact_before_both_storage_and_patrol_limits(self):
+        def sample(size):
+            return ("文" * (size - 34)) + " https://fixture:URLBoundary" + "x" * 80 + "@example.invalid"
+
+        alert = patrol.evolve_client.emit_alert(self.home, "warning", "rollback", sample(160), sample(1000))
+        self.assertNotIn("URLBoundary", alert["title"] + alert["body"])
+        # The release supervisor also writes directly to this log. Its rows may be unredacted.
+        path = self.home / "router/evolve/alerts.jsonl"
+        with path.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps({**alert, "id": "legacy", "title": sample(160), "body": sample(240)}) + "\n")
+        checks = patrol._run_zero_token_checks(self.cfg)
+        first = checks["evolve_alerts_detail"][0]
+        self.assertEqual(first["id"], "legacy")
+        for key, limit in (("title", 160), ("body", 240)):
+            self.assertIn("已脱敏", first[key])
+            self.assertLessEqual(len(first[key]), limit)
+        self.assertNotIn("URLBoundary", json.dumps(checks))
+        self.assertNotIn("URLBoundary", patrol._checks_for_model(checks))
+
+    def test_briefing_and_alert_prompts_sanitize_untrusted_source_rows(self):
+        pem = "RSA PRIVATE KEY"
+        samples = [
+            "sshpass -p ShellFixture ssh example.invalid",
+            "Bearer BearerFixture", '{"api_key":"JsonFixture"}',
+            "Bearer abc", json.dumps({"access_token": 'quoted"Fixture text'}),
+            "curl -u user:CurlFixture https://example.invalid",
+            "ssh://user:UrlFixture@example.invalid",
+            f"-----BEGIN {pem}-----\nPemFixture\n-----END {pem}-----",
+        ]
+        rows = [{"role": "user", "content": text} for text in samples]
+        alerts = [{"id": f"a-{n}", "ts": self.stamp(0), "level": "error", "kind": "rollback",
+                   "title": text, "body": text} for n, text in enumerate(samples)]
+        with patch.object(session_history, "recent_wechat", return_value=rows), \
+                patch.object(patrol.evolve_client, "unread_alerts", return_value=alerts), \
+                patch.object(alwayson, "list_pending_reviews", return_value=[]):
+            snap = patrol._collect_briefing_snapshot(self.cfg, "23:00")
+        checks = snap["checks"]
+        self.assertEqual(len(checks["evolve_alerts_detail"]), len(rows))
+        self.assertEqual(snap["recent_wechat"].count("用户："), len(rows))
+        for text in (snap["recent_wechat"], json.dumps(checks), patrol._checks_for_model(checks)):
+            self.assertNotIn("Fixture", text)
+            self.assertNotIn("Bearer abc", text)
+
+    def test_repeated_proactive_alert_never_reintroduces_password_in_diagnostics(self):
+        for age in (20, 10):
+            self.deliver("主机离线 sshpass -p FixtureArgument ssh example.invalid", age)
+        result = self.report()
+        self.assertIn("重复推送", result["summary"])
+        self.assertNotIn("fixtureargument", json.dumps(result).lower())
+        self.assertNotIn("fixtureargument", self.failures.read_text().lower())
+
+    def test_briefing_cross_checks_dated_boards_and_chat_without_echoing_stale_requests(self):
+        board = self.home / "board"
+        board.mkdir()
+        worker = self.home / "workers" / "paper"
+        worker.mkdir(parents=True)
+        (worker / "worker.env").touch()
+        persona = self.home / "persona.md"
+        persona.write_text("称呼对方为“老大”")
+        self.cfg["identity"]["persona_path"] = str(persona)
+        for index, (name, body) in enumerate((
+            ("LIVE-STATE.md", "服务在线"), ("SUMMARY.md", "纸稿排队中"),
+            ("OPEN-DECISIONS.md", "是否提交纸稿"), ("paper.md", "旧" * 1100 + "队列末尾"),
+        )):
+            path = board / name
+            path.write_text(body)
+            ts = self.now - 3600 + index * 60
+            os.utime(path, (ts, ts))
+        history = [
+            {"role": "user", "content": "提交纸稿先不动", "_ts": self.stamp(600)},
+            {"role": "assistant", "_proactive": True, "content": "实测已完成排版", "_ts": self.stamp(300)},
+            {"role": "assistant", "content": "已选 A，但派工异常", "_ts": self.stamp(120)},
+        ]
+        with patch.object(session_history, "recent_wechat", return_value=history) as recent, \
+                patch("alwayson.list_pending_reviews", return_value=[{"id": "A", "title": "再确认纸稿"}]), \
+                redirect_stdout(io.StringIO()) as preview:
+            self.assertEqual(patrol.run_briefing(self.cfg, dry=True, as_json=True, slot="23:00"), 0)
+        recent.assert_called_once_with(max_items=24, max_chars=6000, cfg=self.cfg,
+                                       redact=alwayson._redact_preserve_format)
+        prompt = self.model.call_args.args[3]
+        for minute in range(4):
+            self.assertIn(f"看板更新于 2026-12-20 11:0{minute}", prompt)
+        for item in ("SUMMARY.md", "纸稿排队中", "OPEN-DECISIONS.md", "是否提交纸稿", "队列末尾",
+                     "11:50] 用户：提交纸稿先不动", "11:55] 小r主动汇报：实测已完成排版",
+                     "11:58] 小r：已选 A，但派工异常", "以最新对话汇报为准", "不用管", "严禁再列入待拍板",
+                     "已拍板但因异常未派出", "如实提醒跟进"):
+            self.assertIn(item, prompt)
+        # The offline fallback cannot safely turn old requests into fresh decision reminders.
+        result = json.loads(preview.getvalue())
+        self.assertFalse(result["used_llm"])
+        self.assertTrue(result["wechat_text"].startswith("老大，"))
+        for text in (result["wechat_text"], result["summary_md_preview"]):
+            self.assertNotIn("是否提交纸稿", text)
+            self.assertNotIn("再确认纸稿", text)
+        self.push.assert_not_called()
 
     def test_static_value_across_midnight_and_busy_chat_logged_only_once(self):
         self.deliver("⚠️ 12:00 云甲 余额不足：３.５０ 元！", 86400)

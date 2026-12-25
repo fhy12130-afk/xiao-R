@@ -1,34 +1,34 @@
 #!/usr/bin/env python3
-from datetime import datetime, timedelta
-import xiaor_config as xc
-from pathlib import Path
-from decision_review import verify_choice
-import casebook
-import alwayson
-import evolve_client
 import json
-import time
 import re
 import subprocess
+import time
 import urllib.error
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import alwayson
+import casebook
+import evolve_client
+import xiaor_config as xc
+from decision_review import verify_choice
+from mobile import brief, clip, decision_text, remember_view
 from router_core import (
     CFG,
     CORE,
     ROOT,
     STATE,
+    _pid_is_alive,
     db,
-    lock,
-    setting,
-    save,
-    workers,
-    systems,
-    record_event,
     dispatch,
+    lock,
     read_json,
+    record_event,
+    save,
+    setting,
+    systems,
+    workers,
 )
-
-
-from mobile import brief, clip, decision_text, remember_view
 
 
 def collect(c):
@@ -186,7 +186,7 @@ def _redact_cli_auth_flags(s: str, placeholder: str = "[REDACTED]") -> str:
                     expect_val = True
                 elif tok.startswith(("--user=", "--proxy-user=")):
                     spans.append((tok_start + tok.index("=") + 1, tok_end))
-                elif (tok.startswith("-u") or tok.startswith("-U")) and len(tok) > 2:
+                elif tok.startswith(("-u", "-U")) and len(tok) > 2:
                     spans.append((tok_start + (3 if tok[2] == "=" else 2), tok_end))
                 elif tok.startswith("-") and not tok.startswith("--") and len(tok) > 2:
                     for idx_f, fc in enumerate(tok[1:], 1):
@@ -346,28 +346,11 @@ def _extract_result_event(item):
     return False, True, ""
 
 
-def _pid_is_alive(pid_str: str) -> bool:
-    if not pid_str or not pid_str.isdigit():
-        return False
-    pid = int(pid_str)
-    if pid <= 0:
-        return False
-    if Path("/proc").exists():
-        return Path("/proc", pid_str).exists()
-    try:
-        os.kill(pid, 0)
-        return True
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-
-
 def _unit_is_live(jid: str) -> bool:
     try:
         r = subprocess.run(
             ["systemctl", "--user", "show", "--property=LoadState,ActiveState,Job",
-             f"agentctl-job-{jid}.service"], capture_output=True, text=True, timeout=5
+             f"agentctl-job-{jid}.service"], capture_output=True, text=True, timeout=5, check=False
         )
         if r.returncode != 0:
             return True  # unreachable manager -> stay conservative
@@ -375,7 +358,7 @@ def _unit_is_live(jid: str) -> bool:
         active = props.get("ActiveState", "")
         job = props.get("Job", "")
         return bool(job and job != "0") or active in ("activating", "active", "reloading", "deactivating")
-    except Exception:
+    except (OSError, ValueError, subprocess.SubprocessError):
         return True
 
 
@@ -397,9 +380,8 @@ def _resolve_job_terminal_outcome(d: Path):
         pgid = pgid_file.read_text(encoding="utf-8", errors="replace").strip() if pgid_file.exists() else ""
         if _pid_is_alive(pid) or _pid_is_alive(pgid):
             return None
-        if (d / "unit").exists():
-            if (d / "launch-unknown").exists() or _unit_is_live(d.name):
-                return None
+        if (d / "unit").exists() and ((d / "launch-unknown").exists() or _unit_is_live(d.name)):
+            return None
         return "已中断"
     return None
 
@@ -467,7 +449,7 @@ def _complete_one_job(c, r, outcome: str):
                         elif final_state in ("ok", "error"):
                             final_state = "none"
                             summary = ""
-        except Exception:
+        except (OSError, ValueError, RecursionError, TypeError, OverflowError):
             final_state = "unconfirmed"
             summary = ""
             last_codex_msg = ""
@@ -504,7 +486,7 @@ def completions(c):
         d = ROOT / "jobs" / r["id"]
         try:
             outcome = _resolve_job_terminal_outcome(d)
-        except Exception:
+        except (OSError, ValueError, OverflowError):
             # Terminal status not confirmed (e.g. transient PID/stat read error); retry on next tick.
             continue
         if outcome is None:
@@ -514,7 +496,7 @@ def completions(c):
         except ValueError:
             c.rollback()
             raise
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - isolate failed jobs from their siblings
             # Confirmed-terminated job hit unexpected parse/write error: degrade safely without blocking siblings.
             c.rollback()
             body = _sanitize_utf8(
@@ -625,7 +607,7 @@ def deliver(c):
             c.execute("update events set attempt=? where id=?", (int(time.time()), r["id"]))
         try:
             data = brief(c, r)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - retry just this event on the next tick
             brief_failed = True
             print("brief", r["id"], type(e).__name__, flush=True)
             continue
@@ -656,7 +638,7 @@ def send_current(c, prepared):
     for event, data, ids in prepared:
         if not c.execute("select 1 from events where id=? and status='open'",(event,)).fetchone():
             continue
-        def ready(choice):
+        def ready(choice, event=event):
             delay = c.execute("""select until_at from case_receipts where event=? and choice in (0,?)
                 and action='later' order by id desc limit 1""",(event,choice)).fetchone()
             return not delay or delay[0]<=stamp
@@ -728,7 +710,7 @@ def send_verified(c, entries, message, shown, now):
                            {"to": owner["User"], "text": message}, timeout=18)
     except urllib.error.HTTPError as err:
         detail = alwayson._read_http_error_detail(err)
-        codes = re.findall(r"(?:errcode|code|ret)[^a-zA-Z0-9-]{1,8}(-?\d+)",detail,re.I)
+        codes = re.findall(r"(?:errcode|code|ret)[^a-zA-Z0-9-]{1,8}(-?\d+)",detail,re.IGNORECASE)
         hints = [word for word in ("expired", "quota", "limit", "context_token", "too long", "rate",
                                   "过期", "条数", "频率", "限额", "长度") if word in detail.lower()]
         print("wechat delivery failed",err.code,"gateway codes",codes,"hints",hints,flush=True)
@@ -841,7 +823,7 @@ def run_watch(c):
         try:
             if step(*args) is False:
                 failures.append(name)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - one failure must not prevent independent watch steps
             failures.append(name)
             print(name, type(e).__name__, str(e)[:110], flush=True)
     if failures:
@@ -849,7 +831,7 @@ def run_watch(c):
         return
     try:
         evolve_client.write_heartbeat(STATE, source="watch", release_dir=CORE)
-    except Exception as e:
+    except (OSError, ValueError, RuntimeError) as e:
         print("heartbeat", type(e).__name__, str(e)[:110], flush=True)
 
 

@@ -1,7 +1,7 @@
 {
   "stage": "P1",
   "publish_window": {"start": "04:00", "end": "10:00", "timezone": "Asia/Shanghai"},
-  "quotas": {"max_proposals_per_night": 3, "max_releases_per_night": 1, "keep_releases": 10},
+  "quotas": {"max_proposals_per_night": 0, "max_releases_per_night": 0, "keep_releases": 10},
   "observe": {
     "duration_minutes": 30,
     "interval_seconds": 60,

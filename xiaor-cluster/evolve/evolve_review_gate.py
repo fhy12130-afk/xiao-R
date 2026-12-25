@@ -15,7 +15,6 @@ import fcntl
 import hashlib
 import json
 import os
-from pathlib import Path, PurePosixPath
 import re
 import shlex
 import shutil
@@ -27,6 +26,7 @@ import sys
 import tempfile
 import urllib.error
 import urllib.request
+from pathlib import Path, PurePosixPath
 
 if __package__:
     from . import release_mgr
@@ -151,12 +151,12 @@ def _unquote_git_path(text):
         try:
             raw = ast.literal_eval(text)
             if not isinstance(raw, str):
-                raise ValueError
+                raise TypeError
             # Git's core.quotePath represents non-ASCII UTF-8 bytes in octal.
             if re.search(r"\\[0-7]{3}", text):
                 raw = raw.encode("latin-1").decode("utf-8")
             return raw
-        except (SyntaxError, ValueError):
+        except (SyntaxError, TypeError, ValueError):
             raise StaticBlock("unrecognized git path quoting") from None
     return text
 
@@ -268,7 +268,7 @@ def _inspect_candidate_file(file, name):
             compile(content, name, "exec", dont_inherit=True)
         elif syntax == "shell":
             result = subprocess.run(["/bin/bash", "--noprofile", "--norc", "-n"], input=content,
-                                    capture_output=True, env={"PATH": os.defpath}, timeout=20)
+                                    capture_output=True, env={"PATH": os.defpath}, timeout=20, check=False)
             if result.returncode:
                 raise StaticBlock(f"invalid shell syntax in {name}")
         else:
@@ -331,10 +331,12 @@ def _compare_index(index, directory, deployed):
                 raise StaticBlock("unsupported git index entry")
             expected[raw_name.decode()] = (mode == "100755", oid)
     parents = {str(parent) for name in expected for parent in PurePosixPath(name).parents}
+    ignore = release_mgr.tree_ignore(directory)
     for root, dirs, files in os.walk(directory, onerror=_walk_error):
         if deployed:
-            dirs[:] = [name for name in dirs if not release_mgr._ignored(name)]
-            files = [name for name in files if not release_mgr._ignored(name)]
+            excluded = ignore(root, dirs + files)
+            dirs[:] = [name for name in dirs if name not in excluded]
+            files = [name for name in files if name not in excluded]
         for name in dirs:
             child = Path(root) / name
             if child.is_symlink() or child.relative_to(directory).as_posix() not in parents:
@@ -370,7 +372,7 @@ def _verify_patch_tree(home, target, patch):
         env = {"HOME": tmp, "PATH": os.defpath, "GIT_CONFIG_NOSYSTEM": "1"}
         def git(*args, data=None):
             result = subprocess.run(["git", "-c", "core.hooksPath=/dev/null", *args], cwd=tmp,
-                                    input=data, capture_output=True, timeout=120, env=env)
+                                    input=data, capture_output=True, timeout=120, env=env, check=False)
             if result.returncode:
                 raise StaticBlock("cannot verify patch against the installed baseline")
             return result.stdout
@@ -431,7 +433,7 @@ def _markdown_facts(document):
     """Extract operating instructions and shell invocations, independent of front matter."""
     facts = []
     fence = None
-    for raw in re.sub(r"<!--.*?(?:-->|$)", "", document, flags=re.S).splitlines():
+    for raw in re.sub(r"<!--.*?(?:-->|$)", "", document, flags=re.DOTALL).splitlines():
         line = raw.strip()
         if line.startswith(("```", "~~~")):
             fence = line[3:].strip().lower() if fence is None else None
@@ -610,13 +612,13 @@ def _agy_review(prompt, primary):
                "evolve-primary" if primary else "evolve-blind", "--tier", "deep",
                "--cwd", tmp, "--schema", str(schema), "--timeout", "600"]
         p = subprocess.run(cmd, input=prompt, capture_output=True, text=True,
-                           cwd=tmp, timeout=660)
+                           cwd=tmp, timeout=660, check=False)
         # The bundled agy-task always sets --mode plan --sandbox unless given
         # --exec-settings. It predates the explicit --readonly spelling.
         if p.returncode == 2 and "unrecognized arguments: --readonly" in p.stderr:
             cmd.remove("--readonly")
             p = subprocess.run(cmd, input=prompt, capture_output=True, text=True,
-                               cwd=tmp, timeout=660)
+                               cwd=tmp, timeout=660, check=False)
         p.check_returncode()
         envelope = json.loads(p.stdout.strip().splitlines()[-1])
         if envelope.get("ok") is not True or envelope.get("model", model) != model:

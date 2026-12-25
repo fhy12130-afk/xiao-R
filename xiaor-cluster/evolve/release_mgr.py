@@ -1,26 +1,26 @@
 """Local release store. All mutations serialize on a stable flock, outside releases."""
 import argparse
 import contextlib
-from datetime import datetime, time as daytime, timezone
 import fcntl
 import fnmatch
 import hashlib
 import json
 import math
 import os
-from pathlib import Path
 import re
 import secrets
+import shutil
 import signal
 import stat
-import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from datetime import datetime, timezone
+from datetime import time as daytime
+from pathlib import Path
 from zoneinfo import ZoneInfo
-
 
 DEFAULT_POLICY = Path(__file__).with_name("policy.default.json")
 FLAGS = {"frozen": False, "frozen_at": "", "frozen_reason": "",
@@ -131,11 +131,25 @@ def validate_sha(sha):
     return sha
 
 
-def load_policy(home):
+def load_policy(home, *, strict_quotas=False):
+    """Keep the observer and rollback independent of the publication quotas."""
     path = _home(home) / "router/protected/policy.json"
     for candidate in (path, path.with_name("policy.default.json"), DEFAULT_POLICY):
         try:
             policy = json.loads(candidate.read_text(encoding="utf-8"))
+            quotas = policy.setdefault("quotas", {})
+            if not isinstance(quotas, dict):
+                if strict_quotas:
+                    raise ValueError("quotas must be an object")
+                quotas = policy["quotas"] = {}
+            for name in ("max_proposals_per_night", "max_releases_per_night"):
+                value = quotas.get(name)
+                if isinstance(value, float) and value.is_integer():
+                    value = int(value)
+                if value is not None and type(value) is not int and strict_quotas:
+                    raise ValueError(f"{name} must be an integer or null")
+                quotas[name] = value if type(value) is int else 0
+            quotas.setdefault("keep_releases", 10)
             review = policy.setdefault("review", {})
             review.setdefault("max_review_rounds", 3)
             review.setdefault("skill_codex_review", True)
@@ -205,10 +219,10 @@ def _event(name, **data):
 
 
 def _alert(level, kind, title, body):
-    if level not in {"critical", "warning", "info"} or kind not in ALERT_KINDS:
+    if level not in {"critical", "warning", "error", "info"} or kind not in ALERT_KINDS:
         raise ValueError("invalid alert level or kind")
-    return dict(id=_record_id("alrt"), ts=_stamp(), level=level, kind=kind, title=title,
-                body=body, acked=False, acked_at="")
+    return {"id": _record_id("alrt"), "ts": _stamp(), "level": level, "kind": kind, "title": title,
+            "body": body, "acked": False, "acked_at": ""}
 
 
 def _release(router, sha):
@@ -354,6 +368,11 @@ def count_releases_today(home):
         return count
 
 
+def release_quota_reached(home, policy):
+    limit = policy["quotas"].get("max_releases_per_night") or 0
+    return limit > 0 and count_releases_today(home) >= limit
+
+
 COMPANION_TEST_RE = re.compile(r"^tests/(?:__init__|test_[A-Za-z0-9_]+)\.py\Z")
 
 
@@ -382,9 +401,7 @@ def check_stage_allows_modules(policy, modules):
         has_non_test = True
         if "*" not in allowed and module not in allowed:
             return False
-    if "*" not in allowed and not has_non_test:
-        return False
-    return True
+    return "*" in allowed or has_non_test
 
 
 def get_flags(home):
@@ -410,10 +427,11 @@ def get_observe(home):
 
 
 def _require_observation(obs, expected_sha, expected_started_at):
-    if expected_sha is not None or expected_started_at is not None:
-        if (not obs["active"] or (expected_sha is not None and obs["sha"] != expected_sha) or
-                (expected_started_at is not None and obs["started_at"] != expected_started_at)):
-            raise ValueError("observation changed")
+    if expected_sha is None and expected_started_at is None:
+        return
+    if (not obs["active"] or (expected_sha is not None and obs["sha"] != expected_sha) or
+            (expected_started_at is not None and obs["started_at"] != expected_started_at)):
+        raise ValueError("observation changed")
 
 
 def update_observe(home, updates, *, expected_sha=None, expected_started_at=None):
@@ -484,8 +502,21 @@ def get_status(home):
                 "circuit_breaker": _json(router / "evolve/circuit_breaker.json", {"modules": {}})}
 
 
-def _ignored(name):
-    return name in {"state", ".git", "__pycache__", ".release_meta.json"} or fnmatch.fnmatchcase(name, "*.bak-*")
+def _ignored(name, *, at_root=True):
+    return ((at_root and name == "worktrees")
+            or name in {"state", ".git", "__pycache__", ".ruff_cache", ".pytest_cache", ".mypy_cache", ".release_meta.json"}
+            or fnmatch.fnmatchcase(name, "*.bak-*"))
+
+
+def tree_ignore(root):
+    """Share copytree's exclusion rules across snapshots, staging and review."""
+    root = Path(root)
+
+    def ignore(directory, names):
+        at_root = Path(directory) == root
+        return {name for name in names if _ignored(name, at_root=at_root)}
+
+    return ignore
 
 
 def _file_digest(path):
@@ -503,7 +534,7 @@ def _tree_entries(directory):
     entries = {}
     def visit(parent):
         for path in parent.iterdir():
-            if _ignored(path.name):
+            if _ignored(path.name, at_root=parent == root):
                 continue
             name = path.relative_to(root).as_posix()
             mode = path.lstat().st_mode
@@ -588,9 +619,7 @@ def _snapshot(router, source, sha, proposal_id, modules, verify=None):
         raise ValueError("release identifier already exists")
     temp = Path(tempfile.mkdtemp(prefix=".release-", dir=final.parent))
     try:
-        def ignore(directory, names):
-            return {name for name in names if _ignored(name)}
-
+        ignore = tree_ignore(source)
         # copytree would also copy the source root's permissions/ACL onto temp.
         # Keep the mkdtemp root private until every reviewed file is sealed.
         for entry in source.iterdir():
@@ -602,12 +631,11 @@ def _snapshot(router, source, sha, proposal_id, modules, verify=None):
             else:
                 shutil.copy2(entry, copied, follow_symlinks=False)
         for path in temp.rglob("*"):
-            if path.is_symlink():
-                if os.path.isabs(os.readlink(path)) or not path.resolve(strict=True).is_relative_to(temp):
-                    raise ValueError(f"unsafe release symlink: {path.relative_to(temp)}")
+            if path.is_symlink() and (os.path.isabs(os.readlink(path)) or not path.resolve(strict=True).is_relative_to(temp)):
+                raise ValueError(f"unsafe release symlink: {path.relative_to(temp)}")
         atomic_symlink("../../state", temp / "state")
-        meta = dict(sha=sha, ts=_stamp(), proposal_id=proposal_id, modules=modules,
-                    deploy_epoch=0, reviewed_engines=[], tested_on="")
+        meta = {"sha": sha, "ts": _stamp(), "proposal_id": proposal_id, "modules": modules,
+                "deploy_epoch": 0, "reviewed_engines": [], "tested_on": ""}
         if verify:
             meta.update(verify(temp))
         atomic_write_json(temp / ".release_meta.json", meta)
@@ -637,7 +665,7 @@ def _git(repo, *args, env=None, check=True, cwd=None):
     return subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false",
                            "--git-dir", str(repo / ".git"), "--work-tree", str(cwd or repo), *args],
                           cwd=cwd or repo, env={**os.environ, **identity, **(env or {})},
-                          text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=check)
+                          text=True, capture_output=True, check=check)
 
 
 def _finish_git(repo, update):
@@ -663,7 +691,8 @@ def _prepare_commit(router, release, proposal_id, *, baseline=False):
     with tempfile.TemporaryDirectory(prefix="evolve-index-") as tmp:
         env = {"GIT_INDEX_FILE": str(Path(tmp) / "index")}
         old = _git(repo, "rev-parse", "--verify", "HEAD", check=False).stdout.strip()
-        excludes = [":(exclude)state", ":(exclude).release_meta.json", ":(exclude)worktrees"]
+        excludes = [":(exclude)state", ":(exclude).release_meta.json", ":(exclude).ruff_cache",
+                    ":(exclude).pytest_cache", ":(exclude).mypy_cache", ":(top,exclude)worktrees"]
         # A new index ensures legacy tracked state and other excluded files do
         # not leak into future worktrees. Mirror exactly what was deployed.
         _git(repo, "add", "-f", "-A", "--", ".", *excludes, cwd=release, env=env)
@@ -702,7 +731,7 @@ def _ensure_repo(router, source):
         else:
             args = ["init", str(temp)]
         subprocess.run(["git", "-c", "core.hooksPath=/dev/null", *args],
-                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+                       capture_output=True, check=True)
         (temp / "worktrees").mkdir(exist_ok=True)
         os.replace(temp, repo)
         _sync_directory(router)
@@ -839,7 +868,7 @@ def init_layout(home, source_dir=None, sha=None, backup_suffix=".bak-20261211-ev
                 shutil.copystat(legacy_state, state)
         if sha is None:
             head = subprocess.run(["git", "-C", str(src), "rev-parse", "--short=12", "HEAD"],
-                                  capture_output=True, text=True) if (src / ".git").exists() else None
+                                  capture_output=True, text=True, check=False) if (src / ".git").exists() else None
             sha = head.stdout.strip() if head and head.returncode == 0 else _record_id("baseline")
         _ensure_repo(router, core if legacy and (core / ".git").exists() else src)
         release = _snapshot(router, src, sha, "", [])
@@ -921,7 +950,7 @@ def deploy(home, source_dir, sha, proposal_id="", modules=None, observe_minutes=
     modules = _modules(modules)
     router = _home(home) / "router"
     with layout_lock(home):
-        policy = load_policy(home)
+        policy = load_policy(home, strict_quotas=True)
         current, lkg = (_selected(router, name) for name in ("current", "lkg"))
         if os.path.lexists(_evolve(home) / "rollback_in_progress"):
             raise ValueError("rollback in progress")
@@ -933,7 +962,7 @@ def deploy(home, source_dir, sha, proposal_id="", modules=None, observe_minutes=
                 raise ValueError("release or module is frozen")
             if not allow_outside_window and not in_publish_window(policy):
                 raise ValueError("outside publish window")
-            if count_releases_today(home) >= policy["quotas"]["max_releases_per_night"]:
+            if release_quota_reached(home, policy):
                 raise ValueError("daily release quota reached")
         minutes = policy["observe"]["duration_minutes"] if observe_minutes is None else observe_minutes
         if type(minutes) not in (int, float) or not math.isfinite(minutes) or minutes < 0:
@@ -968,10 +997,10 @@ def deploy(home, source_dir, sha, proposal_id="", modules=None, observe_minutes=
             decision = {}
             if review_decision_path or not allow_unreviewed:
                 decision = verify_review_decision(home, review_decision_path, digest, proposal_id=proposal_id)
-            return dict(tree_sha256=digest, deploy_epoch=epoch, actual_changed_paths=changed,
-                        modules=changed if decision or not modules else modules,
-                        reviewed_engines=decision.get("reviewed_engines", []),
-                        tested_on=decision.get("tested_on", ""), review_id=decision.get("id", ""))
+            return {"tree_sha256": digest, "deploy_epoch": epoch, "actual_changed_paths": changed,
+                    "modules": changed if decision or not modules else modules,
+                    "reviewed_engines": decision.get("reviewed_engines", []),
+                    "tested_on": decision.get("tested_on", ""), "review_id": decision.get("id", "")}
 
         staged = _snapshot(router, source_dir, sha, proposal_id, modules, verify)
         meta = _json(staged / ".release_meta.json")

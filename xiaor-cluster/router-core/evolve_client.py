@@ -1,23 +1,23 @@
 """Owner controls and file-based handoff to the evolution supervisor."""
 from __future__ import annotations
 
-from contextlib import contextmanager
-from datetime import datetime, timezone
 import fcntl
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import subprocess
 import sys
 import tempfile
 import time
 import uuid
+from collections import deque
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import xiaor_config as xc
-
 
 DEFAULT_FLAGS = {
     "frozen": False, "frozen_at": "", "frozen_reason": "",
@@ -155,9 +155,9 @@ def sensing_allowed(home):
 
 def _read_flags_unlocked(home):
     values = _json(_data(home, "evolve", "flags.json"), {})
-    if not isinstance(values, dict):
-        raise ValueError("flags.json 需为对象")
-    return {**DEFAULT_FLAGS, **values}
+    if isinstance(values, dict):
+        return {**DEFAULT_FLAGS, **values}
+    raise ValueError("flags.json 需为对象")
 
 
 def update_flag(home, key, val, reason=""):
@@ -231,7 +231,8 @@ def _new_id(directory, title, now):
     slug = re.sub(r"[^a-z0-9_-]+", "-", title.lower()).strip("-_")[:40]
     if not slug:
         slug = hashlib.sha256(title.encode()).hexdigest()[:10]
-    base = f"{now:%Y%m%d-%H%M%S}-{slug}"
+    # The runner sorts filenames. Keep same-second reviews ahead of later performance proposals.
+    base = f"{now:%Y%m%d-%H%M%S-%f}-{slug}"
     proposal_id = base
     suffix = 1
     while (directory / (proposal_id + ".md")).exists():
@@ -241,7 +242,9 @@ def _new_id(directory, title, now):
 
 
 def _policy(home):
-    return _json(Path(home) / "router/protected/policy.json", {})
+    protected = Path(home) / "router/protected"
+    policy = _json(protected / "policy.json", None)
+    return policy if policy is not None else _json(protected / "policy.default.json", {})
 
 
 def _normalize_module(home, module):
@@ -252,8 +255,7 @@ def _normalize_module(home, module):
     if not raw:
         return raw
     root_prefix = Path(home).resolve().as_posix().rstrip("/") + "/"
-    if raw.startswith(root_prefix):
-        raw = raw[len(root_prefix):]
+    raw = raw.removeprefix(root_prefix)
     for prefix in ("router/current/", "router/core/", "current/", "core/"):
         if raw.startswith(prefix):
             leaf = raw[len(prefix):]
@@ -288,7 +290,7 @@ def _proposal_text(value):
     lines = []
     for line in value.splitlines():
         label = line.strip().replace("**", "").replace("_", " ")
-        lines.append("> " + line if label == "---" or re.match(pattern, label, re.I) else line)
+        lines.append("> " + line if label == "---" or re.match(pattern, label, re.IGNORECASE) else line)
     return "\n".join(lines)
 
 
@@ -379,12 +381,15 @@ def _submit(home, title, source, expected, modules, acceptance, risk, plan_id=""
                 return {"ok": True, "id": item_id, "existing": True}
     if _read_flags_unlocked(home)["frozen"]:
         return {"ok": False, "error": "frozen：进化已冻结"}
-    # A retried or overlapping inspection shares the same two slots, even after archiving.
-    if source.startswith("dream-nightly/inspector/"):
-        prefix = source.rsplit("/", 1)[0] + "/"
-        if sum(str(origin).startswith(prefix) for origin in items.values()) >= 2:
-            return {"ok": False, "error": "quota：当晚对话复盘已投递两项"}
-    if len(items) >= int(policy.get("quotas", policy).get("max_proposals_per_night", 3)):
+    quotas = policy.get("quotas", policy)
+    if not isinstance(quotas, dict):
+        return {"ok": False, "error": "quotas 必须为对象"}
+    limit = quotas.get("max_proposals_per_night", 0)
+    if isinstance(limit, float) and limit.is_integer():
+        limit = int(limit)
+    if limit is not None and type(limit) is not int:
+        return {"ok": False, "error": "max_proposals_per_night 必须为整数或 null"}
+    if limit is not None and limit > 0 and len(items) >= limit:
         return {"ok": False, "error": "quota：当晚提案数已达上限"}
     item_id = _new_id(inbox, title, now)
     while item_id in items:
@@ -430,9 +435,11 @@ def write_skill_draft(home, name, content, trigger=""):
 
 
 def save_goal_plan(home, *, goal, candidates, recommended_arch, owner_actions, risks, effort_and_quota):
+    import alwayson
+
     sections = [(caption, _render(value)) for caption, value in (
         ("目标", goal), ("候选项目对比", candidates), ("推荐架构", recommended_arch),
-        ("需要主人做的事", owner_actions), ("风险", risks), ("工作量与额度", effort_and_quota))]
+        (f"需要{alwayson.owner_callname()}做的事", owner_actions), ("风险", risks), ("工作量与额度", effort_and_quota))]
     if not all(value for _, value in sections):
         return {"ok": False, "error": "目标方案六段均需填写"}
     title = " ".join(sections[0][1].split())
@@ -458,6 +465,8 @@ def save_goal_plan(home, *, goal, candidates, recommended_arch, owner_actions, r
 
 
 def approve_goal_plan(home, plan_id):
+    import alwayson
+
     if not isinstance(plan_id, str) or not re.fullmatch(r"[\w-]{1,120}", plan_id):
         return {"ok": False, "error": "无效方案 ID"}
     with _lock(home):
@@ -468,7 +477,7 @@ def approve_goal_plan(home, plan_id):
         body = plan.split("---\n", 2)[-1].strip()
         title = next((s[2:].strip() for s in body.splitlines() if s.startswith("# ")), plan_id)
         modules = _header(path).get("plan_modules")
-        return _submit(home, title, f"主人批准目标方案 {plan_id}", body,
+        return _submit(home, title, f"{alwayson.owner_callname()}批准目标方案 {plan_id}", body,
                        modules or ["待明确涉及模块"], f"按已批准方案验证目标：{title}", "high", plan_id)
 
 
@@ -488,9 +497,22 @@ def _header(path):
     return meta
 
 
-def unread_alert_count(home, *, exclude_kinds=()):
+def unread_alerts(home, *, exclude_kinds=(), levels=None, limit=20, truncate=True) -> list[dict]:
+    """Return the last matching alerts. Patrol needs whole fields to redact before clipping."""
     with _lock(home, shared=True):
-        return _unread_alert_count_unlocked(home, exclude_kinds=exclude_kinds)
+        alerts = _iter_unread_alerts(home, exclude_kinds, levels)
+        recent = deque(alerts, maxlen=None if limit is None else max(0, limit))
+    return [
+        {"id": row.get("id", ""), "ts": row.get("ts", ""), "level": row.get("level", ""),
+         "kind": row.get("kind", ""), "title": str(row.get("title") or "")[:160 if truncate else None],
+         "body": str(row.get("body") or "")[:240 if truncate else None]}
+        for row in recent
+    ]
+
+
+def unread_alert_count(home, *, exclude_kinds=(), levels=None):
+    with _lock(home, shared=True):
+        return _unread_alert_count_unlocked(home, exclude_kinds=exclude_kinds, levels=levels)
 
 
 def _is_unread_alert(row, excluded):
@@ -507,9 +529,19 @@ def _is_unread_alert(row, excluded):
     return True
 
 
-def _unread_alert_count_unlocked(home, *, exclude_kinds=()):
-    excluded = {str(k) for k in (exclude_kinds or ()) if isinstance(k, str)}
-    return sum(1 for row in _rows(_data(home, "evolve", "alerts.jsonl")) if _is_unread_alert(row, excluded))
+def _iter_unread_alerts(home, exclude_kinds, levels):
+    excluded = {exclude_kinds} if isinstance(exclude_kinds, str) else set(exclude_kinds or ())
+    if levels is not None:
+        levels = {levels} if isinstance(levels, str) else set(levels)
+    for row in _rows(_data(home, "evolve", "alerts.jsonl")):
+        if levels is not None and str(row.get("level", "")) not in levels:
+            continue
+        if _is_unread_alert(row, excluded):
+            yield row
+
+
+def _unread_alert_count_unlocked(home, *, exclude_kinds=(), levels=None):
+    return sum(1 for _ in _iter_unread_alerts(home, exclude_kinds, levels))
 
 
 def new_alert_id():
@@ -518,7 +550,9 @@ def new_alert_id():
 
 def emit_alert(home, level, kind, title, body, *, alert_id=None):
     """Append an alert to evolve/alerts.jsonl under the shared evolve lock, preserving existing raw bytes."""
-    if level not in ("critical", "warning", "info"):
+    from alwayson import _redact_preserve_format
+
+    if level not in ("critical", "warning", "error", "info"):
         raise ValueError(f"invalid alert level: {level}")
     kind_s = str(kind or "").strip()
     if not kind_s or not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", kind_s):
@@ -528,8 +562,8 @@ def emit_alert(home, level, kind, title, body, *, alert_id=None):
         "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "level": level,
         "kind": kind_s,
-        "title": str(title or "").strip()[:160],
-        "body": str(body or "").strip()[:1000],
+        "title": _redact_preserve_format(title).strip()[:160],
+        "body": _redact_preserve_format(body).strip()[:1000],
         "acked": False,
         "acked_at": "",
     }
@@ -707,6 +741,8 @@ def _format_morning_diff_unlocked(home):
 
 
 def _rollback(home, reason):
+    import alwayson
+
     base = Path(home).resolve()
     protected = base / "router/protected"
     script = protected / "rollback.sh"
@@ -717,9 +753,9 @@ def _rollback(home, reason):
         if not manager.is_file():
             return "未安装 rollback.sh 或 release_mgr.py，无法执行回滚。"
         argv = [sys.executable, str(manager), "rollback"]
-    reason = "主人手动 /rollback" + (" " + reason if reason else "")
+    reason = f"{alwayson.owner_callname()}手动 /rollback" + (" " + reason if reason else "")
     result = subprocess.run(argv + ["--reason", reason], cwd=base, env={**os.environ, "XIAOR_HOME": str(base)},
-                            capture_output=True, text=True, timeout=120)
+                            capture_output=True, text=True, timeout=120, check=False)
     output = (result.stdout if result.returncode == 0 else result.stderr or result.stdout).strip()
     # The supervisor also exits successfully for an in-flight or debounced rollback.
     if result.returncode == 0:

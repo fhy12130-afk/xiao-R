@@ -136,6 +136,85 @@ class ReleaseFixture(IsolatedHome):
 
 
 class TestReleaseManagement(ReleaseFixture):
+    def test_worktrees_excluded_from_new_release_and_tolerated_on_legacy_lkg(self):
+        self.init_baseline()
+        self.assertIs(release_mgr._ignored("worktrees"), True)
+        (self.candidate / "worktrees").mkdir()
+        self.deploy_drill()
+        release_mgr.promote(self.home)
+        lkg = (self.router / "lkg").resolve()
+        self.assertFalse((lkg / "worktrees").exists())
+        # Older installed releases can still contain this unindexed directory.
+        lkg.chmod(0o755)
+        (lkg / "worktrees").mkdir()
+        target = self.home / "reviewed"
+        target.mkdir()
+        (target / "version.txt").write_text("next\n")
+        patch = "--- a/version.txt\n+++ b/version.txt\n@@ -1 +1 @@\n-candidate\n+next\n"
+        review_gate._verify_patch_tree(self.home, target, patch)
+        (lkg / "unexpected").mkdir()
+        with self.assertRaisesRegex(review_gate.StaticBlock, "unindexed directory"):
+            review_gate._verify_patch_tree(self.home, target, patch)
+
+    def test_explicit_release_quota_enforced_inside_deploy(self):
+        self.init_baseline()
+        self.write_policy(max_releases_per_night=1)
+        self.deploy_drill("first")
+        release_mgr.promote(self.home)
+        with self.assertRaisesRegex(ValueError, "daily release quota"):
+            self.deploy_drill("second")
+
+    def test_nested_worktrees_is_hashed_staged_deployed_and_verified(self):
+        self.init_baseline()
+        self.assertFalse(release_mgr._ignored("worktrees", at_root=False))
+        relative = "pkg/worktrees/feature.txt"
+        feature = self.candidate / relative
+        feature.parent.mkdir(parents=True)
+        feature.write_text("included")
+        (self.candidate / "worktrees").mkdir()
+        scratch = self.candidate / "worktrees/ignored.txt"
+        before = release_mgr.compute_tree_sha256(self.candidate)
+        scratch.write_text("scratch")
+        self.assertEqual(release_mgr.compute_tree_sha256(self.candidate), before)
+        feature.write_text("changed")
+        self.assertNotEqual(release_mgr.compute_tree_sha256(self.candidate), before)
+        (self.candidate / "router_core.py").write_text(
+            'from pathlib import Path\n'
+            'assert not Path("worktrees").exists()\n'
+            'assert Path("pkg/worktrees/feature.txt").read_text() == "changed"\n'
+            'print("pong", Path.cwd().name, "ok")\n'
+        )
+        with mock.patch.dict(os.environ, XIAOR_ALLOW_LOCAL_STAGING="1"):
+            result = runner.test_candidate(self.candidate)
+        self.assertTrue(result["ok"], result["output"])
+        self.deploy_drill()
+        release_mgr.promote(self.home)
+        lkg = (self.router / "lkg").resolve()
+        self.assertFalse((lkg / "worktrees").exists())
+        self.assertEqual((lkg / relative).read_text(), "changed")
+        target = self.home / "reviewed"
+        runner.export_tree(self.router / "core-repo", "HEAD", target)
+        self.assertTrue(runner.matches_release(target, lkg))
+        self.assertEqual((target / relative).read_text(), "changed")
+        (target / "version.txt").write_text("next\n")
+        patch = "--- a/version.txt\n+++ b/version.txt\n@@ -1 +1 @@\n-candidate\n+next\n"
+        review_gate._verify_patch_tree(self.home, target, patch)
+        (lkg / relative).chmod(0o644)
+        (lkg / relative).write_text("unreviewed")
+        with self.assertRaisesRegex(review_gate.StaticBlock, "differs from git evidence"):
+            review_gate._verify_patch_tree(self.home, target, patch)
+
+    def test_quota_type_errors_block_new_deployments_but_not_status(self):
+        self.init_baseline()
+        policy = release_mgr.load_policy(self.home)
+        for quotas in ([], None, {"max_proposals_per_night": True}, {"max_releases_per_night": 1.5}):
+            with self.subTest(quotas=quotas):
+                (self.router / "protected/policy.json").write_text(json.dumps({**policy, "quotas": quotas}))
+                self.assertEqual(release_mgr.get_status(self.home)["stage"], "P4")
+                with self.assertRaisesRegex(ValueError, "must be"):
+                    self.deploy_drill()
+                self.assertEqual(release_mgr.get_status(self.home)["current"], "baseline")
+
     def test_migration_preserves_backup_shared_state_and_is_idempotent(self):
         self.init_baseline()
         release = self.router / "releases/baseline"
@@ -496,6 +575,15 @@ class TestHealthScripts(ReleaseFixture):
         self.assertEqual(self.health(rc=1)["failures"], ["heartbeat stale or invalid"])
         self.assert_rolled_back("heartbeat stale or invalid")
 
+    def test_invalid_quotas_cannot_block_health_checks_or_rollback(self):
+        self.start_observation()
+        self.write_policy(max_proposals_per_night="old", max_releases_per_night={"limit": 1})
+        self.assertEqual(release_mgr.get_status(self.home)["current"], "candidate")
+        self.assertEqual(self.health()["status"], "healthy")
+        self.heartbeat.unlink()
+        self.assertEqual(self.health(rc=1)["failures"], ["heartbeat missing or invalid"])
+        self.assert_rolled_back("heartbeat missing or invalid")
+
     def test_rollback_debounce_expires_after_sixty_seconds(self):
         self.start_observation()
         self.run_script("rollback.sh", "--skip-restart")
@@ -835,6 +923,54 @@ class EvolverRunnerTests(IsolatedHome):
         path = self.evolve / "inbox" / (identifier + ".md")
         path.write_text(gate_proposal(module), encoding="utf-8")
 
+    def test_default_unlimited_runner_serializes_deploys_until_promoted(self):
+        self.set_stage("P3")
+        quotas = release_mgr.load_policy(self.home)["quotas"]
+        self.assertEqual(quotas["max_proposals_per_night"], 0)
+        self.assertEqual(quotas["max_releases_per_night"], 0)
+        for i in range(4):
+            self.submit(f"change-{i}", "stickers.py")
+
+        def implement(tree, proposal, feedback):
+            (tree / "stickers.py").write_text(f'version = "{proposal["id"]}"\n')
+
+        with (
+            mock.patch.object(review_gate, "_usage", return_value={}),
+            mock.patch.object(review_gate, "_agy_review", return_value={"verdict": "pass"}),
+            mock.patch.object(review_gate, "_claude_api", return_value={"verdict": "pass"}),
+        ):
+            for i in range(4):
+                result = runner.run_once(self.home, ignore_window=True, executor=implement,
+                                         tester=lambda tree: {"ok": True, "output": "passed"})
+                (item,) = result["results"]
+                self.assertEqual(item["status"], "deployed", item)
+                self.assertEqual(item["id"], f"change-{i}")
+                self.assertEqual(result["status"], "observing" if i < 3 else "done")
+                obs = release_mgr.get_observe(self.home)
+                self.assertEqual(obs["deadline_at"] - obs["started_at"], 30 * 60)
+                release_mgr.promote(self.home, expected_sha=item["sha"])
+
+    def test_runner_respects_only_positive_nightly_limits(self):
+        self.set_stage("P3")
+        for i in range(4):
+            self.submit(f"change-{i}", "stickers.py")
+        policy = release_mgr.load_policy(self.home)
+        for proposals, releases, expected in (
+            (None, -1, 4), (-1, None, 4), (2, 0, 2), (0, 1, 0), (2.0, 0.0, 2), (0.0, 1.0, 0),
+        ):
+            with self.subTest(proposals=proposals, releases=releases), mock.patch.object(
+                release_mgr, "count_releases_today", return_value=1
+            ):
+                policy["quotas"].update(max_proposals_per_night=proposals, max_releases_per_night=releases)
+                (self.router / "protected/policy.json").write_text(json.dumps(policy))
+                parsed = release_mgr.load_policy(self.home)["quotas"]
+                self.assertIs(type(parsed["max_proposals_per_night"]), int)
+                self.assertIs(type(parsed["max_releases_per_night"]), int)
+                result = runner.run_once(self.home, ignore_window=True, dry_run=True, tester=mock.Mock())
+                self.assertEqual(result["status"], "quota" if releases == 1 else "done")
+                statuses = [row["status"] for row in result["results"]]
+                self.assertEqual(statuses, [] if not expected else ["would_process"] * expected + ["quota"] * (4 - expected))
+
     def test_p1_rejects_code_before_execution(self):
         self.set_stage("P1")
         self.submit("peripheral", "stickers.py")
@@ -1062,7 +1198,7 @@ class EvolverRunnerTests(IsolatedHome):
         def run_real_unittest(tree):
             p = subprocess.run(
                 [sys.executable, "-m", "unittest", "discover", "-s", "tests"],
-                cwd=tree, capture_output=True, text=True, timeout=30,
+                cwd=tree, capture_output=True, text=True, timeout=30, check=False,
             )
             return {"ok": p.returncode == 0, "output": (p.stdout + "\n" + p.stderr).strip()}
 
@@ -1113,7 +1249,7 @@ class EvolverRunnerTests(IsolatedHome):
         self.assertEqual(n["i"], 3)
         for r in (1, 2, 3):
             self.assertTrue((self.evolve / f"reviews/always-blocked/round-{r}/decision.json").is_file())
-        alerts = [json.loads(l) for l in (self.evolve / "alerts.jsonl").read_text().splitlines() if l.strip()]
+        alerts = read_jsonl(self.evolve / "alerts.jsonl")
         pending_alerts = [a for a in alerts if a["kind"] == "review_pending"]
         self.assertEqual(len(pending_alerts), 1)
 
@@ -1139,7 +1275,7 @@ class EvolverRunnerTests(IsolatedHome):
         self.assertEqual(item["status"], "pending_user")
         self.assertEqual(item["reason"], "stalled_identical_sha")
         self.assertEqual(item["review_rounds"], 1)
-        alerts = [json.loads(l) for l in (self.evolve / "alerts.jsonl").read_text().splitlines() if l.strip()]
+        alerts = read_jsonl(self.evolve / "alerts.jsonl")
         self.assertEqual(len([a for a in alerts if a["kind"] == "review_pending"]), 1)
 
     def test_codex_guard_paused_and_review_unavailable_stay_retry_ready(self):
@@ -1347,10 +1483,12 @@ class EvolverRunnerTests(IsolatedHome):
         self.assertEqual(r_contra["verdict"], "unavailable")
 
         # 5) Default guarded evolver refuses unguarded codex when codex-task is absent
-        with mock.patch.dict(os.environ, {"XIAOR_CODEX_TASK_BIN": str(self.home / "missing-codex-task")}, clear=False):
-            with mock.patch.object(shutil, "which", return_value=None):
-                with self.assertRaises(runner.CodexGuardPaused):
-                    runner.codex(self.home, "hi", "low", home=self.home)
+        with (
+            mock.patch.dict(os.environ, XIAOR_CODEX_TASK_BIN=str(self.home / "missing-codex-task")),
+            mock.patch.object(shutil, "which", return_value=None),
+            self.assertRaises(runner.CodexGuardPaused),
+        ):
+            runner.codex(self.home, "hi", "low", home=self.home)
 
     def test_diagnose_cli_creates_one_proposal_without_publication(self):
         rollback = {
@@ -2022,7 +2160,42 @@ class EvolveClientTests(IsolatedHome):
                 res = self.proposal("拒绝受保护路径", [bad])
                 self.assertFalse(res["ok"], f"should reject {bad}")
 
+    def test_unlimited_submissions_preserve_order_and_dedupe(self):
+        early = datetime.datetime(2026, 12, 11, 20, tzinfo=datetime.timezone.utc)
+        with mock.patch.object(self.client, "_now", return_value=early) as now:
+            for i in range(4):
+                self.assertTrue(self.proposal(f"常规 {i}")["ok"])
+            args = {"expected": "改进", "modules": ["patrol.py"], "acceptance": "通过"}
+            submit = self.client.submit_proposal
+            dialogue = submit(self.home, title="z", source="dream-nightly/inspector/test", dedupe_key="test", **args)
+            now.return_value = early + datetime.timedelta(microseconds=1)
+            perf = submit(self.home, title="a", source="dream-nightly/perf/test", **args)
+            self.assertLess(dialogue["id"], perf["id"])
+            self.assertTrue(submit(self.home, title="retry", source="owner", dedupe_key="test", **args)["existing"])
+            self.assertTrue(submit(self.home, title="retry", source="dream-nightly/perf/test", **args)["existing"])
+            protected = self.router / "protected"
+            protected.mkdir()
+            (protected / "policy.default.json").write_text('{"quotas":{"max_proposals_per_night":1}}')
+            self.assertIn("quota", self.proposal("本地默认策略已显式限额")["error"])
+            for limit in (-1, 0, None):
+                (protected / "policy.json").write_text(json.dumps({"quotas": {"max_proposals_per_night": limit}}))
+                self.assertTrue(self.proposal(f"不限 {limit}")["ok"])
+
+    def test_client_accepts_integral_float_and_rejects_invalid_quota_values(self):
+        protected = self.router / "protected"
+        protected.mkdir()
+        path = protected / "policy.json"
+        for quotas in ([], {"max_proposals_per_night": False}, {"max_proposals_per_night": 1.5}):
+            with self.subTest(quotas=quotas):
+                path.write_text(json.dumps({"quotas": quotas}))
+                self.assertFalse(self.proposal("invalid")["ok"])
+        path.write_text('{"quotas":{"max_proposals_per_night":1.0}}')
+        self.assertTrue(self.proposal("first")["ok"])
+        self.assertIn("quota", self.proposal("second")["error"])
+
     def test_nightly_limit_survives_inbox_consumption_and_resets_next_day(self):
+        (self.router / "protected").mkdir()
+        (self.router / "protected/policy.json").write_text('{"quotas":{"max_proposals_per_night":3}}')
         night = datetime.datetime(2026, 12, 11, 20, tzinfo=datetime.timezone.utc)
         with mock.patch.object(self.client, "_now", return_value=night):
             seen = set()
@@ -2043,6 +2216,22 @@ class EvolveClientTests(IsolatedHome):
             self.client, "_now", return_value=night + datetime.timedelta(days=1)
         ):
             self.assertTrue(self.proposal("次日第一条")["ok"])
+
+    def test_unread_alerts_filter_before_limit_and_preserve_total(self):
+        for level, kind in (("warning", "rollback"), ("critical", "health_fail"), ("error", "error_event"),
+                            ("info", "evolve_done"), ("warning", "wechat_window"), ("critical", "resolved")):
+            self.client.emit_alert(self.home, level, kind, f"标题 {kind}", "文" * 300, alert_id=kind)
+        self.client.ack_alerts_by_kind(self.home, "resolved")
+        filters = {"exclude_kinds": ("wechat_window",), "levels": ("warning", "critical", "error")}
+        self.assertEqual(self.client.unread_alert_count(self.home), 5)
+        self.assertEqual(self.client.unread_alert_count(self.home, **filters), 3)
+        rows = self.client.unread_alerts(self.home, **filters, limit=2)
+        self.assertEqual([row["id"] for row in rows], ["health_fail", "error_event"])
+        self.assertEqual(rows[0]["title"], "标题 health_fail")
+        self.assertEqual(rows[0]["body"], "文" * 240)
+        self.assertTrue(rows[0]["ts"])
+        self.assertEqual(len(self.client.unread_alerts(self.home, **filters, limit=None)), 3)
+        self.assertEqual(self.client.unread_alerts(self.home, limit=0), [])
 
     def test_skill_writes_only_draft_and_rejects_escaping_names(self):
         skills = self.router / "skills"

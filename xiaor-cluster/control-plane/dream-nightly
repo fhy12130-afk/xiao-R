@@ -14,12 +14,29 @@
   - 只读过时资产巡检 + 记忆归并（Gemini agy-task deep，只写建议不擅删）：
       生成/更新 DAILY-DIGEST.md、OPEN-DECISIONS.md、CLEANUP-SUGGESTIONS.md。
 """
-import argparse, fcntl, glob, json, os, re, shutil, signal, sqlite3, subprocess, sys, tarfile, tempfile, time
+import argparse
+import fcntl
+import glob
+import hashlib
+import json
+import logging
+import os
+import re
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
 from collections import Counter
 from contextlib import closing
 from datetime import datetime
-import hashlib
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
+
 
 def deployment_home():
     configured = os.environ.get("XIAOR_HOME") or os.environ.get("AGENTS")
@@ -98,7 +115,8 @@ def archive_boards(dry=False):
         if not os.path.exists(p):
             continue
         size = os.path.getsize(p)
-        lines = open(p, encoding="utf-8", errors="replace").readlines()
+        with open(p, encoding="utf-8", errors="replace") as stream:
+            lines = stream.readlines()
         if size < SIZE_THRESHOLD and len(lines) < LINE_THRESHOLD:
             continue
         start = find_stream_start(lines)
@@ -120,7 +138,7 @@ def archive_boards(dry=False):
         tmp = p + ".tmp"
         with open(tmp, "w", encoding="utf-8") as wf:
             wf.writelines(head)
-            if not any("早期流水已归档" in l for l in head[-3:]):
+            if not any("早期流水已归档" in line for line in head[-3:]):
                 wf.write(note)
             wf.writelines(tail)
         os.replace(tmp, p)
@@ -156,10 +174,10 @@ def clean_stale_locks(dry=False):
             if os.path.exists(f"{d}/exit"):
                 continue
             try:
-                pid = int(open(f"{d}/pid").read().strip())
+                pid = int(Path(d, "pid").read_text(encoding="utf-8").strip())
                 os.kill(pid, 0)
-                live_targets.add(json.load(open(f"{d}/meta.json")).get("target", ""))
-            except Exception:
+                live_targets.add(json.loads(Path(d, "meta.json").read_text(encoding="utf-8")).get("target", ""))
+            except (OSError, ValueError, OverflowError, AttributeError, TypeError):
                 pass
     for p in glob.glob(f"{WORKERS_DIR}/*/sched/*.lock"):
         try:
@@ -188,7 +206,7 @@ def _live_job_pids():
         if os.path.exists(os.path.join(d, "exit")):
             continue
         try:
-            raw = open(os.path.join(d, "pid"), encoding="utf-8").read().strip()
+            raw = Path(d, "pid").read_text(encoding="utf-8").strip()
             if raw.isdigit():
                 pids.add(int(raw))
         except OSError:
@@ -261,7 +279,7 @@ def clean_tmp_and_orphans(dry=False):
                 except OSError:
                     pass
             killed_orphans += 1
-    except Exception:
+    except (OSError, subprocess.SubprocessError, ValueError):
         pass
     return removed_tmp, killed_orphans
 
@@ -307,27 +325,29 @@ def archive_old_jobs_and_reviews(dry=False):
             if not os.path.isdir(d) or not os.path.exists(dec_p):
                 continue
             try:
-                dec = json.load(open(dec_p, encoding="utf-8"))
+                dec = json.loads(Path(dec_p).read_text(encoding="utf-8"))
                 if dec.get("status") in ("approved", "rejected") and now - os.path.getmtime(dec_p) > REVIEW_ARCHIVE_DAYS * 86400:
                     if not dry:
                         os.makedirs(r_arch, exist_ok=True)
                         shutil.move(d, f"{r_arch}/{n}")
                     archived_reviews += 1
-            except Exception:
+            except (OSError, ValueError, AttributeError):
                 continue
     return archived_jobs, archived_reviews
 
 
 def tail_file(path, n=65, max_chars=10000):
     try:
-        return "".join(open(path, encoding="utf-8", errors="replace").readlines()[-n:])[-max_chars:]
+        with open(path, encoding="utf-8", errors="replace") as stream:
+            return "".join(stream.readlines()[-n:])[-max_chars:]
     except OSError:
         return "(不存在)"
 
 
 def head_file(path, n=70, max_chars=7500):
     try:
-        return "".join(open(path, encoding="utf-8", errors="replace").readlines()[:n])[:max_chars]
+        with open(path, encoding="utf-8", errors="replace") as stream:
+            return "".join(stream.readlines()[:n])[:max_chars]
     except OSError:
         return "(不存在)"
 
@@ -377,14 +397,14 @@ def collect_snapshot(housekeeping_summary):
         with closing(sqlite3.connect(ROUTER_DB.resolve().as_uri() + "?mode=ro", uri=True)) as con:
             for r in con.execute("SELECT id, subject, quote, recorded FROM confirmed_facts ORDER BY id DESC LIMIT 25").fetchall():
                 confirmed_lines.append(f"- #{r[0]} [{r[3]}] {r[1]}（原话：{(r[2] or '')[:120]}）")
-    except Exception:
+    except (sqlite3.Error, RuntimeError, OSError, TypeError):
         pass
     confirmed_block = "\n".join(confirmed_lines) if confirmed_lines else "（无）"
 
     parts = [
         f"当前时间：{time.strftime('%Y-%m-%d %H:%M %Z')}",
         f"=== 今晨自动卫生清理实况 ===\n{housekeeping_summary}",
-        f"=== 主人已确认/已消账事实（confirmed_facts，归并 OPEN-DECISIONS 时必须剔除已消账旧项，严禁复活） ===\n{confirmed_block}",
+        f"=== 用户已确认/已消账事实（confirmed_facts，归并 OPEN-DECISIONS 时必须剔除已消账旧项，严禁复活） ===\n{confirmed_block}",
         f"=== 潜在过时资产只读盘点 ===\n{scan_stale_inventory()}",
         "=== SUMMARY.md ===\n" + head_file(f"{BOARD}/SUMMARY.md", 120, 11000),
         "=== 原 OPEN-DECISIONS.md ===\n" + head_file(f"{BOARD}/OPEN-DECISIONS.md", 100, 7000),
@@ -406,20 +426,20 @@ def collect_snapshot(housekeeping_summary):
             if not os.path.isdir(d) or not os.path.exists(f"{d}/req.json"):
                 continue
             try:
-                req = json.load(open(f"{d}/req.json", encoding="utf-8"))
-                dec = json.load(open(f"{d}/decision.json", encoding="utf-8")) if os.path.exists(f"{d}/decision.json") else {}
+                req = json.loads(Path(d, "req.json").read_text(encoding="utf-8"))
+                decision = Path(d, "decision.json")
+                dec = json.loads(decision.read_text(encoding="utf-8")) if decision.exists() else {}
                 revs.append(f"- {n} | 闸门{req.get('gate')} | 状态={dec.get('status','进行中')} | {req.get('title','')} | notes={dec.get('notes',[])}")
-            except Exception:
+            except (OSError, ValueError, AttributeError):
                 pass
     parts.append("=== ml-train 复核闸门 ===\n" + ("\n".join(revs) if revs else "(无)"))
 
     if ROUTER_DB and ROUTER_DB.is_file():
         try:
-            c = sqlite3.connect(f"file:{ROUTER_DB}?mode=ro", uri=True)
-            ev = c.execute("select id,worker,status,substr(body,1,160) from events where status='open' order by id desc limit 15").fetchall()
+            with closing(sqlite3.connect(f"file:{ROUTER_DB}?mode=ro", uri=True)) as c:
+                ev = c.execute("select id,worker,status,substr(body,1,160) from events where status='open' order by id desc limit 15").fetchall()
             parts.append("=== 小r 当前 open events (最新15) ===\n" + "\n".join(f"E{r[0]} [{r[1]}/{r[2]}] {r[3]}" for r in ev))
-            c.close()
-        except Exception as e:
+        except sqlite3.Error as e:
             parts.append(f"=== 小r sqlite 读取失败: {e} ===")
     return "\n\n".join(parts)
 
@@ -494,15 +514,15 @@ def _call_agy_json(name, prompt, schema, *, tier="fast", timeout=180, lane="xiao
         return None
     with tempfile.TemporaryDirectory(prefix=f"{name}-") as td:
         sp = f"{td}/schema.json"
-        json.dump(schema, open(sp, "w", encoding="utf-8"), ensure_ascii=False)
+        Path(sp).write_text(json.dumps(schema, ensure_ascii=False), encoding="utf-8")
         p = subprocess.run(
             [AGY_TASK, "--name", name, "--lane", lane, "--tier", tier, "--no-tools",
              "--cwd", td, "--schema", sp, "--lock-wait", str(lock_wait), "--timeout", str(timeout)],
-            input=prompt, capture_output=True, text=True,
+            input=prompt, capture_output=True, text=True, check=False,
         )
         try:
             res = json.loads((p.stdout or "").strip().splitlines()[-1])
-        except Exception:
+        except (ValueError, IndexError):
             return None
         if res.get("ok"):
             return res.get("data")
@@ -525,7 +545,7 @@ def _llm_extract_turns(payload):
 def _llm_merge_subjects(payload):
     prompt = (
         "下面是用户画像观察库里现有的 (category, subject, observation) 主题清单。"
-        "请找出其中语义完全指向同一习惯或偏好、但 subject 写法不一致的条目（例如「称谓偏好」与整句「对用户的称谓从主人改为老大」），"
+        "请找出其中语义完全指向同一习惯或偏好、但 subject 写法不一致的条目（例如「称谓偏好」与整句「按用户要求更改称谓」），"
         "将其归并到一个简短规范的 `to_subject`（2–12 字）。\n"
         "规则：同 category 下才可合并；不确定的宁可不合并；返回 JSON `{merges: [{category, from_subject, to_subject}]}`。\n\n"
         + json.dumps(payload, ensure_ascii=False)
@@ -550,6 +570,7 @@ def run_memory_dream(dry=False, use_llm=True):
         print(f"[dream-nightly] {line}")
         return True, line
     except Exception as exc:
+        logger.debug("Memory consolidation failed", exc_info=True)
         print(f"[dream-nightly] 长期记忆做梦失败：{exc}", file=sys.stderr)
         return False, f"- 长期记忆做梦失败：{type(exc).__name__}: {str(exc)[:160]}"
 
@@ -571,6 +592,7 @@ def run_person_distill_and_evolve(dry=False, use_llm=True):
                         migrated = person_store.migrate_from_sqlite(conn, ROOT)
                     lines.append(f"SQLite 迁移 {migrated.get('migrated', 0)} 条")
                 except Exception as exc:
+                    logger.debug("Preference migration failed", exc_info=True)
                     ok = False
                     lines.append(f"偏好迁移失败：{exc}")
             # Idempotent baseline seed from synced user-profile.md if present
@@ -585,6 +607,7 @@ def run_person_distill_and_evolve(dry=False, use_llm=True):
                         if seeded.get("seeded"):
                             lines.append(f"基础画像导入 {seeded['seeded']} 条")
                     except Exception as exc:
+                        logger.debug("Profile import failed", exc_info=True)
                         lines.append(f"基础画像导入异常：{exc}")
                     break
             # Mine newly added owner conversations into grounded observations
@@ -600,12 +623,14 @@ def run_person_distill_and_evolve(dry=False, use_llm=True):
                             + (f"（丢弃无出处 {mined['rejected_ungrounded']} 条）" if mined.get("rejected_ungrounded") else "")
                         )
                 except Exception as exc:
+                    logger.debug("Conversation mining failed", exc_info=True)
                     lines.append(f"对话回看降级跳过：{exc}")
             merge_cb = _llm_merge_subjects if (use_llm and os.path.isfile(AGY_TASK)) else None
             result = person_store.distill_observations(ROOT, promote_explicit=True, merge_fn=merge_cb)
             lines.append(f"画像新增 {len(result['promoted'])} 条，更新 {len(result['updated'])} 条，"
                          f"证据不足 {result['skipped_insufficient']} 项，否决过滤 {result['skipped_vetoed']} 条")
     except Exception as exc:
+        logger.debug("Profile distillation failed", exc_info=True)
         ok = False
         lines.append(f"画像蒸馏失败：{exc}")
 
@@ -633,16 +658,9 @@ def run_person_distill_and_evolve(dry=False, use_llm=True):
             )
             lines.append(f"提案 {proposal['id']}" if proposal["ok"] else f"未提交：{proposal.get('error', '未知原因')}")
     except Exception as exc:
+        logger.debug("Failure inspection failed", exc_info=True)
         ok = False
         lines.append(f"失败复盘异常：{exc}")
-
-    try:
-        import perf_audit
-        perf_res = perf_audit.run_nightly_perf_audit(ROOT, dry=dry)
-        lines.extend(perf_res.get("lines") or [])
-    except Exception as exc:
-        ok = False
-        lines.append(f"性能自检异常：{exc}")
 
     try:
         import evolve_inspector
@@ -659,8 +677,18 @@ def run_person_distill_and_evolve(dry=False, use_llm=True):
                 if not proposal.get("ok"):
                     lines.append(f"复盘提案未提交：{proposal.get('error', '未知原因')}")
     except Exception as exc:
+        logger.debug("Dialogue inspection failed", exc_info=True)
         ok = False
         lines.append(f"对话复盘异常：{type(exc).__name__}")
+
+    try:
+        import perf_audit
+        perf_res = perf_audit.run_nightly_perf_audit(ROOT, dry=dry)
+        lines.extend(perf_res.get("lines") or [])
+    except Exception as exc:
+        logger.debug("Performance inspection failed", exc_info=True)
+        ok = False
+        lines.append(f"性能自检异常：{exc}")
 
     summary = "\n".join(f"- {line}" for line in lines)
     if not dry:
@@ -694,7 +722,7 @@ def write_outputs(data, housekeeping_summary, dry=False, evolve_summary=""):
     if data.get("stale_alerts"):
         entry += "\n**长期未决/异常提醒**：\n" + "\n".join(f"- {x}" for x in data["stale_alerts"]) + "\n"
 
-    existing = open(digest_path, encoding="utf-8").read() if os.path.exists(digest_path) else ""
+    existing = Path(digest_path).read_text(encoding="utf-8") if os.path.exists(digest_path) else ""
     sections = re.split(r"(?m)^(?=## 20\d\d-\d\d-\d\d)", existing)
     kept = [s.strip() for s in sections if s.strip().startswith("## 20") and not s.strip().startswith(f"## {today}")]
     old_overflow = kept[13:]
@@ -773,13 +801,13 @@ def main():
     )
     with tempfile.TemporaryDirectory(prefix="dream-") as td:
         sp = f"{td}/schema.json"
-        json.dump(SCHEMA, open(sp, "w"), ensure_ascii=False)
+        Path(sp).write_text(json.dumps(SCHEMA, ensure_ascii=False), encoding="utf-8")
         p = subprocess.run([AGY_TASK, "--name", "dream-nightly", "--lane", "xiaor-bg", "--tier", "deep", "--no-tools",
                             "--cwd", td, "--schema", sp, "--lock-wait", "600", "--timeout", "600"],
-                           input=prompt, capture_output=True, text=True)
+                           input=prompt, capture_output=True, text=True, check=False)
         try:
             res = json.loads(p.stdout.strip().splitlines()[-1])
-        except Exception:
+        except (ValueError, IndexError):
             print("[dream-nightly] agy-task 解析失败:", p.stdout[-300:], file=sys.stderr)
             return 1
         if not res.get("ok"):
