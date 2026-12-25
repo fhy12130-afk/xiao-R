@@ -1167,6 +1167,27 @@ def _write_auto_evolve_artifacts(home, current, obs, meta, commit):
     return report_name
 
 
+def _trigger_github_sync_async(home):
+    if os.environ.get("XIAOR_DISABLE_GITHUB_SYNC") == "1":
+        return
+    explicit = os.environ.get("XIAOR_GITHUB_SYNC_BIN", "").strip()
+    if explicit:
+        sync_bin = Path(explicit)
+    elif _home(home).resolve() == Path("/data/agents"):
+        sync_bin = Path.home() / "opt/bin/xiaor-github-sync"
+    else:
+        return
+    if sync_bin.is_file() and os.access(sync_bin, os.X_OK):
+        with contextlib.suppress(OSError):
+            subprocess.Popen(
+                [str(sync_bin), "--home", str(_home(home)), "--quiet"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+
+
 def promote(home, review_meta=None, *, expected_sha=None, expected_started_at=None):
     router = _home(home) / "router"
     with layout_lock(home):
@@ -1202,7 +1223,9 @@ def promote(home, review_meta=None, *, expected_sha=None, expected_started_at=No
                      alerts=[_alert("info", "evolve_done", alert_title, alert_body)])
         if auto_evolved:
             record["report_name"] = _write_auto_evolve_artifacts(home, current, obs, meta, commit)
-        return record
+    if auto_evolved:
+        _trigger_github_sync_async(home)
+    return record
 
 
 def _cli():

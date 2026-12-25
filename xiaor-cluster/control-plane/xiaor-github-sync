@@ -3,7 +3,7 @@
 
 设计原则：
   1. 只处理 `router/evolve/public_queue/*.json` 中 `status == "pending"` 且 `auto_evolved == True` 的晋升记录。
-  2. 严格公开文件白名单：仅同步 `*.py`、`tests/__init__.py`、`tests/test_*.py`，绝不同步
+  2. 严格公开文件白名单：仅同步 `*.py`、`instructions.md`、`tests/__init__.py`、`tests/test_*.py`，绝不同步
      `persona.md`、`xiaor.yaml`、`state/`、`longterm/`、`person/`、`secrets/`、`.env` 等任何私有数据。
   3. 推送前强制密钥与隐私正则扫描：命中私钥、API Key、Bearer、本机用户路径或私密邮箱即刻拦截并标 `blocked_privacy`。
   4. 自动标注「小r 自主迭代」：
@@ -32,7 +32,7 @@ import sys
 import tempfile
 
 ALLOWED_PUBLIC_RE = re.compile(
-    r"^(?:[A-Za-z0-9_][A-Za-z0-9_.-]*\.py|tests/(?:__init__|test_[A-Za-z0-9_]+)\.py)\Z"
+    r"^(?:instructions\.md|[A-Za-z0-9_][A-Za-z0-9_.-]*\.py|tests/(?:__init__|test_[A-Za-z0-9_]+)\.py)\Z"
 )
 FORBIDDEN_NAMES = frozenset({
     "persona.md", "xiaor.yaml", ".env", ".release_meta.json",
@@ -139,8 +139,8 @@ def build_public_report(item: dict, exported_files: list[str]) -> tuple[str, str
     return report_rel, report_md, commit_body
 
 
-def collect_bundle(home: Path, item: dict) -> tuple[dict[str, str], str, str]:
-    """Read whitelisted files from release snapshot and validate privacy/secrets."""
+def collect_bundle(home: Path, item: dict) -> tuple[dict[str, str], list[str], str, str]:
+    """Read whitelisted files (and deletions) from release snapshot and validate privacy/secrets."""
     sha = str(item.get("sha") or "").strip()
     if not sha or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{1,63}", sha):
         raise ValueError(f"invalid release sha: {sha!r}")
@@ -148,28 +148,34 @@ def collect_bundle(home: Path, item: dict) -> tuple[dict[str, str], str, str]:
     if release_dir.is_symlink() or not release_dir.is_dir():
         raise ValueError(f"release directory missing: {release_dir}")
 
-    modules = [m for m in (item.get("modules") or []) if is_public_whitelisted(m)]
+    modules = sorted({m for m in (item.get("modules") or []) if is_public_whitelisted(m)})
     if not modules:
         raise ValueError("no public-whitelisted files to sync")
 
     files_map: dict[str, str] = {}
-    for rel in sorted(set(modules)):
+    deleted_files: list[str] = []
+    for rel in modules:
         src = release_dir / rel
-        if src.is_symlink() or not src.is_file():
-            raise ValueError(f"whitelisted module missing or symlink: {rel}")
+        if src.is_symlink():
+            raise ValueError(f"whitelisted module is a symlink: {rel}")
+        if not src.exists():
+            deleted_files.append(f"xiaor-cluster/router-core/{rel}")
+            continue
+        if not src.is_file():
+            raise ValueError(f"whitelisted module is not a regular file: {rel}")
         text = src.read_text(encoding="utf-8")
         hit = scan_privacy_or_secret(text)
         if hit:
             raise PermissionError(f"privacy/secret blocked in {rel}: {hit}")
         files_map[f"xiaor-cluster/router-core/{rel}"] = text
 
-    report_rel, report_md, commit_msg = build_public_report(item, sorted(set(modules)))
+    report_rel, report_md, commit_msg = build_public_report(item, modules)
     for label, blob in (("report", report_md), ("commit_msg", commit_msg)):
         hit = scan_privacy_or_secret(blob)
         if hit:
             raise PermissionError(f"privacy/secret blocked in {label}: {hit}")
     files_map[report_rel] = report_md
-    return files_map, report_rel, commit_msg
+    return files_map, deleted_files, report_rel, commit_msg
 
 
 def _apply_and_push_local_repo(repo_dir: Path, payload: dict) -> dict:
@@ -178,6 +184,7 @@ def _apply_and_push_local_repo(repo_dir: Path, payload: dict) -> dict:
     remote = str(payload.get("remote") or "origin")
     dry_run = bool(payload.get("dry_run"))
     files_map: dict[str, str] = payload["files"]
+    deleted_files: list[str] = list(payload.get("deleted_files") or [])
     commit_msg: str = payload["commit_msg"]
 
     git_env_base = dict(os.environ)
@@ -220,13 +227,20 @@ def _apply_and_push_local_repo(repo_dir: Path, payload: dict) -> dict:
         wt = Path(tmp) / "wt"
         git("worktree", "add", "--detach", str(wt), base_ref)
         try:
+            for rel in deleted_files:
+                dest = (wt / rel).resolve()
+                if not dest.is_relative_to(wt.resolve()):
+                    raise ValueError(f"unsafe deleted target path: {rel}")
+                if dest.is_file() or dest.is_symlink():
+                    dest.unlink()
             for rel, content in files_map.items():
                 dest = (wt / rel).resolve()
                 if not dest.is_relative_to(wt.resolve()):
                     raise ValueError(f"unsafe target path: {rel}")
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 dest.write_text(content, encoding="utf-8")
-            git("add", "--", *sorted(files_map.keys()), cwd=wt)
+            stage_paths = sorted(set(files_map.keys()) | set(deleted_files))
+            git("add", "-A", "--", *stage_paths, cwd=wt)
             st = git("diff", "--cached", "--name-only", cwd=wt).stdout.strip()
             if not st:
                 return {"ok": True, "noop": True, "commit": ""}
@@ -261,6 +275,7 @@ branch = payload.get("branch") or "main"
 remote = payload.get("remote") or "origin"
 dry_run = bool(payload.get("dry_run"))
 files_map = payload["files"]
+deleted_files = list(payload.get("deleted_files") or [])
 commit_msg = payload["commit_msg"]
 bot_name = payload["bot_name"]
 bot_email = payload["bot_email"]
@@ -276,13 +291,20 @@ with tempfile.TemporaryDirectory(prefix="xiaor-public-sync-") as tmp:
     wt = Path(tmp) / "wt"
     git("worktree", "add", "--detach", str(wt), f"{remote}/{branch}")
     try:
+        for rel in deleted_files:
+            dest = (wt / rel).resolve()
+            if not dest.is_relative_to(wt.resolve()):
+                raise ValueError(f"unsafe deleted path: {rel}")
+            if dest.is_file() or dest.is_symlink():
+                dest.unlink()
         for rel, content in files_map.items():
             dest = (wt / rel).resolve()
             if not dest.is_relative_to(wt.resolve()):
                 raise ValueError(f"unsafe path: {rel}")
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_text(content, encoding="utf-8")
-        git("add", "--", *sorted(files_map.keys()), cwd=wt)
+        stage_paths = sorted(set(files_map.keys()) | set(deleted_files))
+        git("add", "-A", "--", *stage_paths, cwd=wt)
         if not git("diff", "--cached", "--name-only", cwd=wt).stdout.strip():
             print(json.dumps({"ok": True, "noop": True, "commit": ""}))
             sys.exit(0)
@@ -358,7 +380,7 @@ def sync_queue(home: Path, *, dry_run: bool = False) -> dict:
             if not isinstance(item, dict) or item.get("status") != "pending" or item.get("auto_evolved") is not True:
                 continue
             try:
-                files_map, report_rel, commit_msg = collect_bundle(home, item)
+                files_map, deleted_files, report_rel, commit_msg = collect_bundle(home, item)
             except PermissionError as exc:
                 item.update(status="blocked_privacy", error=str(exc), updated_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
                 if not dry_run:
@@ -374,6 +396,7 @@ def sync_queue(home: Path, *, dry_run: bool = False) -> dict:
 
             payload = {
                 "files": files_map,
+                "deleted_files": deleted_files,
                 "commit_msg": commit_msg,
                 "branch": branch,
                 "remote": remote,

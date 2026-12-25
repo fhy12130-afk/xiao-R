@@ -1280,6 +1280,38 @@ def _evolve_issue(alert: dict) -> str:
     return f"演进告警 [{alert['ts']} · {alert['level']}] {label}：{alert['body']}".rstrip("：")
 
 
+def _check_public_sync_queue(home: Path) -> list[str]:
+    """0-token check for autonomous evolution GitHub sync failures or privacy blocks."""
+    import alwayson
+
+    qdir = Path(home) / "router/evolve/public_queue"
+    if not qdir.is_dir() or qdir.is_symlink():
+        return []
+    now = time.time()
+    issues: list[str] = []
+    for qpath in sorted(qdir.glob("*.json")):
+        if qpath.is_symlink():
+            continue
+        try:
+            item = json.loads(qpath.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(item, dict) or item.get("auto_evolved") is not True:
+            continue
+        st = str(item.get("status") or "")
+        pid = str(item.get("proposal_id") or item.get("sha") or qpath.stem)[:48]
+        if st == "blocked_privacy":
+            err = alwayson._redact_preserve_format(str(item.get("error") or ""))[:140]
+            issues.append(f"自迭代 GitHub 同步被隐私扫描拦截 [{pid}]：{err}".rstrip("："))
+        elif st == "pending":
+            last_err = alwayson._redact_preserve_format(str(item.get("last_error") or ""))[:140]
+            age_s = max(0.0, now - qpath.stat().st_mtime)
+            if last_err or age_s >= 7200:
+                detail = last_err or f"待同步已超 {int(age_s // 60)} 分钟"
+                issues.append(f"自迭代 GitHub 自动提交待处理 [{pid}]：{detail}")
+    return issues
+
+
 def _checks_for_model(checks: dict, *, high=None, healed=None) -> str:
     """Send each alert once, with its original fields. Keep side-channel diagnostics out."""
     alerts = checks.get("evolve_alerts_detail", [])
@@ -1346,6 +1378,7 @@ def _run_zero_token_checks(cfg: dict) -> dict:
     decision_issues = [_evolve_issue(alert) for alert in alert_details]
     if unread_alerts and unread_alerts > len(alert_details):
         decision_issues.append(f"另有 {unread_alerts - len(alert_details)} 条更早的未读演进告警")
+    decision_issues.extend(_check_public_sync_queue(xc.xiaor_home()))
     info_notes = []
 
     if agy_lock_jam:

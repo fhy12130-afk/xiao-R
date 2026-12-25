@@ -2636,5 +2636,82 @@ class AlertTests(IsolatedHome):
         self.assertEqual(status["latest_diff"], status["profile_diff"])
 
 
+class GitHubAutoSyncTests(IsolatedHome):
+    def _load_sync_mod(self):
+        sync_path = ROOT / "xiaor-cluster/control-plane/xiaor-github-sync"
+        loader = importlib.machinery.SourceFileLoader("xiaor_github_sync_test", str(sync_path))
+        spec = importlib.util.spec_from_loader("xiaor_github_sync_test", loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        return mod
+
+    def test_auto_evolve_syncs_instructions_md_and_deletions_to_git_remote_and_patrol_flags_errors(self):
+        mod = self._load_sync_mod()
+        bare = self.home / "remote.git"
+        local_clone = self.home / "public-repo"
+        subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], check=True, capture_output=True)
+        subprocess.run(["git", "clone", str(bare), str(local_clone)], check=True, capture_output=True)
+        for k, v in (("user.name", "Test"), ("user.email", "test@example.com")):
+            subprocess.run(["git", "-C", str(local_clone), "config", k, v], check=True)
+        rc = local_clone / "xiaor-cluster/router-core"
+        rc.mkdir(parents=True)
+        (rc / "instructions.md").write_text("old rule\n", encoding="utf-8")
+        (rc / "obsolete_helper.py").write_text("x = 1\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(local_clone), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(local_clone), "commit", "-m", "init"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(local_clone), "push", "origin", "main"], check=True, capture_output=True)
+
+        rel = self.router / "releases/auto1234"
+        rel.mkdir(parents=True)
+        (rel / "instructions.md").write_text("updated prompt rule\n", encoding="utf-8")
+        (rel / "persona.md").write_text("private persona\n", encoding="utf-8")
+        qdir = self.router / "evolve/public_queue"
+        qdir.mkdir(parents=True)
+        qitem = {
+            "status": "pending",
+            "auto_evolved": True,
+            "sha": "auto1234",
+            "proposal_id": "20261225-031500-prompt-rule",
+            "proposal_title": "完善提示词与清理旧辅助模块",
+            "day": "2026-12-25",
+            "modules": ["instructions.md", "obsolete_helper.py", "persona.md"],
+            "reviewed_engines": ["gemini-agy", "claude-api"],
+            "tested_on": "center",
+        }
+        (qdir / "auto1234.json").write_text(json.dumps(qitem), encoding="utf-8")
+
+        with mock.patch.dict(os.environ, {
+            "XIAOR_PUBLIC_GIT_DIR": str(local_clone),
+            "XIAOR_PUBLIC_GIT_NO_PROXY": "1",
+        }):
+            res = mod.sync_queue(self.home)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["processed"][0]["status"], "pushed")
+        saved = json.loads((qdir / "auto1234.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["status"], "pushed")
+
+        verify_clone = self.home / "verify-clone"
+        subprocess.run(["git", "clone", str(bare), str(verify_clone)], check=True, capture_output=True)
+        self.assertEqual(
+            (verify_clone / "xiaor-cluster/router-core/instructions.md").read_text(encoding="utf-8"),
+            "updated prompt rule\n",
+        )
+        self.assertFalse((verify_clone / "xiaor-cluster/router-core/obsolete_helper.py").exists())
+        self.assertFalse((verify_clone / "xiaor-cluster/router-core/persona.md").exists())
+        self.assertTrue(
+            (verify_clone / "xiaor-cluster/evolve/auto-reports/2026-12-25-20261225-031500-prompt-rule.md").is_file()
+        )
+
+        # Verify patrol._check_public_sync_queue flags failed/blocked sync items
+        (qdir / "failed99.json").write_text(json.dumps({
+            "status": "pending", "auto_evolved": True, "sha": "failed99",
+            "proposal_id": "20261225-err", "last_error": "ssh timeout",
+        }), encoding="utf-8")
+        with mock.patch.object(sys, "path", [str(ROUTER), *sys.path]):
+            patrol_mod = importlib.import_module("patrol")
+            issues = patrol_mod._check_public_sync_queue(self.home)
+        self.assertTrue(any("20261225-err" in s and "ssh timeout" in s for s in issues), issues)
+
+
 if __name__ == "__main__":
     unittest.main()
