@@ -1,9 +1,14 @@
 """Publish WeChat exchanges and Router model work in the agentctl transcript format."""
 
+import contextlib
 import datetime as dt
 import fcntl
 import json
 import os
+import re
+import shlex
+import sqlite3
+import time
 import urllib.error
 import uuid
 from pathlib import Path
@@ -82,6 +87,384 @@ def label_auto(sid):
         tmp = file.with_suffix(".history.tmp")
         tmp.write_text(json.dumps(src, ensure_ascii=False))
         os.replace(tmp, file)
+
+
+def _call_id(event):
+    return str(event.get("tool_call_id") or event.get("tool_use_id")
+               or event.get("tool_id") or event.get("call_id") or event.get("id") or "")
+
+
+def _exit_code(event):
+    for field in ("exit_code", "returncode", "exitCode", "rc"):
+        code = event.get(field)
+        if re.fullmatch(r"-?\d{1,9}", str(code)):
+            return int(code)
+    return None
+
+
+def _native_calls(path):
+    """Read call metadata in issue order, never looking for calls in tool output."""
+    calls = []
+    pending = {}
+    if not path:
+        return calls
+    with contextlib.suppress(OSError), open(path, "rb") as stream:
+        # Avoid decoding arbitrarily large stdout records, but keep later calls.
+        while line := stream.readline(1024 * 1024):
+            if not line.endswith(b"\n") and len(line) == 1024 * 1024:
+                while line and not line.endswith(b"\n"):
+                    line = stream.readline(1024 * 1024)
+                continue
+            try:
+                event = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(event, dict):
+                continue
+            kind = str(event.get("type")).lower().replace("_", "")
+            key = _call_id(event)
+            name = event.get("tool_name") or event.get("name") or event.get("tool")
+            if kind in ("tooluse", "toolcall"):
+                args = event.get("parameters") or event.get("args") or event.get("input")
+                args = args if isinstance(args, dict) else {}
+                command = (args.get("CommandLine") or args.get("command") or args.get("cmd")
+                           or event.get("command") or event.get("detail") or event.get("cmd"))
+                call = {"name": name, "detail": command, "id": key, "status": "unknown",
+                        "step": event.get("step"), "timestamp": event.get("timestamp") or event.get("ts")}
+                calls.append(call)
+                if key:
+                    pending[key] = call
+            elif kind == "toolresult":
+                call = pending.pop(key, None)
+                if not key:
+                    matches = [x for x in calls if not x["id"] and x["status"] == "unknown"
+                               and (not name or name == x["name"])]
+                    if len(matches) == 1:
+                        call = matches[0]
+                if call is not None:
+                    call.update(status=event.get("status"), exit_code=_exit_code(event),
+                                timestamp=event.get("timestamp") or event.get("ts") or call["timestamp"])
+    return calls
+
+
+def _agy_steps(result, path):
+    # The envelope may hold only the last few receipts. Keep earlier log calls,
+    # and fill in richer metadata from receipts with matching IDs.
+    calls = _native_calls(path)
+    by_id = {x["id"]: x for x in calls if x["id"]}
+    unmatched = list(calls)
+    finished = result.get("completed_tools")
+    for item in finished if isinstance(finished, list) else ():
+        if isinstance(item, str):
+            item = {"detail": item}
+        if not isinstance(item, dict):
+            continue
+        key = _call_id(item)
+        call = by_id.get(key)
+        detail = item.get("command") or item.get("detail")
+        name = item.get("name") or item.get("tool_name")
+        if not key and detail:
+            call = next((x for x in unmatched if x["detail"] == detail and x["name"] == name), None)
+        if call is None:
+            call = {}
+            calls.append(call)
+        elif call in unmatched:
+            unmatched.remove(call)
+        # Never replace a logged failure or a complete command with a clipped
+        # envelope detail. Missing exit codes remain unknown, even for DONE.
+        if call.get("status") in (None, "unknown"):
+            call["status"] = item.get("status")
+        if call.get("exit_code") is None:
+            call["exit_code"] = _exit_code(item)
+        if not call.get("detail"):
+            call["detail"] = detail
+        for field in ("step", "timestamp", "ts", "name", "tool_name"):
+            if not call.get(field) and item.get(field):
+                call[field] = item[field]
+    if result.get("status") == "stalled":
+        detail = result.get("active_tool_detail") or result.get("last_command")
+        if calls and calls[-1].get("status") == "unknown":
+            calls[-1]["status"] = "stalled"
+        elif detail or result.get("last_tool"):
+            name = result.get("last_tool") or ("run_command" if str(detail).startswith("run_command ") else None)
+            if name == "run_command" and isinstance(detail, str):
+                detail = detail.removeprefix("run_command ")
+            calls.append({"name": name, "step": result.get("step"),
+                          "detail": detail, "status": "stalled"})
+    return calls
+
+
+_WRITE_COMMAND = re.compile(r"\b(?:scancel|bkill|qdel|sbatch|bsub|bmod|qsub|touch|rm|mv|cp|mkdir|tee|chmod)\b|>", re.I)
+_READ_COMMAND = re.compile(r"(?:ssh [\w.@-]+ )?(?:squeue|sacct|bjobs|qstat|ls|cat|pwd|date|stat)(?: [\w./@=-]+)*")
+REMOTE_REFERENCE = re.compile(r"ssh|hpc|超算|远端|远程|队列|作业|撤单|scancel|bkill|bmod|sbatch|bsub|qdel|qsub", re.I)
+_SCHEDULERS = {
+    "slurm": ({"scancel", "sbatch"}, {"squeue", "sacct"}),
+    "lsf": ({"bkill", "bmod", "bsub"}, {"bjobs"}),
+    "pbs": ({"qdel", "qsub"}, {"qstat"}),
+}
+_SUCCESS_STATUSES = {"done", "success", "ok", "completed"}
+_STALL_TTL_SECONDS = 3600
+_UNKNOWN_RECOVERY_TURNS = 3
+_SSH_COMMAND = re.compile(
+    r"ssh[ \t]+(?:(?:-[46nqTx]+|-o[ \t]*(?:ConnectTimeout|ServerAliveInterval|ServerAliveCountMax|"
+    r"BatchMode|StrictHostKeyChecking|ConnectionAttempts|LogLevel)=[\w-]+)[ \t]+)*"
+    r"(?P<host>[\w][\w.@-]{0,127})[ \t]+(?P<body>.+)"
+)
+_DISPLAY_PIPE = re.compile(r"(?:head|tail)(?:\s+-(?:n\s*)?\d+)?|wc\s+-l|sort")
+
+
+def _remote_target(command, *, read):
+    """Match one remote queue or one literal marker path, before log clipping."""
+    from alwayson import _brief_evidence
+
+    # A final display filter can mask a failed SSH/query unless pipefail is set
+    # in the shell running that pipeline. Never accept arbitrary shell tails.
+    pipefail = "set -o pipefail && "
+    local_pipefail = command.startswith(pipefail)
+    match = _SSH_COMMAND.fullmatch(command.removeprefix(pipefail))
+    if not match:
+        return None
+    host, body = match.groups()
+    if _brief_evidence(host) != host:
+        return None
+    quoted = body[0] in ("'", '"') and body.endswith(body[0]) and body.count(body[0]) == 2
+    if quoted:
+        body = body[1:-1]
+    if "|" in body:
+        if not read or not (body.startswith(pipefail) if quoted else local_pipefail):
+            return None
+        body, display = body.removeprefix(pipefail).split("|", 1)
+        if not _DISPLAY_PIPE.fullmatch(display.strip()):
+            return None
+    try:
+        words = shlex.split(body)
+    except ValueError:
+        return None
+    if not words or any(not re.fullmatch(r"[\w./@=,%+~: -]+|\$USER|--user=\$USER", w) for w in words):
+        return None
+    program, *args = words
+    if any(w.startswith(("--help", "--usage", "--version", "--clusters", "--autocomplete", "-V", "-M"))
+           for w in args):
+        return None
+    for scheduler, (writes, queries) in _SCHEDULERS.items():
+        if program in (queries if read else writes):
+            return scheduler + ":" + host
+    if read and program == "test" and args[:1] in (["-f"], ["-e"]):
+        args = args[1:]
+    elif read and program in {"stat", "ls", "cat"}:
+        if args[:1] in (["-l"], ["-la"], ["--"]):
+            args = args[1:]
+    elif not read and program in {"touch", "rm"}:
+        if args[:1] in (["-f"], ["--"]):
+            args = args[1:]
+    else:
+        return None
+    if len(args) == 1 and re.fullmatch(r"(?!-)[\w./~-]+", args[0]):
+        # Do not persist the raw path as a second, unredacted command field.
+        return "file:" + host + ":" + stable(args[0])
+    return None
+
+
+def _effect_target(command):
+    target = _remote_target(command, read=False)
+    if target:
+        return target
+    # A local file named hpc-notes or ssh.log does not identify a remote host.
+    if re.search(r"(?<![\w.-])(?:ssh|scp|sftp|scancel|bkill|bmod|sbatch|bsub|qdel|qsub)(?=\s|$)"
+                 r"|超算|远端|远程|队列|作业|撤单", command, re.I):
+        return "?"
+    return None
+
+
+def stall_targets(snapshot):
+    """An unknown remote effect must not be cleared by an unrelated queue read."""
+    if "targets" in snapshot:
+        return set(snapshot["targets"])
+    targets = {"?"} if snapshot.get("omitted") else set()
+    for step in snapshot["steps"]:
+        target = step.get("target") or _effect_target(step["command"])
+        if target:
+            targets.add(target)
+    return targets
+
+
+def _tool_step(number, item, read_only=None):
+    from alwayson import _brief_evidence
+
+    name = _brief_evidence(item.get("name") or item.get("tool_name"), 64) or "unknown"
+    command = item.get("command") or item.get("detail") or ""
+    if read_only is None:
+        if name.lower() in {"read_file", "view_file", "list_dir", "grep_search", "find_by_name"}:
+            kind = "read"
+        elif name.lower() in {"write_to_file", "replace_file_content", "edit_file", "write_file"} or _WRITE_COMMAND.search(str(command)):
+            kind = "write"
+        elif _READ_COMMAND.fullmatch(str(command).strip()) or _remote_target(str(command).strip(), read=True):
+            kind = "read"
+        else:
+            kind = "unknown"
+    else:
+        kind = "read" if read_only else "write"
+    code = _exit_code(item)
+    status = str(item.get("status")).lower()
+    if code or status in {"error", "failed", "failure", "timeout", "cancelled", "canceled", "interrupted"}:
+        status = "error"
+    elif status in _SUCCESS_STATUSES or (code == 0 and status in {"none", "unknown"}):
+        status = "done"
+    elif status != "stalled":
+        status = "unknown"
+    stamp = item.get("timestamp") or item.get("ts")
+    try:
+        stamp = (dt.datetime.fromtimestamp(stamp, dt.timezone.utc) if isinstance(stamp, (int, float))
+                 else dt.datetime.fromisoformat(stamp)).isoformat()
+    except (ValueError, TypeError, OverflowError, OSError):
+        stamp = now()
+    step = {"step": number, "tool": name, "command_type": kind, "command": _brief_evidence(command, 180),
+            "possible_side_effect": kind != "read", "exit_code": code, "timestamp": stamp, "status": status}
+    if kind != "read" and (target := _effect_target(str(command).strip())):
+        step["target"] = target
+    return step
+
+
+class ToolTrace:
+    """Keep the same sanitized receipts for the transcript and in-process recovery."""
+
+    def __init__(self, trace_id, title):
+        self.trace_id = trace_id
+        self.title = title
+        self.steps = []
+        self.verified_targets = set()
+
+    def _record(self, steps):
+        if not steps:
+            return
+        self.steps.extend(steps)
+        rows = [dict(step, type="router_tool_step", uuid=stable(f"{self.trace_id}:tool:{step['step']}"))
+                for step in steps]
+        # Losing the audit file must never cause a write to be replayed.
+        with contextlib.suppress(Exception):
+            append(self.trace_id, self.title, rows)
+
+    def native(self, result, path, *, tools_enabled=True):
+        number = self.steps[-1]["step"] if self.steps else 0
+        steps = []
+        for item in _agy_steps(result, path):
+            supplied = item.get("step")
+            number = max(number + 1, supplied) if type(supplied) is int else number + 1
+            step = _tool_step(number, item)
+            steps.append(step)
+            if step["possible_side_effect"]:
+                self.verified_targets.clear()
+            elif (tools_enabled and step["tool"].lower() in {"run_command", "bash"}
+                  and str(item.get("status")).lower() in _SUCCESS_STATUSES and step["exit_code"] == 0):
+                # Check the full command, before redaction or clipping can hide
+                # a second operation. Never retain unsanitized command text.
+                raw = item.get("command") or item.get("detail")
+                if isinstance(raw, str):
+                    target = _remote_target(raw.strip(), read=True)
+                    if target:
+                        self.verified_targets.add(target)
+        self._record(steps)
+
+    def verifies(self, snapshot):
+        targets = stall_targets(snapshot)
+        return bool(targets) and targets <= self.verified_targets
+
+    def router_call(self, fn, c, name, args, origin, sid, text):
+        from alwayson import _READ_ONLY_TOOLS
+
+        status = "error"
+        try:
+            response = fn(c, name, args, origin, sid, text)
+            if not isinstance(response, dict) or response.get("ok") is not False:
+                status = "done"
+            return response
+        finally:
+            if name not in _READ_ONLY_TOOLS:
+                self.verified_targets.clear()
+            number = self.steps[-1]["step"] + 1 if self.steps else 1
+            self._record([_tool_step(number, {"name": name, "status": status}, name in _READ_ONLY_TOOLS)])
+
+    def stalled(self, c, origin, sid, *, previous=None):
+        effects = [step for step in self.steps if step["possible_side_effect"]]
+        targets = stall_targets({"steps": effects})
+        omitted = 0
+        if previous and not self.verifies(previous):
+            # Always merge the original preceding turn, never an intermediate
+            # snapshot of this same trace (the recovery hop can also stall).
+            effects = previous["steps"] + effects
+            omitted = previous.get("omitted", 0)
+            targets.update(stall_targets(previous))
+        # Bound the prompt without losing the first writes on a long trace.
+        snapshot = {"trace_id": self.trace_id, "status": "stalled",
+                    "expires_at": int(time.time()) + _STALL_TTL_SECONDS,
+                    "steps": effects if len(effects) <= 24 else effects[:12] + effects[-12:],
+                    "targets": sorted(targets) if len(targets) <= 24 else ["?"],
+                    "omitted": omitted + max(0, len(effects) - 24)}
+        with contextlib.suppress(sqlite3.Error):
+            standalone = not c.in_transaction
+            c.execute("insert or replace into settings(k,v) values(?,?)",
+                      (_stall_key(origin, sid), json.dumps(snapshot, ensure_ascii=False)))
+            if standalone:
+                c.commit()
+        return snapshot
+
+
+def _stall_key(origin, sid):
+    return "stalled-turn:" + stable(json.dumps([origin, sid]))
+
+
+def previous_stall(c, origin, sid):
+    with contextlib.suppress(sqlite3.Error, ValueError, RecursionError):
+        row = c.execute("select v from settings where k=?", (_stall_key(origin, sid),)).fetchone()
+        if row:
+            data = json.loads(row[0])
+            if (isinstance(data, dict) and data.get("status") == "stalled"
+                    and isinstance(data.get("steps"), list)
+                    and all(isinstance(s, dict) and type(s.get("step")) is int
+                            and isinstance(s.get("command"), str)
+                            and isinstance(s.get("target", ""), str)
+                            and isinstance(s.get("status"), str) for s in data["steps"])
+                    and type(data.get("omitted", 0)) is int
+                    and type(data.get("expires_at", 0)) is int
+                    and type(data.get("recoveries", 0)) is int
+                    and isinstance(data.get("targets", []), list)
+                    and all(isinstance(target, str) for target in data.get("targets", []))):
+                if "expires_at" in data and data["expires_at"] <= time.time():
+                    clear_stall(c, origin, sid, data)
+                    return None
+                return data
+    return None
+
+
+def finish_recovery(c, origin, sid, snapshot, *, verified):
+    """Expire unresolved context without treating expiry as verification."""
+    targets = stall_targets(snapshot)
+    attempts = snapshot.get("recoveries", 0) + 1
+    if verified or not targets or ("?" in targets and attempts >= _UNKNOWN_RECOVERY_TURNS):
+        clear_stall(c, origin, sid, snapshot)
+    elif "?" in targets or "expires_at" not in snapshot:
+        # Older snapshots have no deadline. Start one on the first recovery.
+        updated = dict(snapshot, recoveries=attempts)
+        updated.setdefault("expires_at", int(time.time()) + _STALL_TTL_SECONDS)
+        _replace_stall(c, origin, sid, snapshot, updated)
+
+
+def clear_stall(c, origin, sid, snapshot):
+    _replace_stall(c, origin, sid, snapshot, None)
+
+
+def _replace_stall(c, origin, sid, snapshot, replacement):
+    # A concurrent turn may have published a different stall since we read this one.
+    with contextlib.suppress(sqlite3.Error):
+        standalone = not c.in_transaction
+        expected = (_stall_key(origin, sid), json.dumps(snapshot, ensure_ascii=False))
+        if replacement is None:
+            c.execute("delete from settings where k=? and v=?", expected)
+        else:
+            c.execute("update settings set v=? where k=? and v=?",
+                      (json.dumps(replacement, ensure_ascii=False), *expected))
+        if standalone:
+            c.commit()
 
 
 def owner_messages(record, owner):

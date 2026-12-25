@@ -853,6 +853,8 @@ def tool(c, name, args, origin, sid="", user_text="", *, event_id=None, tz=None)
 
 
 def ask(c, sid, text, origin, *, review=None, long=False, model_override=None):
+    from session_history import ToolTrace, finish_recovery, previous_stall
+
     if not text.strip():
         raise ValueError("消息为空")
     _ask_t0 = time.time()
@@ -954,6 +956,22 @@ def ask(c, sid, text, origin, *, review=None, long=False, model_override=None):
     # All tool hops and backend retries for this incoming turn share one evidence ID, fixed cur_tz and mutable turn_state.
     turn_tool = partial(tool, event_id=f"{origin}:{sid}:{uuid.uuid4().hex}", tz=cur_tz)
     turn_state = {"text": text, "user_ts": turn_user_ts, "mutated": False}
+    previous = previous_stall(c, origin, sid)
+    if previous:
+        turn_state["previous_stall"] = previous
+        sysmsg += alwayson.stalled_prompt(previous)
+
+    def _finish_recovery():
+        if previous and not turn_state.get("current_stall"):
+            finish_recovery(c, origin, sid, previous, verified=bool(turn_state.get("stall_verified")))
+
+    def _finish_reply(reply, *, generated=True):
+        reply = alwayson.guard_stalled_reply(
+            reply, turn_state.get("current_stall") or previous, generated=generated
+        )
+        _finish_recovery()
+        return reply
+
     ictx = _WECHAT_INTERJECT_CTX.get() if (origin == "wechat" and not long) else None
 
     def _sync_latest_text():
@@ -987,7 +1005,7 @@ def ask(c, sid, text, origin, *, review=None, long=False, model_override=None):
                 chat_kw["interject_ctx"] = ictx
             if model_override:
                 chat_kw["model_override"] = model_override
-            return alwayson.chat_with_gemini(
+            reply = alwayson.chat_with_gemini(
                 c,
                 sid,
                 text,
@@ -1003,6 +1021,9 @@ def ask(c, sid, text, origin, *, review=None, long=False, model_override=None):
                 tz=cur_tz,
                 **chat_kw,
             )
+            # Gemini applies the guard before writing its transcript and turn pair.
+            _finish_recovery()
+            return reply
         except Exception as _gem_exc:
             if getattr(c, "in_transaction", False):
                 with contextlib.suppress(Exception):
@@ -1042,12 +1063,14 @@ def ask(c, sid, text, origin, *, review=None, long=False, model_override=None):
                             if jobs else "之前的操作可能已生效")
                 reply = (f"{alwayson.owner_callname(PERSONA)}，收尾时出了异常，{progress}，为避免重复执行没有重跑。"
                          f"工作区核查结果为 {alwayson._workspace_changes()[:300]}。\n[STICKER:baoqian]")
+                reply = _finish_reply(reply, generated=False)
                 alwayson.persist_turns_safe(c, sid, [("user", latest_text, turn_user_ts), ("assistant", reply, int(time.time()))])
                 return reply
             # 若 Gemini 已执行超过 120s 才报错（可能已产生工具副作用或长时间卡住），不再静默回退给无 Bash 的 Claude 兜底
             if time.time() - _ask_t0 > 120:
                 reply = (f"{alwayson.owner_callname(PERSONA)}，刚才这轮超时，没拿到完整的执行回执。"
                          f"工作区核查结果为 {alwayson._workspace_changes()[:300]}。\n[STICKER:baoqian]")
+                reply = _finish_reply(reply, generated=False)
                 alwayson.persist_turns_safe(c, sid, [("user", latest_text, turn_user_ts), ("assistant", reply, int(time.time()))])
                 return reply
 
@@ -1063,6 +1086,7 @@ def ask(c, sid, text, origin, *, review=None, long=False, model_override=None):
     from session_history import model_request
 
     trace_id = str(uuid.uuid4())
+    trace = ToolTrace(trace_id, "Router AI · " + latest_text[:40])
     actions = set()
     assigned_workers = set()
     final_only = False
@@ -1123,7 +1147,7 @@ def ask(c, sid, text, origin, *, review=None, long=False, model_override=None):
                         c,
                         sid,
                         latest_text,
-                        PERSONA.read_text(),
+                        PERSONA.read_text() + alwayson.stalled_prompt(previous),
                         str(_mr_exc)[:120],
                         history_messages=base_history,
                         review=review,
@@ -1133,6 +1157,7 @@ def ask(c, sid, text, origin, *, review=None, long=False, model_override=None):
                     )
                     if _is_force_interrupted():
                         return _force_stop_response()
+                    fb_reply = _finish_reply(fb_reply)
                     alwayson.persist_turns_safe(
                         c, sid, [("user", latest_text, turn_user_ts), ("assistant", fb_reply, int(time.time()))]
                     )
@@ -1180,6 +1205,7 @@ def ask(c, sid, text, origin, *, review=None, long=False, model_override=None):
 
             if _is_force_interrupted():
                 return _force_stop_response()
+            reply = _finish_reply(reply)
             alwayson.persist_turns_safe(c, sid, [("user", latest_text, turn_user_ts), ("assistant", reply, int(time.time()))])
             return reply
         if final_only or step >= 6:
@@ -1203,7 +1229,7 @@ def ask(c, sid, text, origin, *, review=None, long=False, model_override=None):
                     actions.add(cname)
                     reserved_action = True
                 with alwayson.track_dispatches(assigned_workers):
-                    answer = turn_tool(c, cname, call["input"], origin, sid, latest_text)
+                    answer = trace.router_call(turn_tool, c, cname, call["input"], origin, sid, latest_text)
                 if is_write_tool:
                     turn_state["mutated"] = True
             except DispatchRejected as e:
