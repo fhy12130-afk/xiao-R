@@ -138,6 +138,25 @@ def preferences(c, query="", limit=12, recent=False):
     return ranked(notes, query, limit, recent)
 
 
+_RESULTS_ONLY = (
+    "\n【后台开发汇报硬性约束】不汇报后台开发过程，只在测试、上线后统一汇报最终结果。"
+    "微信和后台任务结项只简述业务结果、影响范围、是否需要用户操作和可回滚保障。"
+    "失败、阻塞、需要决定时如实简报，不得臆测测试通过、已上线或可回滚。"
+    "分支名、commit 哈希、编译环境、单测条数、.bak 备份路径和容器内网 IP "
+    "只放工作区笔记 notes/，不得出现在对外汇报中。普通问答照常。"
+)
+
+
+def development_report_prompt(c, home):
+    """Explicit memory rules outrank the profile, independent of recall and its limits."""
+    for (rule,) in c.execute("select rule from memory_notes where rule like '%开发%' "
+                             "or rule like '%后台%' or rule like '%上线%' order by updated desc,id desc"):
+        style = person_store.development_report_style(rule)
+        if style and not person_store.is_vetoed(home, rule):
+            return _RESULTS_ONLY if style == "results_only" else ""
+    return _RESULTS_ONLY if person_store.read_development_report_style(home) == "results_only" else ""
+
+
 def record_fact(c, subject, quote, source, recorded=None):
     subject, quote = subject.strip(), quote.strip()
     if not subject or not quote or len(subject)>160 or len(quote)>600:

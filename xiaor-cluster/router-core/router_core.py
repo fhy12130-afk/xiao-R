@@ -913,6 +913,72 @@ def guard_report_reply(reply, reports, question=""):
     return "\n".join(filter(None, [*additions.values(), cleaned])) or "已查阅本地报告，尚无可确认的明细。"
 
 
+_DEV_DETAIL = re.compile(
+    r"分支|编译|构建环境|单测|单元测试|蓝绿|内网\s*IP|容器地址|\.bak|"
+    r"(?<![a-z])(?:git|branch|commit|sha-?1|hash|pytest|unittest|go\s+test)(?![a-z])|"
+    r"(?:deploy|release|feat(?:ure)?|fix|hotfix|dev|origin)/|"
+    r"(?<![0-9a-z])(?=[0-9]{0,39}[a-f])[a-f0-9]{7,40}(?![0-9a-z])|"
+    r"(?:go|golang|python|node(?:\.js)?|gcc|rustc|clang)\s*v?\d+\.\d+|"
+    r"\d+(?:/\d+)?\s*(?:(?:组|个|条|项|套|例)\s*[^，,。；;\n]{0,10})?(?:测试|用例)|"
+    r"(?:测试|用例)\s*(?:共|新增|通过|[:：])?\s*\d+|\d+\s*(?:tests?|passed)(?![a-z])|"
+    r"(?<!\d)(?:10\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])|192\.168)(?:\.\d{1,3}){2}(?!\d)",
+    re.I,
+)
+_REPORT_CONTEXT = re.compile(
+    r"汇报|结项|后台任务|进展|回执|(?:已|未|刚|成功|完成|无法|并)(?:经)?(?:上线|部署|发布|完成|修复|更新)"
+    r"|(?:上线|部署|发布|更新)(?:了|成功|完成|失败)|可回滚|无需操作"
+)
+_DEV_FAILURE = re.compile(r"失败|未通过|没做完|未完成|未上线|阻塞")
+
+
+def _save_development_note(workspace, redacted):
+    """A notes failure must never expose the draft or cause a task retry."""
+    try:
+        notes = Path(workspace) / "notes"
+        if notes.is_symlink():
+            return
+        notes.mkdir(parents=True, exist_ok=True)
+        with (notes / f"development-{uuid.uuid4().hex}.md").open("x", encoding="utf-8") as f:
+            f.write(redacted + "\n")
+    except OSError as exc:
+        print(f"[router] development note unavailable ({type(exc).__name__})", file=sys.stderr)
+
+
+def _development_report(reply, *, workspace, background=False, question=""):
+    """Keep business clauses from a noncompliant report, including negative outcomes."""
+    if not reply or not _DEV_DETAIL.search(reply):
+        return reply
+    if not background and not _REPORT_CONTEXT.search(question + "\n" + reply):
+        return reply
+    body = alwayson._redact_preserve_format(reply).strip()
+    if body.startswith("[SILENT]"):
+        return "[SILENT]"
+    urgent = body.startswith("[URGENT]")
+    body = body.removeprefix("[URGENT]").strip()
+    _save_development_note(workspace, body)
+
+    # Remove inline annotations before splitting, since they may contain commas.
+    def annotation(match):
+        detail = match[1]
+        return "" if _DEV_DETAIL.search(detail) and not _DEV_FAILURE.search(detail) else match[0]
+
+    body = re.sub(r"[（(]([^（）()]+)[）)]", annotation, body)
+    kept = []
+    for clause in re.split(r"[，,。；;、\n]+", body):
+        clause = clause.strip(" \t*-•")
+        if not clause:
+            continue
+        if _DEV_DETAIL.search(clause):
+            if _DEV_FAILURE.search(clause):
+                kept.append("任务未顺利完成，最终状态待核实")
+            elif re.match(r"^(?:必要时|如有问题)?可(?:以)?回滚(?:到|至|[：:])", clause):
+                kept.append("可回滚")
+            continue
+        kept.append(clause)
+    summary = "。".join(dict.fromkeys(kept)) or "最终结果尚待核实"
+    return ("[URGENT] " if urgent else "") + summary.rstrip("。") + "。"
+
+
 def _add_report(reports, label, report):
     # An E reference, its parent case and a later tool call can resolve to the same body.
     if report and all(body != report for _, body in reports):
@@ -964,24 +1030,29 @@ _REPORT_GUARD_USERS = 0
 def _with_report_check(stall_guard):
     @wraps(stall_guard)
     def checked(reply, *args, **kwargs):
-        check = _GEMINI_REPORT_CHECK.get()
+        check, finish = _GEMINI_REPORT_CHECK.get() or (None, None)
         if check and kwargs.get("generated", True):
             reply = check(reply)
-        return stall_guard(reply, *args, **kwargs)
+        reply = stall_guard(reply, *args, **kwargs)
+        return finish(reply) if finish else reply
 
     return checked
 
 
-def _chat_with_report_check(check, *args, **kwargs):
+def _chat_with_report_check(check, *args, finish=None, **kwargs):
     global _REPORT_GUARD_USERS
+    if check is None and finish is None:
+        return alwayson.chat_with_gemini(*args, **kwargs)
     with _REPORT_GUARD_LOCK:
         if not _REPORT_GUARD_USERS:
             alwayson.guard_stalled_reply = _with_report_check(alwayson.guard_stalled_reply)
         _REPORT_GUARD_USERS += 1
         adapter = alwayson.guard_stalled_reply
-    token = _GEMINI_REPORT_CHECK.set(check)
+    token = _GEMINI_REPORT_CHECK.set((check, finish))
     try:
-        return alwayson.chat_with_gemini(*args, **kwargs)
+        reply = alwayson.chat_with_gemini(*args, **kwargs)
+        # Early returns may bypass Gemini's pre-save guard.
+        return finish(reply) if finish else reply
     finally:
         _GEMINI_REPORT_CHECK.reset(token)
         with _REPORT_GUARD_LOCK:
@@ -1062,6 +1133,8 @@ def ask(c, sid, text, origin, *, review=None, long=False, model_override=None):
                 break
     if core_rules:
         sysmsg += "\n核心称谓与红线\n" + "\n".join(core_rules)
+    report_prompt = memory.development_report_prompt(c, ROOT)
+    sysmsg += report_prompt
     rows = alwayson.fetch_turns(c, sid, limit=20)
     messages = []
     wechat_log = False
@@ -1182,6 +1255,14 @@ def ask(c, sid, text, origin, *, review=None, long=False, model_override=None):
             reply = patrol.guard_status_reply(reply, patrol_history, question)
         return reply
 
+    def _format_report(reply):
+        if not report_prompt:
+            return reply
+        return _development_report(
+            reply, workspace=xc.resolve_path(cur_cfg, "workspace", "router/workspace"),
+            background=alwayson.is_selfrun(sid, origin), question=turn_state["text"],
+        )
+
     def _finish_reply(reply, *, generated=True):
         if generated:
             reply = _check_reports(reply)
@@ -1189,7 +1270,7 @@ def ask(c, sid, text, origin, *, review=None, long=False, model_override=None):
             reply, turn_state.get("current_stall") or previous, generated=generated
         )
         _finish_recovery()
-        return reply
+        return _format_report(reply)
 
     ictx = _WECHAT_INTERJECT_CTX.get() if (origin == "wechat" and not long) else None
 
@@ -1231,6 +1312,7 @@ def ask(c, sid, text, origin, *, review=None, long=False, model_override=None):
                 sid,
                 text,
                 origin,
+                finish=_format_report if report_prompt else None,
                 review=review,
                 sysmsg=sysmsg,
                 messages=gemini_messages,
@@ -1385,7 +1467,7 @@ def ask(c, sid, text, origin, *, review=None, long=False, model_override=None):
                         c,
                         sid,
                         latest_text,
-                        PERSONA.read_text() + alwayson.stalled_prompt(previous),
+                        PERSONA.read_text() + report_prompt + alwayson.stalled_prompt(previous),
                         str(_mr_exc)[:120],
                         history_messages=base_history,
                         review=review,
@@ -1947,10 +2029,13 @@ def _resume_confirmation(c, tid, payload):
     state = {"resuming_confirmation": True, "previous_stall": previous_stall(c, origin, sid),
              "confirmation_ready": still_current}
     allowed = (alwayson._READ_ONLY_TOOLS - {"web_search"}) | {"assign", "memory_write", "set_timer"}
-    prompt = (PERSONA.read_text() + "\n" + INSTRUCTIONS.read_text()
+    report_prompt = memory.development_report_prompt(c, ROOT)
+    prompt = (PERSONA.read_text() + "\n" + INSTRUCTIONS.read_text() + report_prompt
               + alwayson.stalled_prompt(state["previous_stall"]))
-    reply = alwayson.chat_with_gemini(
-        c, sid, choice, origin, sysmsg=prompt,
+    finish = (partial(_development_report, workspace=xc.resolve_path(None, "workspace", "router/workspace"),
+                      question=offer) if report_prompt else None)
+    reply = _chat_with_report_check(
+        None, c, sid, choice, origin, sysmsg=prompt, finish=finish,
         messages=history + [{"role": "user", "content": choice}],
         available_tools=[t for t in TOOLS if t["name"] in allowed],
         tool_fn=partial(tool, event_id=f"confirmation:{tid}"), workers_list=workers(),
@@ -2014,11 +2099,14 @@ def run_selfrun(c, tid):
     qh = (cur_cfg.get("patrol") or {}).get("quiet_hours") or cur_cfg.get("quiet_hours") or {"start": "00:00", "end": "09:00"}
     now_s = datetime.datetime.now(xc.get_tz(cur_cfg)).strftime("%Y-%m-%d %H:%M")
     callname = alwayson.owner_callname(PERSONA)
+    report_prompt = memory.development_report_prompt(c, ROOT)
     if kind == "selftask":
+        report = ("开发过程只写入工作区笔记，最后按系统约束汇报业务结果"
+                  if report_prompt else f"最后用跟{callname}说话的口吻简短汇报做了什么、结果放在哪")
         text = (
             f"【{callname}交给你的后台任务 T{tid}】{note}\n现在是 {now_s}。这是你自己在后台安静地做，不着急："
             f"踏实做完（可以用终端和文件工具，成果用绝对路径放进 {ws_dir} 并 git commit），"
-            f"最后用跟{callname}说话的口吻简短汇报做了什么、结果放在哪。若在免打扰时段（{qh.get('start','00:00')}–{qh.get('end','09:00')}）且不紧急，正常写汇报即可，系统会自动等到醒来后发给{callname}；真紧急才在开头加 [URGENT]。"
+            f"{report}。若在免打扰时段（{qh.get('start','00:00')}–{qh.get('end','09:00')}）且不紧急，正常写汇报即可，系统会自动等到醒来后发给{callname}；真紧急才在开头加 [URGENT]。"
         )
     else:
         text = (
@@ -2065,6 +2153,8 @@ def run_selfrun(c, tid):
     with c:
         c.execute("delete from settings where k=?", (retry_key,))
     out = (reply or "").strip()
+    if report_prompt:
+        out = _development_report(out, workspace=ws_dir, background=True)
     urgent = out.startswith("[URGENT]")
     if urgent:
         out = out[len("[URGENT]"):].strip()

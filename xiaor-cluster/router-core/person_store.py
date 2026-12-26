@@ -3,6 +3,7 @@ from collections import defaultdict
 from contextlib import contextmanager
 from datetime import date, datetime
 import fcntl
+from functools import lru_cache
 import hashlib
 import json
 import math
@@ -160,6 +161,49 @@ def is_vetoed(home, text) -> bool:
     return _matches(vetoes, text) or (bool(old) and _matches(vetoes, old))
 
 
+def development_report_style(text):
+    """Recognize explicit owner instructions, never copy free text into a prompt."""
+    text = _plain_claim(text)
+    if not re.search(r"后台开发|开发过程|开发进度|后台任务|测试.{0,8}上线", text):
+        return None
+    if re.search(r"(?:恢复|重新|需要详细)汇报(?:后台)?开发(?:过程|进度)|(?:不要|不能|别|不再)只(?:汇)?报", text):
+        return "default"
+    if re.search(r"(?:不|不要|不用|无需|不必|没必要|别|禁止)(?:再)?(?:跟我|向我)?汇报(?:后台)?开发(?:过程|进度)"
+                 r"|(?:后台)?开发(?:的)?(?:过程|进度).{0,12}(?:不用|不要|无需|不必|没必要|别)(?:再)?(?:跟我|向我)?汇报"
+                 r"|只(?:需|要)?(?:汇报|报|看).{0,20}(?:最终)?结果"
+                 r"|最终结果.{0,16}上线.{0,8}统一汇报", text):
+        return "results_only"
+    return None
+
+
+def read_development_report_style(home):
+    """Use owner evidence even when the prompt profile has been truncated."""
+    try:
+        directory = _person(home)
+        stat = (directory / "observations.jsonl").lstat()
+        revision = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
+        return _stored_report_style(directory, revision, tuple(_veto_keys(home)))
+    except (OSError, ValueError):
+        return None
+
+
+@lru_cache(maxsize=4)
+def _stored_report_style(directory, revision, vetoes):
+    """Revisit the journal only on append, replacement or a change to vetoes."""
+    style = None
+    for row in _rows(directory):
+        # Live memory_notes are resolved separately, including revisions/deletions.
+        if row["source"] not in _OWNER_SOURCES or row["source"] == "sqlite_preferences":
+            continue
+        value = row.get("development_report_style")
+        if value is None and not row.get("input_hash") and _is_explicit_row(row):
+            value = development_report_style(row["observation"])
+        if value in ("results_only", "default") and not (
+                _matches(vetoes, row["observation"]) or _matches(vetoes, _subject(row["subject"]))):
+            style = value
+    return style
+
+
 def _screen_profile_line(line, vetoes):
     """A veto of a historical claim removes its annotation, preserving the current claim."""
     item = _PROFILE_ITEM.match(line)
@@ -212,6 +256,11 @@ def record_observation(home, source, observation, *, category="偏好", confiden
         return {"ok": False, "error": str(exc)}
     if explicit:
         row["explicit"] = True
+    if source in _OWNER_SOURCES and source != "sqlite_preferences":
+        style = development_report_style(row["observation"])
+        confirmed = development_report_style(_line(source_text)) == style if source_text else explicit
+        if style and confirmed:
+            row["development_report_style"] = style
     if source_text:
         # Keep a fingerprint of the actual message, not another copy of its private text.
         row["input_hash"] = hashlib.sha256(_line(source_text).encode("utf-8")).hexdigest()
