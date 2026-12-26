@@ -672,7 +672,18 @@ def tool(c, name, args, origin, sid="", user_text="", *, event_id=None, tz=None)
         return evolve_client.save_goal_plan(ROOT, **args)
     if name == "phone_decisions" and origin == "wechat":
         from mobile import phone_decisions
-        return phone_decisions(c, user_text, args["parts"])
+        # Reject before mobile changes the case state to "sending".
+        parts = args.get("parts")
+        if not isinstance(parts, list) or not parts:
+            raise ValueError("请指定待办及用户原话")
+        option_reply = memory.OPTION_REPLY.fullmatch(user_text)
+        for part in parts:
+            if not isinstance(part, dict) or not all(
+                    isinstance(part.get(key), str) for key in ("ref", "kind", "quote")):
+                raise ValueError("待办编号、回复类型和原话须为文本")
+            if part["kind"] == "fact" and (option_reply or memory.OPTION_REPLY.fullmatch(part["quote"])):
+                raise ValueError("选项回复不能作为待办已完成的事实")
+        return phone_decisions(c, user_text, parts)
     if name == "cases":
         choices = casebook.choices(c)
         if origin == "wechat":
@@ -702,7 +713,10 @@ def tool(c, name, args, origin, sid="", user_text="", *, event_id=None, tz=None)
             raise ValueError("待办编号、主题或状态已变化")
         return casebook.update(c,None,args["ref"],"resolve",quote,origin+"/"+sid)
     if name == "record_fact":
-        quote = args["quote"].strip()
+        if memory.OPTION_REPLY.fullmatch(user_text):
+            raise ValueError("单独的选项回复不能证明事项已完成")
+        quote = args.get("quote")
+        quote = quote.strip() if isinstance(quote, str) else ""
         if not quote or quote not in user_text:
             raise ValueError("请引用本次用户确认的原话")
         return memory.record_fact(c,args["subject"],quote,f"{origin}/{sid}")
@@ -976,6 +990,33 @@ def _chat_with_report_check(check, *args, **kwargs):
                 alwayson.guard_stalled_reply = adapter.__wrapped__
 
 
+def _record_option_reply(c, sid, origin, history, text, *, wechat_log):
+    if not history or not memory.OPTION_REPLY.fullmatch(text):
+        return None
+    last = history[-1]
+    if (last.get("role") != "assistant" or last.get("_proactive")
+            or not isinstance(last.get("content"), str) or not last["content"].strip()):
+        return None
+    if wechat_log:
+        # WeClaw history has a timestamp but no SQLite row ID. A replay of
+        # the same offer must resolve to the same key after log deduplication.
+        turn_id = last.get("turn_id") or last.get("id")
+        if not turn_id:
+            stamp = last.get("_ts")
+            # Without a timestamp, include context to distinguish repeated menus.
+            identity = last["content"] if stamp else json.dumps(history, ensure_ascii=False, sort_keys=True)
+            turn_id = f"wechat:{stamp or ''}:{hashlib.sha256(identity.encode()).hexdigest()}"
+    else:
+        row = c.execute("select id,role,text from turns where sid=? order by id desc limit 1",
+                        (sid,)).fetchone()
+        if not row or row[1] != "assistant" or row[2][:7000] != last["content"]:
+            return None
+        turn_id = row[0]
+        # The model context is clipped. Preserve the entire option for audit.
+        last = dict(last, content=row[2])
+    return memory.record_option_confirmation(c, [last], text, f"{origin}/{sid}", turn_id)
+
+
 def ask(c, sid, text, origin, *, review=None, long=False, model_override=None):
     from session_history import ToolTrace, finish_recovery, previous_stall
 
@@ -1023,6 +1064,7 @@ def ask(c, sid, text, origin, *, review=None, long=False, model_override=None):
         sysmsg += "\n核心称谓与红线\n" + "\n".join(core_rules)
     rows = alwayson.fetch_turns(c, sid, limit=20)
     messages = []
+    wechat_log = False
     for role, body, ts_val in rows:
         item = {"role": role, "content": body[:7000]}
         if ts_val is not None:
@@ -1034,6 +1076,7 @@ def ask(c, sid, text, origin, *, review=None, long=False, model_override=None):
         batch_parts = _WECHAT_BATCH_PARTS.get()
         batch_times = _WECHAT_BATCH_TIMES.get()
         if wx_messages:
+            wechat_log = True
             messages = wx_messages
             strip_parts = batch_parts
             if not strip_parts:
@@ -1060,8 +1103,14 @@ def ask(c, sid, text, origin, *, review=None, long=False, model_override=None):
     base_history = list(messages)
     # Match only after stripping the raw WeChat fragments. Keep them intact in
     # the delivery ledger, including their individual timestamps and IDs.
+    raw_option_reply = text if memory.OPTION_REPLY.fullmatch(text) else None
     choice = ""
+    confirmation = None
     if review is None and not long and not alwayson.is_selfrun(sid, origin):
+        if origin in {"wechat", "terminal", "mac", "workbench"}:
+            confirmation = _record_option_reply(c, sid, origin, base_history, text, wechat_log=wechat_log)
+            if confirmation:
+                sysmsg += f"\n本次选项确认已登记为 {confirmation}，无需重复记录。该记录只说明用户的选择，不代表已执行。"
         choice = alwayson.confirmed_option(base_history, text)
         if choice:
             text = choice
@@ -1095,8 +1144,19 @@ def ask(c, sid, text, origin, *, review=None, long=False, model_override=None):
     call_tool = partial(tool, event_id=f"{origin}:{sid}:{uuid.uuid4().hex}", tz=cur_tz)
     patrol_history = []
 
-    def turn_tool(conn, name, args, *params, **kwargs):
-        result = call_tool(conn, name, args, *params, **kwargs)
+    def turn_tool(conn, name, args, origin, sid, user_text):
+        if raw_option_reply and name in ("record_fact", "phone_decisions"):
+            # The model's rendition of a choice is never user evidence.
+            if user_text in (raw_option_reply, text):
+                user_text = raw_option_reply
+                quote = args.get("quote")
+                if (name == "record_fact" and confirmation and isinstance(quote, str)
+                        and quote.strip() == raw_option_reply.strip()):
+                    return confirmation
+            elif choice and user_text.startswith(choice + "\n\n"):
+                # Keep actual follow-up messages appended during planning.
+                user_text = raw_option_reply + user_text[len(choice):]
+        result = call_tool(conn, name, args, origin, sid, user_text)
         if name in ("case_history", "worker_conversation") and isinstance(result, dict):
             for record in result.get("reports", []):
                 _add_report(reports, args.get("worker") or args["ref"], record["report"])

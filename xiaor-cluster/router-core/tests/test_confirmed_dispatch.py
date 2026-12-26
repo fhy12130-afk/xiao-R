@@ -9,13 +9,21 @@ import unittest
 from unittest.mock import Mock, patch
 
 import alwayson
+import decision_review
 import router_core
+import router_memory
 import session_history
 import watch
 
 
 OFFER = "选哪一项？\nA：派 shop-ops 排查超新星，记笔记，20 分钟后提醒。\nB：暂缓。"
 SID = "wechat-owner"
+OPTIONS = (
+    "A：继续 P5-Pilot3。\n  只做离线验证，不提交。",
+    "B：先暂停，保留现有结果。",
+    "C：关闭项目。",
+)
+MENU = "论文 5 选哪项？\n" + "\n".join(OPTIONS) + "\n老大点头或回个字母我就去办。"
 ACTIONS = [
     ("assign", {"worker": "shop-ops", "task": "排查超新星"}),
     ("memory_write", {"text": "已安排超新星排查"}),
@@ -115,6 +123,233 @@ class ConfirmedDispatchTests(unittest.TestCase):
         for name, _ in ACTIONS:
             self.assertIn(f"- {name}(", prompt)
         self.assert_executed_once()
+
+    def test_short_answers_automatically_record_the_exact_option_and_turn(self):
+        for count, (reply, index) in enumerate(
+                [("a", 0), ("A", 0), ("选A", 0), ("选 a", 0), ("b", 1), ("C", 2)], 1):
+            with self.subTest(reply=reply):
+                alwayson.persist_turns_safe(self.db, SID, [("assistant", MENU)])
+                turn_id = self.db.execute("select max(id) from turns where sid=?", (SID,)).fetchone()[0]
+                self.send([reply], plan("收到。"))
+                rows = self.db.execute("select id,quote from confirmed_facts order by id").fetchall()
+                self.assertEqual(len(rows), count)
+                fact_id, quote = rows[-1]
+                self.assertEqual(json.loads(quote), {
+                    "user_reply": reply, "resolved_option_quote": OPTIONS[index], "turn_id": turn_id,
+                })
+                decision = router_memory.decisions(self.db, OPTIONS[index])[0]
+                self.assertEqual(decision["id"], f"F{fact_id}")
+                self.assertEqual(decision["reply"], reply)
+                self.assertEqual(decision["turn_id"], turn_id)
+                self.assertEqual(decision["text"], OPTIONS[index] + " → " + reply)
+                note = (self.root / "confirmed-facts" / f"F{fact_id}.md").read_text(encoding="utf-8")
+                self.assertIn("用户原话：" + reply + "\n", note)
+                self.assertIn("所选方案原文：" + OPTIONS[index], note)
+        self.launch.assert_not_called()
+
+    def test_ask_uses_raw_reply_for_fact_tools_even_if_choice_is_expanded(self):
+        for number, (reply, choice, fragment) in enumerate([
+                ("a", OPTIONS[0], "离线验证"), ("A", OPTIONS[0], "继续"), ("选A", "", "选")], 1):
+            with self.subTest(reply=reply):
+                alwayson.persist_turns_safe(self.db, SID, [("assistant", MENU)])
+                actions = [
+                    ("record_fact", {"subject": "论文", "quote": reply}),
+                    ("record_fact", {"subject": "论文", "quote": fragment}),
+                    ("record_fact", {"subject": "论文", "quote": None}),
+                    ("phone_decisions", {"parts": [{"ref": "P1", "kind": "fact", "quote": fragment}]}),
+                ]
+                with patch("alwayson.confirmed_option", return_value=choice), \
+                        patch("mobile.phone_decisions") as apply_decision, \
+                        patch("wechat_episodes.record_turn_tool_receipts") as receipts:
+                    self.send([reply], plan("", actions), plan("已登记选择。"))
+                apply_decision.assert_not_called()
+                receipts.assert_called_once()
+                duplicate, partial, malformed, phone = receipts.call_args.args[-1]
+                self.assertTrue(duplicate["ok"])
+                self.assertEqual(duplicate["result"], f"F{number}")
+                for rejected in (partial, malformed, phone):
+                    self.assertFalse(rejected["ok"])
+                    self.assertIn("ValueError", rejected["result"])
+                self.assertIn("单独的选项回复", partial["result"])
+                self.assertIn("选项回复不能作为待办", phone["result"])
+                self.assertEqual(self.db.execute("select count(*) from confirmed_facts").fetchone()[0], number)
+                self.assertEqual(router_memory.decisions(self.db, "")[0]["reply"], reply)
+                self.assertEqual(router_memory.facts(self.db, ""), [])
+
+    def test_fact_tools_can_quote_a_real_followup_but_not_expanded_option_text(self):
+        alwayson.persist_turns_safe(self.db, SID, [("assistant", MENU)])
+        followup = "报告已经提交"
+        ctx = {"max_rounds": 1, "peek": lambda: True, "drain": Mock(return_value=followup)}
+        actions = [("record_fact", {"subject": "论文", "quote": quote}) for quote in ("离线验证", followup)]
+        with patch("alwayson.confirmed_option", side_effect=lambda history, text: OPTIONS[0] if text == "a" else ""):
+            self.send(["a"], plan("", actions), plan("收到。"), ctx=ctx)
+        ctx["drain"].assert_called_once_with("pre_hop")
+        fact, = router_memory.facts(self.db, "")
+        self.assertEqual(fact["text"], "论文 · " + followup)
+        decision, = router_memory.decisions(self.db, "")
+        self.assertEqual(decision["reply"], "a")
+
+    def test_phone_decisions_validates_all_parts_before_applying_any(self):
+        instruction = {"ref": "P1", "kind": "instruction", "quote": "选A"}
+        with patch("mobile.phone_decisions") as apply_decision:
+            for invalid in (None, {}, "fact", dict(instruction, kind=[]),
+                            dict(instruction, kind="fact", quote=1), dict(instruction, ref=None),
+                            dict(instruction, kind="fact", quote="选")):
+                with self.subTest(part=invalid), self.assertRaises(ValueError):
+                    router_core.tool(self.db, "phone_decisions", {"parts": [instruction, invalid]},
+                                     "wechat", SID, "选A")
+            apply_decision.assert_not_called()
+            router_core.tool(self.db, "phone_decisions", {"parts": [instruction]}, "wechat", SID, "选A")
+            apply_decision.assert_called_once_with(self.db, "选A", [instruction])
+
+    def test_missing_or_non_text_offer_cannot_supply_evidence(self):
+        for content in (None, [MENU], {}, 1, ""):
+            last = {"role": "assistant", "_ts": "2026-12-26T22:11:00+08:00"}
+            if content is not None:
+                last["content"] = content
+            with self.subTest(content=content):
+                self.assertIsNone(router_core._record_option_reply(
+                    self.db, SID, "wechat", [last], "a", wechat_log=True))
+                self.assertIsNone(decision_review.resolve_option([last], "a", 1))
+
+    def test_logged_offer_after_input_deduplication_can_only_be_answered_once(self):
+        self.offer()  # The SQLite fallback contains a different menu.
+        for reply in ("选A", "选A", "b"):
+            self.history.return_value = [
+                {"role": "assistant", "content": MENU, "_ts": "2026-12-26T22:11:00+08:00"},
+                {"role": "user", "content": reply},
+            ]
+            self.send([reply], plan("收到。"))
+        (quote,), = self.db.execute("select quote from confirmed_facts")
+        evidence = json.loads(quote)
+        self.assertEqual(evidence["user_reply"], "选A")
+        self.assertEqual(evidence["resolved_option_quote"], OPTIONS[0])
+        self.assertIn("2026-12-26T22:11:00+08:00", evidence["turn_id"])
+
+    def test_undated_weclaw_offers_use_context_to_identify_replays(self):
+        def record(topic, reply):
+            history = [{"role": "user", "content": topic}, {"role": "assistant", "content": MENU}]
+            return router_core._record_option_reply(self.db, SID, "wechat", history, reply, wechat_log=True)
+
+        first = record("第一轮", "选A")
+        self.assertIsNotNone(first)
+        self.assertEqual(record("第一轮", "选A"), first)
+        self.assertIsNone(record("第一轮", "b"))
+        self.assertIsNotNone(record("第二轮", "b"))
+        rows = self.db.execute("select quote from confirmed_facts order by id")
+        a, b = [json.loads(row[0]) for row in rows]
+        self.assertNotEqual(a["turn_id"], b["turn_id"])
+        self.assertEqual((a["user_reply"], a["resolved_option_quote"]), ("选A", OPTIONS[0]))
+        self.assertEqual((b["user_reply"], b["resolved_option_quote"]), ("b", OPTIONS[1]))
+
+    def test_isolated_letter_cannot_be_recorded_even_by_a_fact_tool_call(self):
+        alwayson.persist_turns_safe(self.db, "another-session", [("assistant", MENU)])
+        self.send(["a"], plan("请说一下对应哪组选项。"))
+        with self.assertRaises(ValueError):
+            router_core.tool(self.db, "record_fact", {"subject": "论文", "quote": "a"},
+                             "wechat", SID, "a")
+        with patch("mobile.phone_decisions") as apply_decision:
+            with self.assertRaises(ValueError):
+                router_core.tool(self.db, "phone_decisions",
+                                 {"parts": [{"ref": "P1", "kind": "fact", "quote": "a"}]},
+                                 "wechat", SID, "a")
+            apply_decision.assert_not_called()
+        self.assertEqual(self.db.execute("select count(*) from confirmed_facts").fetchone()[0], 0)
+        self.assertEqual(router_memory.decisions(self.db, ""), [])
+
+    def test_group_reports_equations_and_names_are_not_menus(self):
+        for body in ("A 组已完成。\nB 组还在跑。", "检查完毕。A 组已完成。B 组还在跑。",
+                     "检查完毕；A 组已完成; B 组还在跑。", "a = 1\nb = 2",
+                     "A. Smith 和 B. Jones 都在跑。"):
+            for reply in ("a", "b"):
+                with self.subTest(body=body, reply=reply):
+                    alwayson.persist_turns_safe(self.db, SID, [("assistant", body)])
+                    self.send([reply], plan("收到。"))
+        self.assertEqual(self.db.execute("select count(*) from confirmed_facts").fetchone()[0], 0)
+
+    def test_spaced_scheme_labels_are_included_in_full_in_the_ledger(self):
+        for style in ("方案 {}：", "**方案 {}**：", "方案 {} "):
+            options = [style.format("A") + "继续", style.format("B") + "暂停"]
+            history = [{"role": "assistant", "content": "\n".join(options)}]
+            for reply, expected in zip(("选A", "b"), options):
+                with self.subTest(style=style, reply=reply):
+                    turn_id = style + reply
+                    self.assertIsNotNone(router_memory.record_option_confirmation(
+                        self.db, history, reply, "wechat/" + SID, turn_id))
+                    quote = self.db.execute("select quote from confirmed_facts order by id desc limit 1").fetchone()[0]
+                    self.assertEqual(json.loads(quote), {
+                        "user_reply": reply, "resolved_option_quote": expected, "turn_id": turn_id,
+                    })
+
+    def test_references_inside_multiline_options_never_create_a_third_choice(self):
+        for turn_id, reference in enumerate(("节点 C: 日志", "附录 C. 日志", "节点 C、其他组"), 1):
+            with self.subTest(reference=reference):
+                second = "B：先查" + reference + "，不要派工。"
+                history = [{"role": "assistant", "content": "A：直接跑。\n" + second}]
+                self.assertIsNone(decision_review.resolve_option(history, "c", turn_id))
+                self.assertIsNotNone(router_memory.record_option_confirmation(
+                    self.db, history, "b", "wechat/" + SID, turn_id))
+                quote = self.db.execute("select quote from confirmed_facts order by id desc limit 1").fetchone()[0]
+                self.assertEqual(json.loads(quote)["resolved_option_quote"], second)
+
+    def test_previous_decisions_in_the_introduction_do_not_close_a_new_menu(self):
+        for intro in ("已确定前提，接下来选哪项？", "上次已选 A，这次选哪项？", "已取消旧任务，请选新方案。"):
+            with self.subTest(intro=intro):
+                history = [{"role": "assistant", "content": intro + "\n" + MENU}]
+                self.assertEqual(decision_review.resolve_option(history, "a", 9), {
+                    "user_reply": "a", "resolved_option_quote": OPTIONS[0], "turn_id": 9,
+                })
+
+    def test_option_prose_and_english_continuations_are_preserved(self):
+        for first, rest in (
+                ("A：继续。A 组还在跑。", "\nB：暂停。\nC：关闭。"),
+                ("A、比较 A、B 两组结果。", "\nB、暂停。"),
+                ("A、继续。 A、B 两组都复核。", " B、暂停。"),
+                ("A、继续", " B、暂停"),
+                ("A. Run\n  a small pilot.\n  A second pass.\n  I will check.", "\nB. Wait."),
+                ("方案A 继续；", "方案B 暂停。"),
+                ("方案 A 继续", " 方案 B 暂停。"),
+                ("A：继续。", "B：暂停。C：关闭。")):
+            with self.subTest(first=first):
+                history = [{"role": "assistant", "content": first + rest}]
+                self.assertEqual(decision_review.resolve_option(history, "选A", 9), {
+                    "user_reply": "选A", "resolved_option_quote": first, "turn_id": 9,
+                })
+
+    def test_only_the_last_open_menu_is_evidence(self):
+        offer = {"role": "assistant", "content": MENU}
+        for history in ([], [dict(offer, role="user")], [dict(offer, _proactive=True)],
+                        [dict(offer, state="answered")],
+                        [offer, {"role": "user", "content": "取消"}],
+                        [offer, {"role": "assistant", "content": "处理完毕"}],
+                        [dict(offer, content=MENU + "\n本轮已关闭")],
+                        [dict(offer, content=MENU + "\n已确定。")],
+                        [dict(offer, content="本轮已确定方案 A。\n" + MENU)],
+                        [dict(offer, content=MENU + "\n已选 A")],
+                        [dict(offer, content=MENU + "（已选 B）")],
+                        [dict(offer, content="A：只有一个选项")],
+                        [dict(offer, content="A：继续\nB：暂停\nA：重来")]):
+            with self.subTest(history=history):
+                self.assertIsNone(router_memory.record_option_confirmation(
+                    self.db, history, "a", "wechat/" + SID, 1))
+        for raw in ("d", "a/b", "不要选A", "a 吗？", "a\n\n取消"):
+            self.assertIsNone(decision_review.resolve_option([offer], raw, 1))
+        self.assertEqual(self.db.execute("select count(*) from confirmed_facts").fetchone()[0], 0)
+
+    def test_option_evidence_preserves_long_conditions_without_relaxing_fact_limits(self):
+        option = "A. 先核查" + "详细条件" * 160 + "，不要派工。"
+        history = [{"role": "assistant", "content": option + "\nB. 暂停"}]
+        fact = router_memory.record_option_confirmation(self.db, history, "a", "terminal/test", 9)
+        self.assertEqual(fact, "F1")
+        (quote,), = self.db.execute("select quote from confirmed_facts")
+        self.assertEqual(json.loads(quote)["resolved_option_quote"], option)
+        with self.assertRaises(ValueError):
+            router_memory.record_fact(self.db, "普通事实", option, "terminal/test")
+        self.assertEqual(router_memory.record_fact(self.db, "论文", "已经核查", "terminal/test"), "F2")
+        self.assertEqual(len(router_memory.decisions(self.db, "")), 1)
+        self.assertEqual(router_memory.facts(self.db, "详细条件"), [])
+        fact, = router_memory.facts(self.db, "")
+        self.assertEqual((fact["id"], fact["text"]), ("F2", "论文 · 已经核查"))
 
     def test_previous_stall_then_offer_and_double_confirmation(self):
         self.send(["核查进展"], {"status": "stalled"}, plan(OFFER))

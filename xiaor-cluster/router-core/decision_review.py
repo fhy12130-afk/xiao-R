@@ -1,4 +1,4 @@
-"""Read-only evidence check for individual WeChat decision cards."""
+"""Check decision evidence from conversational offers and WeChat cards."""
 import hashlib
 import json
 import re
@@ -24,6 +24,69 @@ REVIEW = """你是小r，在微信发出前替用户核实这一个问题。原�
 "advice":"你建议怎样选，为什么","question":"用白话问一个能直接回答的问题"}。
 一个字段一两句，整张卡控制在400个汉字。各字段在微信里分段显示并自动带标签，字段里不要写“建议”“请你定”之类的前缀，也不要用 Markdown 符号。保留原事项和原负责人，别创造新任务、数值或时限。
 不把技术细节当背景堆砌，必要的文件名、分支名和缩写当场解释。资料能定位主机时写明是哪一台，说明确切的执行前提，避免笼统说“本机”。"""
+
+
+# Only 方案 permits a space instead of punctuation after the letter. Keep
+# inline lists like "对比 A、B 两组" inside the original option's quote.
+_LABEL = (
+    r"(?![A-Za-z]、[ \t]*[A-Za-z](?![A-Za-z0-9]))"
+    r"(?P<label>(?:\*\*)?(?P<scheme>方案[ \t]*)?[（(]?(?P<letter>[A-Za-z])(?:\*\*)?"
+    r"(?(scheme)(?:[：:、.．)）]|[ \t]+)|[：:、.．)）])(?:\*\*)?)[ \t]*"
+)
+_LINE_START = r"^[ \t]*(?:[-*•][ \t]+)?"
+_OPTION = re.compile(_LINE_START + _LABEL, re.MULTILINE)
+# Space alone is too weak a separator for initials such as "B. Jones".
+_INLINE_OPTION = re.compile(
+    rf"(?:{_LINE_START}|(?<=[；;。])[ \t]*"
+    rf"|(?<=[ \t])(?=(?:\*\*)?方案|[A-Z](?:[：:、．)）]|\.(?![ \t]*[A-Za-z])))){_LABEL}",
+    re.MULTILINE,
+)
+_FOOTER = re.compile(r"(?m)^[ \t]*(?:老大|你|请)?(?:回个字母|回复[ ：:A-Za-z]|选哪|选一个|点头|拍板|我建议)")
+# A status in the introduction can concern an earlier task ("已确定前提",
+# "上次已选 A"). Require a standalone status or an explicit menu reference.
+_STATUS = r"已(?:关闭|取消|结束|失效|确定|拍板)"
+_CLOSED = re.compile(
+    rf"(?:本轮|选项|选择|菜单|此事|该事项){_STATUS}"
+    rf"|^[ \t]*{_STATUS}(?=$|[\s，。！？：:、A-Za-z]|方案|选项|菜单)"
+    r"|(?:^[ \t]*|本轮|用户|老大|你|您|[（(：:，。；])已选(?:择)?[ \t]*[A-Za-z]|无需再选",
+    re.MULTILINE,
+)
+
+
+def resolve_option(history, user_reply, turn_id):
+    """Bind a short answer to one unambiguous, immediately preceding offer."""
+    match = core.memory.OPTION_REPLY.fullmatch(user_reply)
+    if not match or not history or not turn_id:
+        return None
+    last = history[-1]
+    if (last.get("role") != "assistant" or last.get("_proactive") or last.get("closed")
+            or last.get("state", "open") != "open"):
+        return None
+    offer = last.get("content")
+    if not isinstance(offer, str) or _CLOSED.search(offer):
+        return None
+    labels = list(_OPTION.finditer(offer))
+    if len(labels) < 2:
+        # Inline separators are meaningful only within a single line of choices.
+        # In a multiline menu, "节点 C: 日志" belongs to the surrounding option.
+        labels = list(_INLINE_OPTION.finditer(offer))
+        if labels and "\n" in offer[labels[0].start():labels[-1].start()]:
+            return None
+    letters = "".join(label["letter"].upper() for label in labels)
+    choice = match[1].upper()
+    if len(labels) < 2 or letters != "ABCDEFGHIJKLMNOPQRSTUVWXYZ"[:len(labels)] or choice not in letters:
+        return None
+    options = {}
+    for i, label in enumerate(labels):
+        if i + 1 < len(labels):
+            end = labels[i + 1].start()
+        else:
+            footer = _FOOTER.search(offer, label.end())
+            end = footer.start() if footer else len(offer)
+        if not offer[label.end():end].strip():
+            return None
+        options[letters[i]] = offer[label.start("label"):end].strip()
+    return {"user_reply": user_reply, "resolved_option_quote": options[choice], "turn_id": turn_id}
 
 
 def sources(c, row, item):

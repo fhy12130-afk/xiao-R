@@ -1,4 +1,4 @@
-"""Owner preferences and read-only recall of concrete decisions."""
+"""Owner preferences, confirmed facts and concrete decisions."""
 import json
 import re
 import sqlite3
@@ -14,6 +14,9 @@ import person_store
 import xiaor_config as xc
 
 
+OPTION_REPLY = re.compile(r"\s*(?:选(?:择)?[ \t]*)?([A-Za-z])\s*")
+
+
 def initialize(c):
     c.execute("""create table if not exists memory_notes(
         id integer primary key autoincrement, rule text unique not null, source text not null,
@@ -21,6 +24,9 @@ def initialize(c):
     c.execute("""create table if not exists confirmed_facts(
         id integer primary key, subject text not null, quote text not null,
         source text not null, recorded text not null, unique(source,subject,quote))""")
+    # A given assistant turn can be answered only once, including on retries.
+    c.execute("""create unique index if not exists confirmed_option_turn on confirmed_facts(source)
+                 where source glob '选项确认/*'""")
     with c:
         if c.execute("insert or ignore into settings values('memory-import-v1','1')").rowcount:
             c.execute("""insert or ignore into memory_notes(rule,source,session,quote,created,updated)
@@ -136,17 +142,41 @@ def record_fact(c, subject, quote, source, recorded=None):
     subject, quote = subject.strip(), quote.strip()
     if not subject or not quote or len(subject)>160 or len(quote)>600:
         raise ValueError("事实需要明确主题和简短的用户原话")
+    if OPTION_REPLY.fullmatch(quote) or source.startswith("选项确认/"):
+        raise ValueError("选项确认需要上一轮待选方案的完整原文")
+    return _store_fact(c, subject, quote, source, recorded)
+
+
+def record_option_confirmation(c, history, user_reply, source, turn_id):
+    """Only the resolver can supply option evidence, never model tool arguments."""
+    from decision_review import resolve_option
+
+    evidence = resolve_option(history, user_reply, turn_id)
+    if not evidence:
+        return None
+    option = evidence["resolved_option_quote"]
+    subject = ("选项确认 · " + option.splitlines()[0])[:160]
+    # Full assistant quotes may exceed the limit for a user-supplied fact.
+    quote = json.dumps(evidence, ensure_ascii=False)
+    return _store_fact(c, subject, quote, f"选项确认/{source}/{turn_id}", evidence=evidence)
+
+
+def _store_fact(c, subject, quote, source, recorded=None, *, evidence=None):
     recorded = recorded or datetime.now(xc.get_tz()).isoformat(timespec="seconds")
     with c:
         c.execute("insert or ignore into confirmed_facts(subject,quote,source,recorded) values(?,?,?,?)",
                   (subject,quote,source,recorded))
         row = c.execute("select * from confirmed_facts where source=? and subject=? and quote=?",
                         (source,subject,quote)).fetchone()
+    if row is None:  # The menu was already answered with a different reply.
+        return None
     dbfile = c.execute("pragma database_list").fetchone()[2]
     if dbfile:
         directory = Path(dbfile).parent / "confirmed-facts"
         directory.mkdir(exist_ok=True)
-        body = f"{row['recorded'][:10]} {subject}\n\n用户原话：{quote}\n\n来源：{source}（{row['recorded']}）\n"
+        detail = (f"用户原话：{evidence['user_reply']}\n\n所选方案原文：{evidence['resolved_option_quote']}"
+                  if evidence else f"用户原话：{quote}")
+        body = f"{row['recorded'][:10]} {subject}\n\n{detail}\n\n来源：{source}（{row['recorded']}）\n"
         with tempfile.NamedTemporaryFile(mode="w",encoding="utf-8",dir=directory,delete=False) as tmp:
             tmp.write(body)
         os.replace(tmp.name,directory / f"F{row['id']}.md")
@@ -156,12 +186,18 @@ def record_fact(c, subject, quote, source, recorded=None):
 def facts(c, query):
     records = ({"id":f"F{r['id']}", "text":r["subject"] + " · " + r["quote"],
                 "date":r["recorded"], "source":r["source"]}
-               for r in c.execute("select * from confirmed_facts order by recorded desc,id desc"))
+               for r in c.execute("""select * from confirmed_facts where source not glob '选项确认/*'
+                                     order by recorded desc,id desc"""))
     return ranked(records, query, 5)
 
 
 def decisions(c, query):
     records = []
+    for r in c.execute("select * from confirmed_facts where source glob '选项确认/*' order by id desc"):
+        evidence = json.loads(r["quote"])
+        records.append({"id": f"F{r['id']}", "worker": "", "state": "answered",
+                        "text": evidence["resolved_option_quote"], "reply": evidence["user_reply"],
+                        "turn_id": evidence["turn_id"], "source": r["source"], "date": r["recorded"]})
     for r in c.execute("""select p.id,p.owner,p.slot,p.reply,p.state,e.attempt,b.data,
             (select actor from case_receipts r where r.event=p.event and r.choice=p.id
              and r.evidence=p.reply and r.action in ('resolve','done') order by r.id limit 1) as actor
