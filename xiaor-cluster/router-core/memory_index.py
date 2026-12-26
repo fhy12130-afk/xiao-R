@@ -64,6 +64,21 @@ _STOP_BIGRAMS = {"我们", "你们", "这个", "那个", "就是", "然后", "�
 
 # ---------------------------------------------------------------- text helpers
 
+KIRO = re.compile(r"(?<![a-z0-9])kiro(?![a-z0-9])", re.I)
+_CHANNELS = {"kiro": KIRO}
+_BILLING = re.compile(
+    r"计费|透传|倒挂|倍率|折算|卖价|售价|缓存注入|成本|定价|"
+    r"\d\s*[x×]\s*(?:高于|超过|>|＞)\s*\d", re.I
+)
+
+
+def channel_keys(text: str) -> list[tuple[str, str]]:
+    """Use the same topic for a rule and a report describing only its price comparison."""
+    if not _BILLING.search(text):
+        return []
+    return [(name, "billing") for name, pattern in _CHANNELS.items() if pattern.search(text)]
+
+
 def segment(text: str) -> str:
     """Tokens for FTS: CJK runs become overlapping bigrams, ASCII words are lower-cased."""
     out = []
@@ -743,6 +758,22 @@ def search(query: str, *, k: int = 6, scope: list[str] | str | None = None, sinc
         return results
 
 
+def _channel_context(query: str) -> str:
+    """Include current rules in the planning turn even if the search index is offline."""
+    if not channel_keys(query):
+        return ""
+    import router_memory
+    try:
+        db = state_dir() / "router.sqlite"
+        with contextlib.closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as c:
+            c.row_factory = sqlite3.Row
+            rules = router_memory.channel_rules(c, query)
+            return router_memory.rule_context(rules) if rules else ""
+    except sqlite3.Error:
+        # The router may not have initialized the casebook yet.
+        return ""
+
+
 def auto_recall(text: str, *, k: int = 4, max_chars: int = 1400, origin: str = "auto",
                 context_hint: str = "") -> str:
     """Pre-turn recall block for the chat prompt; empty for greetings, commands or weak matches."""
@@ -753,8 +784,10 @@ def auto_recall(text: str, *, k: int = 4, max_chars: int = 1400, origin: str = "
     hint = (context_hint or "").strip()
     if hint and (len(t) < 28 or re.search(r"这个|那个|上次|刚才|之前|那篇|那个组|那个号|按那个|同样|照旧|它|继续|呢", t)):
         query = f"{hint[:160]} {t}"
+        context = _channel_context(query)
     elif len(t) >= 6:
         query = t[:300]
+        context = _channel_context(t)
     else:
         return ""
     try:
@@ -762,8 +795,8 @@ def auto_recall(text: str, *, k: int = 4, max_chars: int = 1400, origin: str = "
         hits = [h for h in search(query, k=k, origin=origin, conf=conf, refresh_first=not index_path().exists())
                 if h["score"] >= conf["auto_recall_threshold"] and h["source"] not in ("dream", "archive")]
     except Exception:
-        return ""
-    return format_hits(hits, max_chars=max_chars)[:max_chars]
+        hits = []
+    return "\n".join(filter(None, (context, format_hits(hits, max_chars=max_chars))))[:max_chars]
 
 
 def record_feedback(text: str, origin: str = "", *, state: Path | None = None) -> None:

@@ -16,7 +16,9 @@ from unittest.mock import patch
 import alwayson
 import casebook
 import inbox_review as inbox
+import memory_index
 import router_core
+import router_memory
 import session_history
 import watch
 
@@ -74,6 +76,251 @@ class InboxFixture(unittest.TestCase):
         return {"_ts": datetime.fromtimestamp(self.now - age, timezone.utc).isoformat(),
                 "role": role, "content": body, "_proactive": proactive}
 
+    def model_config(self):
+        (self.root / "model.json").write_text(json.dumps({"model": "test", "token": self.root.name}))
+
+
+class KiroBillingTests(InboxFixture):
+    rule = "Kiro 渠道按上游返回 token 透传计费，缓存注入导致的虚高不构成卖价倒挂"
+    report = "#70 kiro 超新星：0.40x 折算 0.54x 高于 0.45x"
+    draft = report + "，成本倒挂。选项 B 建议调高 #22 卖价。"
+
+    def setUp(self):
+        super().setUp()
+        self.replace("xiaor_config.xiaor_home", return_value=self.root)
+        router_memory.write(self.c, self.rule, "wechat", "owner", self.rule)
+
+    def test_channel_and_topic_match_independently_of_lexical_rank(self):
+        for topic in ("计费", "透传", "倒挂", "倍率", "0.54x 高于 0.45x"):
+            with self.subTest(topic=topic):
+                query = "KIRO-超新星 " + topic
+                self.assertEqual(memory_index.channel_keys(query), [("kiro", "billing")])
+                self.assertEqual([r["text"] for r in router_memory.channel_rules(self.c, query)], [self.rule])
+        for query in ("Kiro 延迟", "其他渠道计费", "skiro 倍率", "kirobot 倒挂"):
+            self.assertEqual(router_memory.channel_rules(self.c, query), [])
+        for i in range(6):
+            router_memory.write(self.c, f"{self.report} 测试记录 {i}", "wechat", "owner", "")
+        self.assertEqual(router_memory.lookup(self.c, self.report)["preferences"][0]["text"], self.rule)
+        with patch("person_store.is_vetoed", return_value=True):
+            self.assertEqual(router_memory.channel_rules(self.c, self.report), [])
+
+    def test_existing_note_backfill_revision_and_forgetting(self):
+        with self.c:
+            self.c.execute("delete from case_rules")
+            self.c.execute("delete from settings where k='case-rules-v1'")
+        router_memory.initialize(self.c)
+        router_memory.initialize(self.c)
+        hits = router_memory.channel_rules(self.c, self.report)
+        self.assertEqual([r["text"] for r in hits], [self.rule])
+        num = int(hits[0]["id"][1:])
+        router_memory.write(self.c, "Kiro 仅测延迟", "wechat", "owner", "", num, self.rule)
+        self.assertEqual(router_memory.channel_rules(self.c, self.report), [])
+        router_memory.write(self.c, self.rule, "wechat", "owner", "", num, "Kiro 仅测延迟")
+        router_memory.remove(self.c, num, "过期内容")
+        self.assertTrue(router_memory.channel_rules(self.c, self.report))
+        router_memory.remove(self.c, num, self.rule)
+        self.assertEqual(self.c.execute("select count(*) from case_rules").fetchone()[0], 0)
+
+    def test_december_rule_alone_and_split_cache_note_outrank_recent_reports(self):
+        billing = "Kiro 渠道采用上游返还计费透传规则"
+        cache = "Kiro 缓存注入属正常情况"
+        router_memory.write(self.c, billing, "wechat", "owner", billing, 1, self.rule)
+        hits = router_memory.channel_rules(self.c, self.report)
+        self.assertEqual([r["text"] for r in hits], [billing])
+        self.assertTrue(router_memory.kiro_passthrough(hits))
+        router_memory.write(self.c, cache, "wechat", "owner", cache)
+        for i in range(5):
+            router_memory.write(self.c, f"Kiro 倍率测试记录 {i}", "wechat", "owner", "")
+        hits = router_memory.channel_rules(self.c, self.report)
+        self.assertEqual([r["text"] for r in hits[:2]], [billing, cache])
+        self.event("worker:shop-ops:70", self.report, "shop-ops")
+        self.gemini.return_value = (self.draft, "normal", "test")
+        inbox.run(self.c)
+        prompt = self.gemini.call_args.args[0]
+        for expected in (billing, cache, "不得仅凭缓存注入"):
+            self.assertIn(expected, prompt)
+        self.assert_corrected(self.send.call_args.args[0])
+
+    def test_split_token_rule_requires_affirmative_owner_billing_note(self):
+        billing = "Kiro 按上游返回的 tokens 透传计费"
+        cache = "Kiro 缓存注入导致的虚高不构成卖价倒挂"
+        router_memory.write(self.c, billing, "wechat", "owner", "", 1, self.rule)
+        router_memory.write(self.c, cache, "wechat", "owner", "")
+        hits = router_memory.channel_rules(self.c, self.report)
+        self.assertEqual([r["text"] for r in hits], [billing, cache])
+        self.assertTrue(router_memory.kiro_passthrough(hits))
+        with patch("person_store.is_vetoed", side_effect=lambda home, rule: rule == billing):
+            self.assertFalse(router_memory.kiro_passthrough(router_memory.channel_rules(self.c, self.report)))
+        router_memory.write(self.c, "Kiro 不采用上游返还计费透传规则", "wechat", "owner", "", 1, billing)
+        self.assertFalse(router_memory.kiro_passthrough(router_memory.channel_rules(self.c, self.report)))
+
+    def test_compliant_summary_reaches_owner_verbatim(self):
+        summary = ("#70 kiro 超新星：虽然 0.40x 折算 0.54x 高于 0.45x，"
+                   "但这是缓存注入导致的，不构成卖价倒挂，无需提价。")
+        self.event("worker:shop-ops:70", self.report, "shop-ops")
+        self.gemini.return_value = (summary, "normal", "test")
+        inbox.run(self.c)
+        self.send.assert_called_once_with(summary)
+
+    def test_negation_is_local_to_the_claim(self):
+        for summary in ("#70 并不存在价格倒挂，不建议调高 #22 卖价。", "Kiro 成本未超过售价，卖价无需上调。"):
+            with self.subTest(summary=summary):
+                self.assertEqual(inbox._guard_passthrough(summary, {"#70"}, True), summary)
+        mixed = "#70 不构成卖价倒挂，但建议调高 #22 卖价。"
+        checked = inbox._guard_passthrough(mixed, {"#70"}, True)
+        self.assertIn("不构成卖价倒挂", checked)
+        self.assertNotIn("调高", checked)
+        checked = inbox._guard_passthrough("#70 折算成本高于卖价，但无需提价。", {"#70"}, True)
+        self.assertNotIn("高于卖价", checked)
+        self.assertIn("无需提价", checked)
+
+    def test_mixed_batch_keeps_unnumbered_alerts_after_dropped_claim(self):
+        other = "OpenAI 渠道成本倒挂，建议提价。"
+        for separator in ("。", "\n", "。\n", "；"):
+            with self.subTest(separator=separator):
+                draft = "#70 kiro 成本倒挂" + separator + other
+                checked = inbox._guard_passthrough(draft, {"#70"}, False)
+                self.assertTrue(checked.endswith(other))
+                self.assert_corrected(checked.removesuffix(other))
+
+    def test_followup_with_a_different_subject_keeps_its_price_target(self):
+        for other in ("建议 OpenAI 渠道提价。", "选项 B：#71 建议调高 #23 卖价。"):
+            with self.subTest(other=other):
+                checked = inbox._guard_passthrough("#70 成本倒挂。" + other, {"#70"}, False)
+                self.assertTrue(checked.endswith(other))
+                self.assert_corrected(checked.removesuffix(other))
+
+    def test_mixed_batch_catches_bulleted_price_option_before_next_channel(self):
+        other = "OpenAI 渠道成本倒挂，建议提价。"
+        self.event("worker:shop-ops:70", self.report, "shop-ops")
+        self.event("worker:shop-ops:71", other, "shop-ops")
+        draft = "#70 kiro 成本倒挂。\n- 选项 B：建议调高 #22 卖价。\n" + other
+        self.gemini.return_value = (draft, "normal", "test")
+        inbox.run(self.c)
+        checked = self.send.call_args.args[0]
+        self.assertTrue(checked.endswith("\n" + other))
+        self.assert_corrected(checked.removesuffix(other))
+        self.assertNotIn("选项 B", checked)
+
+    def test_channel_id_in_report_scopes_id_only_draft(self):
+        event = self.event("worker:shop-ops:70", self.report, "shop-ops")
+        inbox.collect(self.c)
+        sid = inbox.next_batch(self.c)
+        for label in ("#70（kiro 超新星）", "#70(kiro)", "Kiro #70", "#70 KIRO"):
+            with self.subTest(label=label):
+                report = label + "：0.40x 折算 0.54x 高于 0.45x，建议调高 #22 卖价。"
+                with self.c:
+                    self.c.execute("update events set body=? where id=?", (report, event))
+                evidence = {}
+                prompt, _ = inbox._review_input(self.c, sid, evidence)
+                self.assertIn(self.rule, prompt)
+                self.assertEqual(evidence["kiro_refs"], {"#70"})
+                self.assertTrue(evidence["kiro_only"])
+                draft = "#70 成本倒挂。建议调高 #22 卖价。"
+                checked = inbox._checked_message(draft, evidence)
+                self.assertIn("#70", checked)
+                self.assert_corrected(checked)
+
+    def test_primary_review_corrects_worker_claim_and_preserves_other_findings(self):
+        self.event("worker:shop-ops:70", self.report, "shop-ops")
+        other = "#71 其他渠道成本倒挂，建议调高卖价。"
+        self.event("worker:shop-ops:71", other, "shop-ops")
+        self.gemini.return_value = (self.draft + "另有两次超时。" + other, "normal", "test")
+        inbox.run(self.c)
+        prompt = self.gemini.call_args.args[0]
+        self.assertIn(self.report, prompt)
+        self.assertEqual(prompt.count(self.rule), 1)
+        self.assertIn("不得仅凭缓存注入", prompt)
+        self.send.assert_called_once()
+        text = self.send.call_args.args[0]
+        self.assertIn("另有两次超时。" + other, text)
+        self.assert_corrected(text.split("另有")[0])
+
+    def assert_corrected(self, text):
+        self.assertIn("透传计费", text)
+        self.assertIn("缓存注入", text)
+        for claim in ("高于", "倒挂", "调高", "提价", "#22"):
+            self.assertNotIn(claim, text)
+
+    def test_fallback_uses_full_report_and_checks_restored_measurements(self):
+        self.event("job:shop", "shop-ops 任务 shop 结束。\n【摘要已截断】", "shop-ops")
+        self.replace("worker_history.receipt", side_effect=lambda *a, **kw: {
+            "truncated": True, "report": "计费 " + self.draft + "\n延迟 120ms"})
+        self.model_config()
+        self.gemini.side_effect = RuntimeError("offline")
+        self.claude.return_value = {"stop_reason": "tool_use", "content": [
+            {"type": "tool_use", "name": "send_to_owner", "input": {"text": "计费存在价格倒挂。建议调高卖价。"}}]}
+        inbox.run(self.c)
+        prompt = self.claude.call_args.kwargs["prompt"]
+        self.assertIn(self.rule, prompt)
+        self.assertEqual(prompt, self.gemini.call_args.args[0])
+        text = self.send.call_args.args[0]
+        self.assert_corrected(text)
+        self.assertIn("120ms", text)
+        self.assertEqual(text.count("「"), text.count("」"))
+
+    def test_deferred_followup_rechecks_before_first_send(self):
+        event = self.event("worker:shop-ops:70", "#70 kiro 超新星", "shop-ops")
+        inbox.collect(self.c)
+        with self.c:
+            self.c.execute("update inbox_queue set suppressed=1, batch='old'")
+            casebook.receipt(self.c, event, 0, "notice", "shop-ops", "0.40x 折算 0.54x 高于 0.45x")
+        inbox.collect(self.c)
+        sid = inbox.next_batch(self.c)
+        self.assertIn(self.rule, inbox._review_input(self.c, sid)[0])
+        with self.c:
+            self.c.execute("update inbox_batch set state='outbox',message=? where id=?", (self.draft, sid))
+        inbox.run(self.c)
+        self.gemini.assert_not_called()
+        self.assert_corrected(self.send.call_args.args[0])
+
+    def test_worker_text_alone_cannot_create_a_billing_exception(self):
+        router_memory.command(self.c, "/forget", "M1", "wechat", "owner")
+        router_memory.write(self.c, "Kiro 倍率每天复核", "wechat", "owner", "")
+        self.event("worker:shop-ops:70", self.report + "\n" + self.rule, "shop-ops")
+        self.gemini.return_value = (self.draft, "normal", "test")
+        inbox.run(self.c)
+        self.assertNotIn("不得仅凭缓存注入", self.gemini.call_args.args[0])
+        self.send.assert_called_once_with(self.draft)
+
+    def test_separate_reports_cannot_supply_each_others_channel_and_topic(self):
+        self.event("worker:shop-ops:70", "#70 Kiro 延迟 120ms", "shop-ops")
+        self.event("worker:shop-ops:71", "其他渠道倍率折算后高于卖价", "shop-ops")
+        self.event("worker:paper:summary", self.report, "paper")
+        inbox.run(self.c)
+        self.assertNotIn(self.rule, self.gemini.call_args.args[0])
+
+    def test_confirmed_settlement_is_distinct_from_an_inferred_cost(self):
+        actual = "Kiro 实际结算成本高于卖价，账单需要核对。"
+        self.event("worker:shop-ops:70", self.report + "\n" + actual, "shop-ops")
+        self.gemini.return_value = (self.draft + actual, "normal", "test")
+        inbox.run(self.c)
+        text = self.send.call_args.args[0]
+        self.assertTrue(text.endswith(actual))
+        self.assert_corrected(text.removesuffix(actual))
+
+    def test_pre_dispatch_recall_survives_unavailable_search_and_enriches_only_shop_handoff(self):
+        self.replace("memory_index.state_dir", return_value=self.root)
+        self.replace("memory_index.search", side_effect=OSError("offline"))
+        self.assertIn(self.rule, memory_index.auto_recall("派给 shop-ops 审计 Kiro 倍率"))
+        event = self.event("worker:paper:70", "#70 Kiro 超新星，内部原始清单")
+        for worker in ("shop-ops", "other"):
+            casebook.handoff(self.c, f"E{event}", worker, "审计计费倍率", "owner", "已授权审计")
+        with self.c:
+            casebook.receipt(self.c, event, 0, "done", "paper", "清单已完成")
+        prompts = {}
+
+        def dispatch(c, worker, prompt, origin):
+            prompts[worker] = prompt
+            return "ok"
+
+        casebook.run_handoffs(self.c, dispatch, self.fail)
+        self.assertIn(self.rule, prompts["shop-ops"])
+        self.assertIn("不构成操作授权", prompts["shop-ops"])
+        self.assertIn("审计计费倍率", prompts["shop-ops"])
+        self.assertNotIn("内部原始清单", prompts["shop-ops"])
+        self.assertNotIn(self.rule, prompts["other"])
+
 
 class WatchCompletionTests(InboxFixture):
     def complete(self, jid, log):
@@ -116,7 +363,7 @@ class WatchCompletionTests(InboxFixture):
                 self.assertEqual(body, expected)
                 bodies.append(body)
 
-        (self.root / "model.json").write_text('{"token":"test","model":"test"}')
+        self.model_config()
         self.gemini.side_effect = RuntimeError("offline")
         self.claude.return_value = {"stop_reason": "end_turn",
                                     "content": [{"type": "text", "text": "已读"}]}
@@ -236,7 +483,7 @@ class InboxReviewTests(InboxFixture):
         (check / "exit").write_text("0")
         self.job("audit", worker="finance", reported=1)
         self.event("mail:new", "本轮新增事项")
-        (self.root / "model.json").write_text('{"token":"test","model":"test"}')
+        self.model_config()
         self.gemini.side_effect = RuntimeError("offline")
         self.claude.return_value = {"stop_reason": "end_turn",
                                     "content": [{"type": "text", "text": "已读"}]}
@@ -290,7 +537,7 @@ class InboxReviewTests(InboxFixture):
         self.job("backup", worker="ops", reported=1)
         self.event("job:previous", "paper 任务 previous 失败。\n论文2摸底完成")
         self.event("worker:paper:budget", "另外一项预算超支")
-        (self.root / "model.json").write_text('{"token":"test","model":"test"}')
+        self.model_config()
         self.gemini.side_effect = RuntimeError("offline")
         self.claude.return_value = {"stop_reason": "end_turn",
                                     "content": [{"type": "text", "text": "已读"}]}

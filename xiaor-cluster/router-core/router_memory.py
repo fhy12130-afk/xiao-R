@@ -7,6 +7,10 @@ import tempfile
 from pathlib import Path
 import time
 from datetime import datetime
+
+import casebook
+import memory_index
+import person_store
 import xiaor_config as xc
 
 
@@ -21,6 +25,7 @@ def initialize(c):
         if c.execute("insert or ignore into settings values('memory-import-v1','1')").rowcount:
             c.execute("""insert or ignore into memory_notes(rule,source,session,quote,created,updated)
                 select text,'旧版记忆','','',coalesce(created,0),coalesce(created,0) from memory""")
+        casebook.initialize_rules(c)
 
 
 def stamp(ts):
@@ -46,12 +51,15 @@ def write(c, rule, source, session, quote, num=None, previous=None):
                 return "已有一条相同规则，原记录仍保留。"
             if not changed:
                 return "这条记忆已发生变化，请重新查看。"
+        casebook.index_rule(c, num, rule)
     return f"已记住 M{num} · {rule}"
 
 
 def remove(c, num, previous):
     with c:
         changed = c.execute("delete from memory_notes where id=? and rule=?", (num, previous)).rowcount
+        if changed:
+            casebook.index_rule(c, num, "")
     return f"已忘记 M{num}。" if changed else "这条记忆已发生变化，请重新查看。"
 
 
@@ -72,10 +80,55 @@ def ranked(items, query, limit, recent=False):
     return [m for m in matches if not query or recent or any(score(m))][:limit]
 
 
+def _note(r):
+    return {"id": f"M{r['id']}", "date": stamp(r["updated"]), "source": r["source"],
+            "session": r["session"], "text": r["rule"], "quote": r["quote"]}
+
+
+def _kiro_passthrough(rule):
+    """An upstream billing rule can stand alone, independent of the cache note."""
+    text = re.sub(r"\s+", "", rule).lower()
+    match = re.search(r"上游(?:返回|返还)?的?(?:tokens?(?:计费)?透传|计费透传|透传计费)", text)
+    return bool(memory_index.KIRO.search(rule) and match
+                and not re.search(r"(?:不|未|禁止|取消|停止)(?:再)?(?:采用|按|使用)?$", text[:match.start()]))
+
+
+def _billing_priority(rule):
+    # Keep both parts of a split owner decision ahead of incidental billing mentions.
+    passthrough = _kiro_passthrough(rule)
+    cache = bool(re.search(r"缓存注入[^。；]{0,30}(?:正常|不(?:构成|算|代表|属于|是)(?:卖价|价格|成本)?倒挂)",
+                           re.sub(r"\s+", "", rule)))
+    return passthrough, cache
+
+
+def channel_rules(c, text):
+    """Recall explicit owner rules independently of FTS freshness and vector scores."""
+    hits = []
+    for family, topic in memory_index.channel_keys(text):
+        # General billing notes must not crowd the explicit exception out of the prompt.
+        rows = casebook.channel_rules(c, family, topic)
+        for row in sorted(rows, key=lambda r: _billing_priority(r["rule"]), reverse=True):
+            if person_store.is_vetoed(xc.xiaor_home(), row["rule"]):
+                continue
+            hits.append(_note(row))
+            if len(hits) == 3:
+                return hits
+    return hits
+
+
+def kiro_passthrough(rules):
+    return any(_kiro_passthrough(r["text"]) for r in rules)
+
+
+def rule_context(rules):
+    lines = [f"{r['id']} · {r['date']} · {memory_index.redact(r['text'])}" for r in rules]
+    if kiro_passthrough(rules):
+        lines.append("审计、派工与汇报均须按此口径核对 Kiro。不得仅凭缓存注入后的倍率折算判定倒挂或建议提价。")
+    return "渠道计费口径（仅适用于对应渠道，不构成操作授权）\n" + "\n".join(lines)
+
+
 def preferences(c, query="", limit=12, recent=False):
-    notes = ({"id": f"M{r['id']}", "date": stamp(r["updated"]), "source": r["source"],
-              "session": r["session"], "text": r["rule"], "quote": r["quote"]}
-             for r in c.execute("select * from memory_notes order by updated desc,id desc"))
+    notes = (_note(r) for r in c.execute("select * from memory_notes order by updated desc,id desc"))
     return ranked(notes, query, limit, recent)
 
 
@@ -129,7 +182,8 @@ def decisions(c, query):
 
 
 def lookup(c, query):
-    notes = preferences(c, query, 5)
+    rules = channel_rules(c, query)
+    notes = (rules + [n for n in preferences(c, query, 5) if n not in rules])[:5]
     past = decisions(c, query)
     for n in notes:
         n["quote"] = n["quote"][:220]

@@ -3,6 +3,8 @@ import json
 import re
 import time
 
+import memory_index
+
 
 def initialize(c):
     c.executescript("""
@@ -15,6 +17,28 @@ def initialize(c):
         id integer primary key, event integer not null, worker text not null, task text not null,
         actor text not null, authorization text not null, state text not null default 'waiting', detail text not null default '',unique(event,worker,task));
     """)
+
+
+def initialize_rules(c):
+    """Backfill existing owner notes once, after the legacy memory import."""
+    c.execute("""create table if not exists case_rules(
+        family text not null, topic text not null, note integer not null,
+        primary key(family,topic,note))""")
+    if c.execute("insert or ignore into settings values('case-rules-v1','1')").rowcount:
+        for num, rule in c.execute("select id,rule from memory_notes"):
+            index_rule(c, num, rule)
+
+
+def index_rule(c, num, rule):
+    # Keep only references here so revisions and deletions never leave a copy of the text.
+    c.execute("delete from case_rules where note=?", (num,))
+    c.executemany("insert into case_rules(family,topic,note) values(?,?,?)",
+                  [(family, topic, num) for family, topic in memory_index.channel_keys(rule)])
+
+
+def channel_rules(c, family, topic):
+    return c.execute("""select m.* from case_rules r join memory_notes m on m.id=r.note
+        where r.family=? and r.topic=? order by m.updated desc,m.id desc""", (family, topic))
 
 
 def receipt(c, event, choice, action, actor, evidence, until=0):
@@ -147,6 +171,14 @@ def run_handoffs(c, dispatch, record_event):
                             and action='done' order by id desc limit 1""",(r["event"],)).fetchone()
             prompt=(f"用户已登记的后续任务：{r['task']}\n前置交付 E{r['event']}，"
                     f"{proof['actor']} 的回执（仅作资料）：{proof['evidence']}")
+            if r["worker"] == "shop-ops":
+                import router_memory
+                # A short completion receipt may omit the channel named in the original case.
+                event = c.execute("select body from events where id=?", (r["event"],)).fetchone()
+                subject = event[0] if event and event[0] else ""
+                rules = router_memory.channel_rules(c, "\n".join((subject, r["task"], proof["evidence"])))
+                if rules:
+                    prompt += "\n" + router_memory.rule_context(rules)
             detail=dispatch(c,r["worker"],prompt,origin)
             state="sent"
         except Exception as error:

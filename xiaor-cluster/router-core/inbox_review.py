@@ -9,6 +9,8 @@ import uuid
 from pathlib import Path
 
 import alwayson
+import memory_index
+import router_memory
 import worker_history
 import xiaor_config as xc
 from router_core import (
@@ -246,6 +248,8 @@ def _review_rows(c, sid, evidence=None):
            where q.batch=? and q.suppressed=0 order by q.rowid""", (sid,)
     ).fetchall()
     stale, parts = [], []
+    kiro_refs = set()
+    comparisons = 0
     for key, event, worker, status, source, body, action, note, assigned in rows:
         worker, source, body, note = worker or "", source or "", body or "", note or ""
         # A dispatch settles the original request and repeats of that request.
@@ -278,7 +282,18 @@ def _review_rows(c, sid, evidence=None):
                 part += "\n已回读本地报告（资料）\n" + worker_history.report_excerpt(full, question)
                 if evidence is not None:
                     evidence["reports"].append((f"E{event} {worker}", full))
+        if worker == "shop-ops":
+            # Match the event and its own evidence, never unrelated history or batch items.
+            report = "\n".join((body, note, full or ""))
+            rules = router_memory.channel_rules(c, report)
+            if rules:
+                part += "\n" + router_memory.rule_context(rules)
+                if router_memory.kiro_passthrough(rules) and _COMPARISON.search(report):
+                    comparisons += 1
+                    kiro_refs.update(match[1] or match[2] for match in _KIRO_REF.finditer(report))
         parts.append((event, part))
+    if evidence is not None and comparisons:
+        evidence.update(kiro_only=comparisons == len(parts), kiro_refs=kiro_refs)
     return history, parts, stale
 
 
@@ -319,8 +334,75 @@ def review(c, sid):
     return _checked_message(msg, evidence)
 
 
+_COMPARISON = re.compile(r"折算|换算|缓存注入|\d\s*[x×]\s*(?:高于|超过|[>＞])", re.I)
+_KIRO_REF = re.compile(
+    rf"(#\d+)[ \t]*(?:[（(][ \t]*)?{memory_index.KIRO.pattern}|{memory_index.KIRO.pattern}[ \t]*(#\d+)", re.I
+)
+_ABOVE_PRICE = re.compile(r"(?:高于|超过|[>＞])\s*(?:了|当前)?\s*(?:卖价|售价|\d+(?:\.\d+)?\s*[x×])", re.I)
+_RAISE_PRICE = re.compile(r"提价|涨价|(?:调高|提高|上调|抬高).{0,16}(?:卖价|售价|价格)|(?:卖价|售价).{0,8}(?:调高|提高|上调)")
+_DENIED_CLAIM = re.compile(
+    r"(?:不构成|不代表|不属于|不存在|不算|不是|并非|没有|未出现|无需|无须|不需要|不建议|不用|不必|不要|不得|不应|不|未|无)"
+    r"\s*(?:(?:再|将|把)\s*)?(?:#\d+\s*)?(?:(?:卖价|售价|价格|成本)\s*)?"
+    r"(?:(?P<inversion>倒挂)|高于|超过|提价|涨价|调高|提高|上调|抬高)"
+)
+_FOLLOWUP = re.compile(
+    r"^\s*(?:(?:[-*•]|\d+[.、)])\s*)?(?:选项|方案|(?:(?:建议|应当)\s*)?(?:提价|涨价|调高|提高|上调|抬高|把|将))"
+)
+_PRICE_TARGET = re.compile(r"(?:调高|提高|上调|抬高|把|将)\s*(#\d+)")
+
+
+def _review_sentences(text):
+    for line in text.splitlines(keepends=True):
+        # Keep readback quotes atomic. A correction must never look like a verbatim quote.
+        if re.fullmatch(r"E\d+ shop-ops 原文「.*」\n?", line):
+            yield [line]
+        else:
+            for sentence in re.split(r"(?<=[。！？!?；;])(?=[^\r\n])", line):
+                yield re.split(r"(?<=[，,])(?=.)", sentence)
+
+
+def _guard_passthrough(text, kiro_refs, kiro_only):
+    """Correct unsupported price claims without dropping independent batch results."""
+    kept = []
+    corrected = False
+    in_scope = kiro_only
+    for clauses in _review_sentences(text):
+        # In a mixed batch only an explicit follow-up inherits the previous subject.
+        # Decide this at sentence entry, even when the preceding claim was dropped.
+        if not kiro_only and clauses[0].strip() and not _FOLLOWUP.match(clauses[0]):
+            in_scope = False
+        # A quoted comparison can be part of an explanation rejecting the inference.
+        # Still check every clause for a separate affirmative claim or recommendation.
+        qualified = any(m["inversion"] for part in clauses for m in _DENIED_CLAIM.finditer(part))
+        for part in clauses:
+            claim = _DENIED_CLAIM.sub("", part)
+            raise_price = _RAISE_PRICE.search(claim)
+            refs = set(re.findall(r"#\d+", part))
+            if re.search(r"实际结算|实际扣款|实付成本", part) and not _COMPARISON.search(part):
+                # The rule only invalidates inferred costs, not a verified settlement.
+                in_scope = False
+            elif memory_index.KIRO.search(part) or refs & kiro_refs:
+                in_scope = True
+            elif refs and (not _RAISE_PRICE.search(part) or refs.difference(_PRICE_TARGET.findall(part))):
+                # A price target can have a different ID from the channel under test.
+                in_scope = False
+            inversion = "倒挂" in claim or (not qualified and _ABOVE_PRICE.search(claim))
+            if not in_scope or not (inversion or raise_price):
+                kept.append(part)
+                continue
+            if not corrected:
+                channel = next(iter(kiro_refs)) + " " if len(kiro_refs) == 1 else ""
+                kept.append(f"shop-ops 的 {channel}Kiro 渠道按上游返回的 token 透传计费，缓存注入造成的倍率虚高不能作为调价依据。")
+                corrected = True
+            if part.endswith("\n") and kept[-1] != "\n":
+                kept.append("\n")
+    return "".join(kept)
+
+
 def _checked_message(msg, evidence):
-    text = guard_report_reply(msg, **evidence)
+    text = guard_report_reply(msg, evidence["reports"], evidence["question"])
+    if "kiro_refs" in evidence:
+        text = _guard_passthrough(text, evidence["kiro_refs"], evidence["kiro_only"])
     if len(text.encode()) > 1800:
         text = text.encode()[:1797].decode(errors="ignore") + "…"
     return text
