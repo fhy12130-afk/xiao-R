@@ -1390,8 +1390,8 @@ def guard_status_reply(text, history, question):
 def _with_error_details(text, checks, limit=None):
     from worker_history import strip_report_deferrals
 
-    details = checks.get("error_details")
-    if not details or not text:
+    details = checks.get("error_details") if isinstance(checks, dict) else None
+    if not isinstance(details, dict) or not details or not text:
         return text
     if limit is not None:
         text = _clip_utf8(text, limit)
@@ -2513,7 +2513,9 @@ def _deterministic_briefing(cfg: dict, snap: dict) -> dict:
     slot_label = "午间简报" if slot < "16:00" else "睡前简报"
     name = xc.assistant_name(cfg)
     workers = snap["workers"]
-    checks = snap["checks"]
+    checks = snap.get("checks")
+    if not isinstance(checks, dict):
+        checks = {}
     usage = snap["usage_24h"]
     reviews = snap["pending_reviews"]
 
@@ -2523,15 +2525,20 @@ def _deterministic_briefing(cfg: dict, snap: dict) -> dict:
         w_summary.append(f"{w['name']}({st})")
     w_line = "、".join(w_summary) if w_summary else "当前无常驻重型 Worker"
 
-    issues = checks["high_issues"] + checks["decision_issues"]
-    if issues:
+    issues = checks["high_issues"] + checks["decision_issues"] if checks else []
+    if not checks:
+        headline = f"{slot_label}（{now_str}）：未获取巡检数据。"
+        overall = "未获取巡检数据"
+    elif issues:
         headline = f"{slot_label}（{now_str}）：发现 {len(issues)} 项需留意异常，请查看详情。"
+        overall = f"发现 {len(issues)} 项异常需要留意"
     else:
         headline = f"{slot_label}（{now_str}）：集群与后台服务整体平稳，无卡空浪费。"
+        overall = "整体平稳，暂无卡空烧钱或严重故障"
 
     # Plain-text WeChat briefing (no Markdown ** / # / tables)
     wechat_lines = [f"{_owner_callname(cfg)}，这是 {slot} 的{slot_label}（实况截至 {now_str}）：", ""]
-    wechat_lines.append(f"总体情况：{'发现 ' + str(len(issues)) + ' 项异常需要留意' if issues else '整体平稳，暂无卡空烧钱或严重故障'}。")
+    wechat_lines.append(f"总体情况：{overall}。")
     wechat_lines.append(f"生产线状态：{w_line}。")
 
     # GPU / infra snippet from LIVE-STATE.json if available
@@ -2598,10 +2605,17 @@ def _deterministic_briefing(cfg: dict, snap: dict) -> dict:
         usage["markdown"],
         "",
         "## 5. 巡检健康项（0-token）",
-        f"- 死锁：{len(checks['deadlocks'])} | 断档任务：{len(checks['stalled_oneshots'])} | 积压信箱：{len(checks['stale_inbox'])} | 备份异常：{len(checks.get('backup_alerts') or [])} | 服务异常：{len(checks['service_alerts'])} | 磁盘告警：{len(checks['disk_alerts'])}",
-        f"- 记忆冲突：{len((checks['mem_sync'] or {}).get('conflicts') or [])} | 微信主动推送：{'异常' if checks['wechat_fail'] else '正常'}",
-        "",
-        *(f"- {issue}" for issue in checks["decision_issues"]),
+    ])
+    if checks:
+        md.extend([
+            f"- 死锁：{len(checks['deadlocks'])} | 断档任务：{len(checks['stalled_oneshots'])} | 积压信箱：{len(checks['stale_inbox'])} | 备份异常：{len(checks.get('backup_alerts') or [])} | 服务异常：{len(checks['service_alerts'])} | 磁盘告警：{len(checks['disk_alerts'])}",
+            f"- 记忆冲突：{len((checks['mem_sync'] or {}).get('conflicts') or [])} | 微信主动推送：{'异常' if checks['wechat_fail'] else '正常'}",
+            "",
+            *(f"- {issue}" for issue in checks["decision_issues"]),
+        ])
+    else:
+        md.extend(["- 未获取巡检数据", ""])
+    md.extend([
         "## 6. 待决记录",
         # The fallback cannot match free-form decisions to later chat. Don't reissue old requests.
         (f"OPEN-DECISIONS.md [看板更新于 {snap.get('open_decisions_mtime', '未知')}]。"
@@ -2661,6 +2675,7 @@ def run_briefing(cfg: dict, *, dry: bool = False, if_due: bool = False, force: b
         slot = slot or (times[0] if times else now_dt.strftime("%H:%M"))
 
     snap = _collect_briefing_snapshot(cfg, slot)
+    checks = snap.get("checks")
     if slot < "16:00":
         try:
             snap["morning_diff"] = evolve_client.format_morning_diff(xc.xiaor_home())
@@ -2716,6 +2731,7 @@ def run_briefing(cfg: dict, *, dry: bool = False, if_due: bool = False, force: b
             f"=== 超算实时只读队列实况（刚刚只读实测，优先级高于旧看板与旧 OPEN-DECISIONS 中的排队记录） ===\n{hpc_live.get('summary') or '(未连通)'}"
             if hpc_live.get("enabled") else ""
         )
+        checks_text = _checks_for_model(checks) if isinstance(checks, dict) and checks else "（未获取巡检数据）"
         snap_parts = [
             f"当前时间：{snap['now_str']}（简报时段：{slot} · {slot_label}）",
         ]
@@ -2738,7 +2754,7 @@ def run_briefing(cfg: dict, *, dry: bool = False, if_due: bool = False, force: b
             f"=== 待拍板复核 ===\n{json.dumps(snap['pending_reviews'], ensure_ascii=False)[:1500]}",
             f"=== 近期微信对话与主动汇报（按时间顺序） ===\n{snap.get('recent_wechat') or '(未读取到对话，勿据旧记录催问)'}",
             f"=== 近 24h 用量 ===\n{snap['usage_24h']['markdown'][:2000]}",
-            f"=== 0-token 巡检健康 ===\n{_checks_for_model(snap['checks'])}",
+            f"=== 0-token 巡检健康 ===\n{checks_text}",
             f"=== 近期巡检记录 ===\n{json.dumps(snap['recent_patrol'][-5:], ensure_ascii=False)}",
         ])
         snap_text = "\n\n".join(snap_parts)
@@ -2770,7 +2786,7 @@ def run_briefing(cfg: dict, *, dry: bool = False, if_due: bool = False, force: b
     if data is None:
         data = _deterministic_briefing(cfg, snap)
 
-    data["wechat_text"] = _with_error_details(data["wechat_text"], snap["checks"], max_b)
+    data["wechat_text"] = _with_error_details(data["wechat_text"], checks, max_b)
 
     if dry:
         out_obj = {

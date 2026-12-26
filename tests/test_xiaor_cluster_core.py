@@ -549,6 +549,24 @@ def test_patrol_skips_replaced_owner_generation(router_db, tmp_path, monkeypatch
     assert not healed and owner.read_text() == "new"
 
 
+@pytest.mark.parametrize("extra", [{}, {"checks": None}, {"checks": {}}, {"checks": ["invalid"]}])
+def test_briefing_without_checks_reports_unknown_health(monkeypatch, capsys, extra):
+    import patrol
+
+    cfg = {"patrol": {"enabled": True}}
+    snap = {
+        "slot": "23:00", "now_str": "2026-01-02 23:00", "workers": [], "pending_reviews": [],
+        "usage_24h": {"claude_cost_usd": 0, "gemini_runs": 0, "markdown": "无用量"},
+        "timers": [], "live_md": "", "recent_patrol": [], **extra,
+    }
+    monkeypatch.setattr(patrol, "_collect_briefing_snapshot", lambda *args: snap)
+    assert patrol.run_briefing(cfg, slot="23:00", dry=True, no_llm=True, as_json=True) == 0
+    result = json.loads(capsys.readouterr().out)
+    for field in ("headline", "wechat_text", "summary_md_preview"):
+        assert "未获取巡检数据" in result[field]
+        assert "整体平稳" not in result[field]
+
+
 def test_briefing_offline_can_retry(router_db, tmp_path, monkeypatch):
     import patrol
 
@@ -4921,7 +4939,7 @@ def test_wechat_window_reminder_rechecks_after_waiting_for_lock(wechat_reminder,
 
 
 @pytest.mark.parametrize("expired", [True, False])
-def test_wechat_window_reminder_failure_preserves_watch_heartbeat(wechat_reminder, monkeypatch, expired):
+def test_wechat_window_reminder_failure_preserves_watch_heartbeat(wechat_reminder, tmp_path, monkeypatch, expired):
     import alwayson
     import session_history
     import watch
@@ -4929,7 +4947,9 @@ def test_wechat_window_reminder_failure_preserves_watch_heartbeat(wechat_reminde
     w = wechat_reminder
     w.cfg["patrol"]["quiet_hours"] = {"start": "00:00", "end": "00:00"}
     timeline = []
-    for module, step in ((session_history, "sync_wechat"), (watch, "collect"), (alwayson, "fire_due_timers"),
+    monkeypatch.setattr(watch, "STATE", tmp_path / "state")
+    monkeypatch.setattr(alwayson, "fire_due_timers", lambda *args, **kwargs: None)
+    for module, step in ((session_history, "sync_wechat"), (watch, "collect"),
                          (watch, "completions"), (watch.casebook, "run_handoffs")):
         monkeypatch.setattr(module, step, lambda *args: None)
     monkeypatch.setattr(watch, "deliver", lambda c: timeline.append("deliver"))

@@ -73,7 +73,7 @@ class ReportReadbackTests(InboxFixture):
         index = next(line for line in prompt.splitlines() if line.startswith("回执索引 "))
         meta = json.loads(index.removeprefix("回执索引 "))
         self.assertIs(meta["truncated"], True)
-        self.assertEqual(meta["report_path"], str(self.path))
+        self.assertEqual(meta["report_path"], str(self.path.resolve()))
         self.assertIn({"line": 2, "title": "Token 计费"}, meta["sections"])
         self.send.assert_called_once()
         self.assert_details(self.send.call_args.args[0])
@@ -389,6 +389,39 @@ class ReportReadbackTests(InboxFixture):
         self.assertIn("17.2 GB", text)
         self.assertNotIn("截断", text)
         self.assertLessEqual(len(text.encode()), 1800)
+
+    def test_symlink_root_accepts_both_prefixes_but_rejects_linked_children_and_traversal(self):
+        data = self.root / "data"
+        root = self.root / "alias"
+        job = data / "jobs/probe/events.jsonl"
+        job.parent.mkdir(parents=True)
+        job.write_text(json.dumps({"type": "result", "result": DETAIL}))
+        archive = data / "workers/paper/ctx/codex/sessions/2026/thread.jsonl"
+        archive.parent.mkdir(parents=True)
+        archive.write_text(json.dumps({"type": "assistant", "message": {"content": DETAIL}}))
+        root.symlink_to(data, target_is_directory=True)
+
+        def read(hint):
+            note = f"## Token 计费\n【摘要已截断】完整记录见 {hint}"
+            return worker_history.receipt(self.c, root, "paper", "worker:paper:summary", note)
+
+        for path in (job, archive):
+            relative = path.relative_to(data)
+            for hint in (relative, root / relative, path.resolve()):
+                with self.subTest(hint=hint):
+                    record = read(hint)
+                    self.assertEqual(record["report"], DETAIL)
+                    self.assertEqual(record["report_path"], str(path.resolve()))
+
+        sessions = root / "workers/paper/ctx/codex/sessions"
+        (sessions / "linked").symlink_to(archive.parent, target_is_directory=True)
+        (sessions / "linked.jsonl").symlink_to(archive)
+        for hint in (sessions / "linked/thread.jsonl", sessions / "linked.jsonl",
+                     sessions / "2026/../2026/thread.jsonl"):
+            with self.subTest(hint=hint):
+                record = read(hint)
+                self.assertFalse(record["report"])
+                self.assertFalse(record["report_path"])
 
     def test_no_cross_worker_or_symlink_read_and_no_stale_turn(self):
         self.path.write_text(json.dumps({"type": "result", "result": DETAIL}))

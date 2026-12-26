@@ -119,13 +119,22 @@ def _local_record(root, relative):
     return path
 
 
+def _relative_hint(root, hint):
+    path = Path(hint)
+    if not path.is_absolute():
+        return path
+    # Only the root may be aliased. Keep child symlinks and ".." visible to _local_record.
+    try:
+        return path.relative_to(root.absolute())
+    except ValueError:
+        return path.relative_to(root.resolve())
+
+
 def _archive_report(root, worker, hint, summary):
     """Require both a known transcript location and a unique matching assistant prefix."""
     if not summary or not hint or not re.fullmatch(r"[\w-]+", worker):
         return None, ""
-    path = Path(hint)
-    if path.is_absolute():
-        path = path.relative_to(root.resolve())
+    path = _relative_hint(root, hint)
     context = path.relative_to(Path("workers") / worker / "ctx")
     if not re.fullmatch(r"(?:claude/projects/[^/]+|codex/sessions(?:/[^/]+)*)/[^/]+\.jsonl",
                         context.as_posix()):
@@ -173,9 +182,7 @@ def receipt(c, root, worker, source, preview, *, followup=False):
         elif source.startswith(("worker:", "job:")) and (not followup or truncated or hint):
             jid = source.split(":", 2)[-1] if source.startswith("worker:") else source[4:]
             if hint and (followup or source.startswith("worker:")):
-                relative = Path(hint)
-                if relative.is_absolute():
-                    relative = relative.relative_to(root.resolve())
+                relative = _relative_hint(root, hint)
                 match = re.fullmatch(r"jobs/([\w.-]+)/events\.jsonl", relative.as_posix())
                 jid = match[1] if match else ""
                 if not match:
