@@ -11,7 +11,7 @@ from fastapi import APIRouter, Query
 from ..config import settings
 from ..services.agentctl_svc import call_agentctl
 from ..services.memory_parser import resolve_md_path
-from ..services.shell_util import now_iso, parse_json_output, run_cmd
+from ..services.shell_util import cli_env, now_iso, parse_json_output, run_cmd
 from .evolve import overview_evolve
 from .mail_proxy import fetch_recent_mail
 from .memory import get_mem_sync_status_data
@@ -22,11 +22,11 @@ router = APIRouter(prefix="/api/overview", tags=["overview"])
 
 def _read_live_state() -> dict[str, Any]:
     path = settings.board_dir / "LIVE-STATE.json"
-    if not path.is_file():
-        return {"available": False, "updated_str": "", "gpu": {"cards": []}, "hpc": {}, "infra": {}, "research": {}, "raw": {}}
     try:
-        raw = json.loads(path.read_text(encoding="utf-8", errors="replace"))
-    except Exception:
+        raw = json.loads(path.read_text(encoding="utf-8", errors="replace")) if path.is_file() else None
+    except (OSError, ValueError, RecursionError):
+        raw = None
+    if not isinstance(raw, dict):
         return {"available": False, "updated_str": "", "gpu": {"cards": []}, "hpc": {}, "infra": {}, "research": {}, "raw": {}}
 
     infra = raw.get("infra") if isinstance(raw.get("infra"), dict) else {}
@@ -68,23 +68,36 @@ def _read_live_state() -> dict[str, Any]:
 async def _read_ultra_quota() -> dict[str, Any]:
     if not settings.agy_task_bin:
         return {"available": False}
-    code, out, _ = await run_cmd([str(settings.agy_task_bin), "--status"], timeout=10)
+    try:
+        status = [str(settings.agy_task_bin), "--status"]
+        code, out, err = await run_cmd([*status, "--cached-only"], timeout=10)
+        # A legacy --status normally runs a network quota probe. Disable it only for this child.
+        if code == 2 and (not err or "--cached-only" in err):
+            code, out, _ = await run_cmd(status, timeout=10, env=cli_env({"AGY_QUOTA_GUARD_DISABLE": "1"}))
+    except OSError:
+        return {"available": False}
     data = parse_json_output(out)
     if code != 0 or not isinstance(data, dict):
         return {"available": False}
-    return {
+    quota = {
         "available": True,
-        "interactive_5h": data.get("interactive_5h", 0),
-        "interactive_max_5h": data.get("interactive_max_5h", 60),
-        "interactive_24h": data.get("interactive_24h", 0),
-        "interactive_max_day": data.get("interactive_max_day", 240),
-        "batch_5h": data.get("last_5h", 0),
-        "batch_max_5h": data.get("max_5h", 40),
-        "batch_24h": data.get("last_24h", 0),
-        "batch_max_day": data.get("max_day", 150),
+        "batch_5h": data.get("last_5h"),
+        "batch_max_5h": data.get("max_5h"),
+        "batch_24h": data.get("last_24h"),
+        "batch_max_day": data.get("max_day"),
+        "batch_pacing_sec": data.get("batch_pacing_sec"),
+        "execution_lock_enabled": data.get("execution_lock_enabled"),
+        "inflight_by_lane": data.get("inflight_by_lane"),
+        "cache_age_sec": data.get("cache_age_sec"),
+        "tunables": data.get("tunables"),
         "cooldown": data.get("cooldown"),
         "by_module_24h": data.get("by_module_24h") or {},
     }
+    for lane in ("interactive", "selftask", "xiaor_bg", "aggregate"):
+        for field in ("5h", "max_5h", "24h", "max_day"):
+            key = f"{lane}_{field}"
+            quota[key] = data.get(key)
+    return quota
 
 
 def _read_agents_registry() -> dict[str, Any]:

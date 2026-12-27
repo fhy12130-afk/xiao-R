@@ -27,7 +27,7 @@
     "P4": ["*"],
     "P5": ["*"]
   },
-  "protected_paths": ["router/protected", "router/agy-router-settings.json", "router/releases", "router/current", "router/lkg", "router/core-repo"],
+  "protected_paths": ["router/protected", "router/agy-router-settings.json", "router/tunables", "router/releases", "router/current", "router/lkg", "router/core-repo"],
   "device_risk_tiers": {
     "low": ["light", "air_purifier", "curtain", "humidifier"],
     "medium": ["air_conditioner:18-28C", "water_heater_schedule"],

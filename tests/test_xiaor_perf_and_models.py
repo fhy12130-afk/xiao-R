@@ -34,6 +34,14 @@ def _load_script(name: str, path: Path):
 class _RouterCoreTestCase(unittest.TestCase):
     def setUp(self):
         super().setUp()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("AGY_", "CODEX_TASK_"))}
+        env.update(HOME=tmp.name, XIAOR_HOME=tmp.name, AGY_TASK_STATE=str(Path(tmp.name) / "agy-state"),
+                   CODEX_TASK_STATE=str(Path(tmp.name) / "codex-state"))
+        clean_env = mock.patch.dict(os.environ, env, clear=True)
+        clean_env.start()
+        self.addCleanup(clean_env.stop)
         prev_tests = sys.modules.get("tests")
         path_patch = mock.patch.object(sys, "path", [str(ROUTER_CORE), *sys.path])
         path_patch.start()
@@ -873,6 +881,115 @@ class PerfAuditTests(_RouterCoreTestCase):
 
 
 class ProgressAndWorldStateTests(_RouterCoreTestCase):
+    def test_cached_models_expose_effective_limits_admission_and_degradation(self):
+        import alwayson
+
+        tuning = {"state": "degraded", "warnings": ["using last valid snapshot"]}
+        agy = {
+            "last_5h": 2, "max_5h": 11, "last_24h": 12, "max_day": 28,
+            "interactive_5h": 4, "interactive_max_5h": 17,
+            "selftask_5h": 3, "selftask_max_5h": 7, "xiaor_bg_5h": 0, "xiaor_bg_max_5h": 9,
+            "aggregate_5h": 9, "aggregate_max_5h": 44, "cache_age_sec": 72, "tunables": tuning,
+        }
+        codex = {
+            "ok": True, "concurrency": {"active": 2, "max": 1}, "can_launch": False,
+            "blocked_by": ["concurrency"], "last_5h": 4, "last_24h": 20,
+            "max_5h": 22, "max_day": 49, "tunables": tuning,
+        }
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, XIAOR_HOME=td):
+            world = _load_script("ws_cached", CONTROL_PLANE / "world-state")
+            world.CODEX_TASK = sys.executable
+            with mock.patch.object(world.subprocess, "run", side_effect=[
+                mock.Mock(returncode=0, stdout=json.dumps(data)) for data in [agy, codex, agy]
+            ]) as run:
+                models = world.probe_models()
+                message = alwayson.agy_status_text()
+        self.assertEqual([call.args[0] for call in run.call_args_list], [
+            [world.AGY_TASK, "--status", "--cached-only"], [world.CODEX_TASK, "status"],
+            [alwayson.AGY_TASK, "--status", "--cached-only"],
+        ])
+        cx = models["codex_sub"]
+        self.assertEqual(cx["active"], "2/1")
+        self.assertEqual(cx["last_5h"], "4/22")
+        self.assertEqual(cx["last_24h"], "20/49")
+        for key in ("max_5h", "max_day", "can_launch", "blocked_by", "tunables"):
+            self.assertEqual(cx[key], codex[key])
+        self.assertEqual(models["agy_gemini"]["tunables"], tuning)
+        self.assertEqual(models["agy_gemini"]["cache_age_sec"], 72)
+        md = world.render_md({"models": models}, "models")
+        self.assertIn("暂不可启动", md)
+        for output in (md, message):
+            for part in ("4/17", "3/7", "0/9", "2/11", "12/28", "degraded", "using last valid snapshot"):
+                self.assertIn(part, output)
+        self.assertIn("9/44", message)
+        self.assertIn("72 秒前", message)
+
+    def test_agy_zero_five_hour_limits_are_unlimited_but_missing_limits_are_unknown(self):
+        import alwayson
+
+        status = {
+            "last_5h": 44, "max_5h": 0, "last_24h": 60, "max_day": 120,
+            "interactive_5h": 2, "interactive_max_5h": 0,
+            "selftask_5h": 3, "selftask_max_5h": None,
+            "xiaor_bg_5h": 0, "xiaor_bg_max_5h": 0,
+            "aggregate_5h": 49, "aggregate_max_5h": 0, "aggregate_24h": 65, "aggregate_max_day": 650,
+        }
+        world = _load_script("ws_unlimited", CONTROL_PLANE / "world-state")
+        world.CODEX_TASK = ""
+        with mock.patch.object(world.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=json.dumps(status))):
+            models = world.probe_models()
+            message = alwayson.agy_status_text()
+        self.assertEqual(models["agy_gemini"]["aggregate_5h"], "49/不限")
+        self.assertIn("5h 49/不限，24h 65/650", message)
+        for output in (world.render_md({"models": models}, "models"), message):
+            for part in ("5h 44/不限，24h 60/120", "5h 2/不限", "5h 3/?", "5h 0/不限"):
+                self.assertIn(part, output)
+
+    def test_legacy_agy_status_unknown_argument_only_retries_once(self):
+        import alwayson
+
+        old = {"last_5h": 4, "max_5h": 22, "last_24h": 19, "max_day": 70}
+        for stderr in ("unrecognized arguments: --cached-only", ""):
+            with mock.patch.object(alwayson.subprocess, "run", side_effect=[
+                mock.Mock(returncode=2, stderr=stderr, stdout=""),
+                mock.Mock(returncode=0, stdout=json.dumps(old)),
+            ]) as run:
+                text = alwayson.agy_status_text()
+            self.assertIn("4/22", text)
+            self.assertIn("19/70", text)
+            self.assertIn("?/?", text)
+            self.assertEqual([call.args[0] for call in run.call_args_list], [
+                [alwayson.AGY_TASK, "--status", "--cached-only"], [alwayson.AGY_TASK, "--status"],
+            ])
+            self.assertNotIn("env", run.call_args_list[0].kwargs)
+            self.assertEqual(run.call_args_list[1].kwargs["env"], {**os.environ, "AGY_QUOTA_GUARD_DISABLE": "1"})
+            self.assertNotIn("AGY_QUOTA_GUARD_DISABLE", os.environ)
+        for code, err in ((1, "failed"), (124, "timed out"), (2, "invalid state")):
+            result = mock.Mock(returncode=code, stderr=err, stdout="")
+            with mock.patch.object(alwayson.subprocess, "run", return_value=result) as run:
+                self.assertIn("无法读取", alwayson.agy_status_text())
+            run.assert_called_once()
+
+    def test_world_state_legacy_status_omits_unknown_limits(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, XIAOR_HOME=td):
+            world = _load_script("ws_legacy", CONTROL_PLANE / "world-state")
+            world.CODEX_TASK = sys.executable
+            with mock.patch.object(world.subprocess, "run", side_effect=[
+                mock.Mock(returncode=2, stderr="unrecognized arguments: --cached-only"),
+                mock.Mock(returncode=0, stdout='{"last_5h": 1}'),
+                mock.Mock(returncode=0, stdout='{"last_5h": 0, "last_24h": 3}'),
+            ]) as run:
+                models = world.probe_models()
+            self.assertNotIn("env", run.call_args_list[0].kwargs)
+            self.assertEqual(run.call_args_list[1].kwargs["env"], {**os.environ, "AGY_QUOTA_GUARD_DISABLE": "1"})
+            self.assertNotIn("env", run.call_args_list[2].kwargs)
+            self.assertNotIn("AGY_QUOTA_GUARD_DISABLE", os.environ)
+        self.assertEqual(run.call_args_list[1].args[0], [world.AGY_TASK, "--status"])
+        self.assertEqual(models["agy_gemini"]["last_5h"], "1/?")
+        self.assertEqual(models["codex_sub"]["last_5h"], "0/?")
+        self.assertEqual(models["codex_sub"]["last_24h"], "3/?")
+        self.assertIsNone(models["codex_sub"]["can_launch"])
+
     def test_agentctl_progress_handles_45_jobs_no_param_done_terminal_clear_bad_started_and_long_url(self):
         with tempfile.TemporaryDirectory() as td:
             old_env = os.environ.get("XIAOR_HOME")

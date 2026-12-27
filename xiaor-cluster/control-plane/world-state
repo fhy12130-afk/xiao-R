@@ -18,13 +18,33 @@
   world-state --show [scope]   # 读取快照（超过 180s 自动刷新）；scope=all|gpu|hpc|infra|workers|research|models
   world-state --fresh [scope]  # 强制立刻刷新并打印指定维度
 """
-import argparse, base64, fcntl, json, os, re, shlex, shutil, sqlite3, stat, subprocess, sys, time
-from concurrent.futures import ThreadPoolExecutor
+import argparse
+import base64
+import fcntl
+import importlib.util
+import json
+import os
+import re
+import shlex
+import shutil
+import sqlite3
+import stat
+import subprocess
+import sys
+import time
+from concurrent.futures import CancelledError, ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeout
+from contextlib import suppress
 from datetime import datetime
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
+_spec = importlib.util.spec_from_file_location("xiaor_tunables", Path(__file__).resolve().parent / "xiaor_tunables.py")
+_tunables = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_tunables)
+
 TZ = ZoneInfo("Asia/Shanghai")
-ROOT = os.path.expanduser(os.environ.get("XIAOR_HOME") or os.environ.get("AGENTS") or "/data/agents")
+ROOT = str(_tunables.resolve_xiaor_home())
 BOARD = f"{ROOT}/board"
 JSON_OUT = f"{BOARD}/LIVE-STATE.json"
 MD_OUT = f"{BOARD}/LIVE-STATE.md"
@@ -37,6 +57,10 @@ AGY_TASK = os.path.expanduser("~/opt/bin/agy-task")
 CODEX_TASK = os.path.expanduser("~/opt/bin/codex-task")
 FAILOVER_LOG = f"{ROOT}/secrets/key_failover.log"
 STALE_SEC = 180
+
+# A missing file or a malformed record should not discard the remaining snapshot.
+_RECORD_ERRORS = (OSError, ValueError, TypeError, AttributeError, LookupError, OverflowError, RecursionError)
+_PROBE_ERRORS = (*_RECORD_ERRORS, subprocess.SubprocessError)
 
 
 def world_settings():
@@ -93,14 +117,14 @@ def probe_gpu():
                 })
                 if host.startswith("autodl") and host not in online_autodl:
                     online_autodl.append(host)
-        except Exception as e:
+        except (sqlite3.Error, TypeError, ValueError, AttributeError, OverflowError) as e:
             cards.append({"error": str(e)})
 
     def _qls(h):
         try:
             r = subprocess.run(
                 ["timeout", "8", "ssh", "-o", "ConnectTimeout=5", "-o", "BatchMode=yes", h, 'if command -v q >/dev/null 2>&1; then q ls; elif [ -x /root/r0/autodl/q.sh ]; then /root/r0/autodl/q.sh ls; fi'],
-                capture_output=True, text=True, errors="replace", timeout=10,
+                check=False, capture_output=True, text=True, errors="replace", timeout=10,
             )
             if r.returncode:
                 return h, {"error": (r.stderr or "ssh failed").strip()[:80]}
@@ -121,7 +145,7 @@ def probe_gpu():
                 elif sec == "pend" and ls:
                     pend_cnt += 1
             return h, {"running": run_l, "pending": pend_cnt, "heartbeat": hb}
-        except Exception as e:
+        except _PROBE_ERRORS as e:
             return h, {"error": str(e)[:80]}
 
     autodl_q = {}
@@ -155,12 +179,12 @@ print(json.dumps(result, ensure_ascii=False))
 """
         try:
             p = subprocess.run([CLEARML_PY, "-c", code, json.dumps(queues)],
-                               capture_output=True, text=True, timeout=10)
+                               check=False, capture_output=True, text=True, timeout=10)
             if p.returncode == 0 and p.stdout.strip():
                 clearml_q = json.loads(p.stdout.strip().splitlines()[-1])
             else:
                 clearml_q = {"error": (p.stderr or "ClearML 无返回").strip()[:80]}
-        except Exception as e:
+        except _PROBE_ERRORS as e:
             clearml_q = {"error": str(e)[:80]}
 
     return {"cards": cards, "autodl_queues": autodl_q, "clearml_queues": clearml_q}
@@ -191,7 +215,7 @@ def nas_probe(host, settings):
         cmd = "; ".join(commands)
         r = subprocess.run(
             ["timeout", "8", "ssh", "-o", "ConnectTimeout=5", "-o", "BatchMode=yes", "--", host, cmd],
-            capture_output=True, text=True, errors="replace", timeout=10,
+            check=False, capture_output=True, text=True, errors="replace", timeout=10,
         )
         if r.returncode == 0:
             disks, role_s, pull_n, arch_n = [], "", 0, 0
@@ -214,7 +238,7 @@ def nas_probe(host, settings):
             }
         else:
             nas = {"error": (r.stderr or "ssh failed").strip()[:80]}
-    except Exception as e:
+    except _PROBE_ERRORS as e:
         nas = {"error": str(e)[:80]}
 
     return {"configured": True, **nas}
@@ -233,14 +257,14 @@ def windows_probe(host):
         r = subprocess.run(
             ["timeout", "8", "ssh", "-o", "ConnectTimeout=5", "-o", "BatchMode=yes", "--", host,
              "powershell", "-NoProfile", "-EncodedCommand", enc],
-            capture_output=True, text=True, errors="replace", timeout=10,
+            check=False, capture_output=True, text=True, errors="replace", timeout=10,
         )
         line = next((l.strip() for l in r.stdout.splitlines() if "DISK=" in l), "")
         if r.returncode or not line:
             return {"configured": True, "error": (r.stderr or "无返回（可能离线）").strip()[:80]}
         metrics = dict(item.split("=", 1) for item in line.split("|") if "=" in item)
         return {"configured": True, **metrics}
-    except Exception as e:
+    except _PROBE_ERRORS as e:
         return {"configured": True, "error": str(e)[:80]}
 
 
@@ -252,7 +276,8 @@ def probe_hpc():
     # hpc-ops 看板最近 2 条
     recent = []
     try:
-        lines = [l.strip() for l in open(f"{BOARD}/hpc-ops.md", encoding="utf-8", errors="replace") if l.strip().startswith("- ")]
+        with open(f"{BOARD}/hpc-ops.md", encoding="utf-8", errors="replace") as stream:
+            lines = [l.strip() for l in stream if l.strip().startswith("- ")]
         recent = [l[:160] for l in lines[-2:]]
     except OSError:
         pass
@@ -271,7 +296,7 @@ def probe_infra():
                 hosts.append({"error": s["error"]})
             else:
                 hosts.append({"name": s.get("name"), "status": s.get("status")})
-    except Exception as e:
+    except (*_PROBE_ERRORS, ImportError, RuntimeError) as e:
         hosts = [{"error": str(e)[:80]}]
 
     # 本机磁盘与内存
@@ -281,33 +306,32 @@ def probe_infra():
             du = shutil.disk_usage(mp)
             disks[mp] = f"余{du.free // (1024**3)}GB/{du.total // (1024**3)}GB({round(du.used*100/du.total)}%)"
     mem = ""
-    try:
-        mi = dict(l.split(":", 1) for l in open("/proc/meminfo") if ":" in l)
+    with suppress(*_RECORD_ERRORS):
+        with open("/proc/meminfo", encoding="utf-8") as stream:
+            mi = dict(l.split(":", 1) for l in stream if ":" in l)
         tot = int(mi["MemTotal"].split()[0]) // 1024
         avail = int(mi["MemAvailable"].split()[0]) // 1024
         mem = f"可用{avail}MB/{tot}MB"
-    except Exception:
-        pass
 
     svcs = {}
     want = settings.get("services", ["xiaor-workbench.service", "xiaor-mem-sync.timer"])
     if want:
         try:
-            p = subprocess.run(["systemctl", "--user", "is-active", "--"] + want, capture_output=True, text=True, timeout=5)
+            p = subprocess.run(["systemctl", "--user", "is-active", "--"] + want, check=False, capture_output=True, text=True, timeout=5)
             outs = p.stdout.strip().splitlines()
             for w, st in zip(want, outs):
                 svcs[w.replace(".service", "")] = st
             if len(outs) != len(want):
                 svcs["error"] = (p.stderr or "systemctl 返回的状态不完整").strip()[:80]
-        except Exception as e:
+        except _PROBE_ERRORS as e:
             svcs["error"] = str(e)[:80]
     mem_sync = {}
     msf = os.path.expanduser("~/.local/state/mem-sync/status.json")
     if os.path.exists(msf):
         try:
-            ms = json.load(open(msf, encoding="utf-8"))
+            ms = json.loads(Path(msf).read_text(encoding="utf-8"))
             mem_sync = {"state": ms.get("state"), "head": ms.get("head"), "last_sync": (ms.get("last_sync_str") or "")[5:16], "conflicts": len(ms.get("open_conflicts") or [])}
-        except Exception as e:
+        except _RECORD_ERRORS as e:
             mem_sync = {"error": str(e)[:80]}
     return {"beszel_hosts": hosts, "hub_label": settings.get("hub_label") or "hub",
             "hub_disks": disks, "hub_mem": mem, "services": svcs, "mem_sync": mem_sync}
@@ -434,7 +458,7 @@ def _redact_cli_auth_flags(s, placeholder="[REDACTED]"):
                     expect_val = True
                 elif tok.startswith(("--user=", "--proxy-user=")):
                     spans.append((tok_start + tok.index("=") + 1, tok_end))
-                elif (tok.startswith("-u") or tok.startswith("-U")) and len(tok) > 2:
+                elif tok.startswith(("-u", "-U")) and len(tok) > 2:
                     spans.append((tok_start + (3 if tok[2] == "=" else 2), tok_end))
                 elif tok.startswith("-") and not tok.startswith("--") and len(tok) > 2:
                     for idx_f, fc in enumerate(tok[1:], 1):
@@ -590,7 +614,7 @@ def _job_tail_summary(ev_path):
                 f.readline()
             raw = f.read().decode("utf-8", "replace")
         for idx, line in enumerate(raw.splitlines()):
-            try:
+            with suppress(*_RECORD_ERRORS):
                 s = line.strip()
                 if not s or not s.startswith("{"):
                     continue
@@ -673,8 +697,6 @@ def _job_tail_summary(ev_path):
                             tn = str(blk.get("name") or "tool")
                             hint = _safe_public_tool_arg(tn, blk.get("input") if isinstance(blk.get("input"), dict) else {})
                             last_act = f"{tn}({hint})" if hint else tn
-            except Exception:
-                continue
     except OSError:
         pass
     active_disp = ""
@@ -693,10 +715,10 @@ def probe_workers():
             d = f"{JOBS_DIR}/{j}"
             if os.path.exists(f"{d}/exit"):
                 continue
-            try:
-                pid = int(open(f"{d}/pid").read().strip())
+            with suppress(*_RECORD_ERRORS):
+                pid = int(Path(d, "pid").read_text(encoding="utf-8").strip())
                 os.kill(pid, 0)
-                m = json.load(open(f"{d}/meta.json"))
+                m = json.loads(Path(d, "meta.json").read_text(encoding="utf-8"))
                 args = m.get("args") or []
                 model = args[args.index("--model") + 1] if ("--model" in args and args.index("--model") + 1 < len(args)) else "默认"
                 ev = f"{d}/events.jsonl"
@@ -709,8 +731,6 @@ def probe_workers():
                     "running_min": dur_m, "last_ev_ago_s": idle_s,
                     "steps": steps, "tool_calls": tools, "last_action": last_act,
                 })
-            except Exception:
-                continue
 
     nexts = {}
     paused_workers = []
@@ -780,7 +800,7 @@ def probe_research():
     res_dir = f"{WORKERS_DIR}/ml-train/tree/results"
     ideas = []
     try:
-        txt = open(f"{res_dir}/ideas.md", encoding="utf-8", errors="replace").read()
+        txt = Path(res_dir, "ideas.md").read_text(encoding="utf-8", errors="replace")
         hdrs = re.findall(r"(?m)^##\s+(.+)$", txt)
         ideas = [h.strip()[:90] for h in hdrs[-3:]]
     except OSError:
@@ -788,7 +808,8 @@ def probe_research():
 
     latest_exps = []
     try:
-        lines = [l.strip() for l in open(f"{res_dir}/r0_summary.md", encoding="utf-8", errors="replace") if l.strip().startswith("|") and "---" not in l and "实验名" not in l]
+        with open(f"{res_dir}/r0_summary.md", encoding="utf-8", errors="replace") as stream:
+            lines = [l.strip() for l in stream if l.strip().startswith("|") and "---" not in l and "实验名" not in l]
         for l in lines[-5:]:
             cols = [c.strip() for c in l.strip("|").split("|")]
             if len(cols) >= 8:
@@ -805,20 +826,19 @@ def probe_research():
             d = f"{rdir}/{n}"
             if not os.path.isdir(d) or not os.path.exists(f"{d}/req.json"):
                 continue
-            try:
-                req = json.load(open(f"{d}/req.json", encoding="utf-8"))
-                dec = json.load(open(f"{d}/decision.json", encoding="utf-8")) if os.path.exists(f"{d}/decision.json") else {}
+            with suppress(*_RECORD_ERRORS):
+                req = json.loads(Path(d, "req.json").read_text(encoding="utf-8"))
+                decision = Path(d, "decision.json")
+                dec = json.loads(decision.read_text(encoding="utf-8")) if decision.exists() else {}
                 st = dec.get("status", "进行中")
                 if st in ("进行中", "pending_user", "revise"):
                     reviews.append({"id": n, "gate": req.get("gate"), "status": st, "title": req.get("title", "")[:70]})
-            except Exception:
-                pass
 
     health = ""
     hp = f"{res_dir}/gemini_health.md"
     if os.path.exists(hp):
         try:
-            hl = open(hp, encoding="utf-8", errors="replace").read().splitlines()
+            hl = Path(hp).read_text(encoding="utf-8", errors="replace").splitlines()
             hdr = hl[0] if hl else ""
             one = next((l for l in hl[:6] if l.startswith(">")), "")
             health = f"{hdr} | {one}".strip(" |")[:180]
@@ -828,32 +848,42 @@ def probe_research():
 
 
 # ---------------- 维度 6：models（三路模型近 6h + agy 状态 + 网关告警） ----------------
+def _usage_pair(data, used_key, max_key):
+    used, cap = data.get(used_key), data.get(max_key)
+    if cap == 0:
+        cap = "不限"
+    return f"{used if used is not None else '?'}/{cap if cap is not None else '?'}"
+
+
 def probe_models():
     agy = {}
     try:
-        p = subprocess.run([AGY_TASK, "--status"], capture_output=True, text=True, timeout=6)
+        p = subprocess.run([AGY_TASK, "--status", "--cached-only"], check=False, capture_output=True, text=True, timeout=6)
+        # Keep even old CLIs offline without changing the environment of other probes.
+        if p.returncode == 2 and (not p.stderr or "--cached-only" in p.stderr):
+            p = subprocess.run([AGY_TASK, "--status"], check=False, capture_output=True, text=True, timeout=6,
+                               env={**os.environ, "AGY_QUOTA_GUARD_DISABLE": "1"})
         if p.returncode == 0:
             d = json.loads(p.stdout)
             agy = {
-                "last_5h": f"{d['last_5h']}/{d['max_5h']}",
-                "last_24h": f"{d['last_24h']}/{d['max_day']}",
-                "interactive_5h": f"{d.get('interactive_5h', 0)}/{d.get('interactive_max_5h', 60)}",
-                "interactive_24h": f"{d.get('interactive_24h', 0)}/{d.get('interactive_max_day', 240)}",
-                "selftask_5h": f"{d.get('selftask_5h', 0)}/{d.get('selftask_max_5h', 25)}",
-                "selftask_24h": f"{d.get('selftask_24h', 0)}/{d.get('selftask_max_day', 90)}",
-                "xiaor_bg_5h": f"{d.get('xiaor_bg_5h', 0)}/{d.get('xiaor_bg_max_5h', 50)}",
-                "xiaor_bg_24h": f"{d.get('xiaor_bg_24h', 0)}/{d.get('xiaor_bg_max_day', 200)}",
+                "last_5h": _usage_pair(d, "last_5h", "max_5h"),
+                "last_24h": _usage_pair(d, "last_24h", "max_day"),
                 "cooldown": d.get("cooldown"),
+                "cache_age_sec": d.get("cache_age_sec"),
+                "tunables": d.get("tunables"),
             }
+            for lane in ("interactive", "selftask", "xiaor_bg", "aggregate"):
+                agy[f"{lane}_5h"] = _usage_pair(d, f"{lane}_5h", f"{lane}_max_5h")
+                agy[f"{lane}_24h"] = _usage_pair(d, f"{lane}_24h", f"{lane}_max_day")
         else:
-            agy = {"error": (p.stderr or "agy-task --status failed").strip()[:80]}
-    except Exception as e:
-        agy = {"error": str(e)[:60]}
+            agy = {"error": _redact_secret_text(p.stderr or "agy-task --status failed")[:80]}
+    except _PROBE_ERRORS as e:
+        agy = {"error": _redact_secret_text(e)[:60]}
 
     codex_sub = {}
     if os.path.isfile(CODEX_TASK) and os.access(CODEX_TASK, os.X_OK):
         try:
-            p = subprocess.run([CODEX_TASK, "status"], capture_output=True, text=True, timeout=6)
+            p = subprocess.run([CODEX_TASK, "status"], check=False, capture_output=True, text=True, timeout=6)
             if p.returncode == 0:
                 cd = json.loads(p.stdout)
                 conc = cd.get("concurrency") or {}
@@ -874,16 +904,21 @@ def probe_models():
                     issue_code = "代理隔离异常"
                 codex_sub = {
                     "ready": bool(cd.get("ok")),
-                    "active": f"{conc.get('active', 0)}/{conc.get('max', 2)}",
-                    "last_5h": f"{cd.get('last_5h', 0)}/{cd.get('max_5h', 12)}",
-                    "last_24h": f"{cd.get('last_24h', 0)}/{cd.get('max_day', 30)}",
+                    "active": _usage_pair(conc, "active", "max"),
+                    "last_5h": _usage_pair(cd, "last_5h", "max_5h"),
+                    "last_24h": _usage_pair(cd, "last_24h", "max_day"),
+                    "max_5h": cd.get("max_5h"),
+                    "max_day": cd.get("max_day"),
+                    "can_launch": cd.get("can_launch"),
+                    "blocked_by": cd.get("blocked_by"),
+                    "tunables": cd.get("tunables"),
                     "cooldown": cool_summary,
                     "issue": issue_code,
                 }
             else:
-                codex_sub = {"error": (p.stderr or "codex-task status failed").strip()[:80]}
-        except Exception as e:
-            codex_sub = {"error": str(e)[:60]}
+                codex_sub = {"error": _redact_secret_text(p.stderr or "codex-task status failed")[:80]}
+        except _PROBE_ERRORS as e:
+            codex_sub = {"error": _redact_secret_text(e)[:60]}
 
     # 近 6h jobs 简要统计
     cutoff = time.time() - 6 * 3600
@@ -891,8 +926,8 @@ def probe_models():
     if os.path.isdir(JOBS_DIR):
         for j in os.listdir(JOBS_DIR):
             d = f"{JOBS_DIR}/{j}"
-            try:
-                m = json.load(open(f"{d}/meta.json"))
+            with suppress(*_RECORD_ERRORS):
+                m = json.loads(Path(d, "meta.json").read_text(encoding="utf-8"))
                 if m.get("started", 0) < cutoff:
                     continue
                 args = m.get("args") or []
@@ -903,7 +938,8 @@ def probe_models():
                     c_cnt += 1
                 ev = f"{d}/events.jsonl"
                 if os.path.exists(ev):
-                    tail_lines = open(ev, encoding="utf-8", errors="replace").readlines()[-15:]
+                    with open(ev, encoding="utf-8", errors="replace") as stream:
+                        tail_lines = stream.readlines()[-15:]
                     for l in reversed(tail_lines):
                         if '"type":"result"' in l.replace(" ", ""):
                             r = json.loads(l)
@@ -911,14 +947,13 @@ def probe_models():
                             if r.get("is_error"):
                                 fail_cnt += 1
                             break
-            except Exception:
-                continue
 
     # 近 2h 网关故障日志
     recent_failover = []
     if os.path.exists(FAILOVER_LOG):
         try:
-            lines = open(FAILOVER_LOG, encoding="utf-8", errors="replace").readlines()[-8:]
+            with open(FAILOVER_LOG, encoding="utf-8", errors="replace") as stream:
+                lines = stream.readlines()[-8:]
             cut_s = datetime.fromtimestamp(time.time() - 7200, TZ).strftime("%Y-%m-%d %H:%M")
             recent_failover = [l.strip()[:120] for l in lines if l[:16] >= cut_s]
         except OSError:
@@ -1063,13 +1098,23 @@ def render_md(state, scope="all"):
         if "error" in ag:
             out.append(f"• Gemini 探针异常：{ag['error']}")
         else:
-            out.append(f"• Gemini(Ultra)：交互 5h {ag.get('interactive_5h','?')}/24h {ag.get('interactive_24h','?')} | 自办 5h {ag.get('selftask_5h','?')}/24h {ag.get('selftask_24h','?')} | 小r后台 5h {ag.get('xiaor_bg_5h','?')}/24h {ag.get('xiaor_bg_24h','?')} | Worker 5h {ag.get('last_5h','?')}/24h {ag.get('last_24h','?')}，冷却 {ag.get('cooldown') or '无'}")
+            lanes = (("interactive", "交互"), ("selftask", "自办"), ("xiaor_bg", "小r后台"), ("last", "Worker"))
+            usage = " | ".join(f"{label} 5h {ag.get(key + '_5h', '?')}，24h {ag.get(key + '_24h', '?')}"
+                               for key, label in lanes)
+            out.append(f"• Gemini(Ultra)：{usage}，冷却 {ag.get('cooldown') or '无'}")
         if cx:
             if "error" in cx:
                 out.append(f"• Codex(订阅) 探针异常：{cx['error']}")
             else:
                 state_tag = "就绪" if cx.get("ready") else f"未就绪({cx.get('issue','')[:40]})"
-                out.append(f"• Codex(订阅)：{state_tag} | 活跃槽位 {cx.get('active','0/2')} | 5h {cx.get('last_5h','?')} / 24h {cx.get('last_24h','?')}，冷却 {cx.get('cooldown') or '无'}")
+                if cx.get("can_launch") is False:
+                    state_tag = "暂不可启动（" + "、".join(cx.get("blocked_by") or [cx.get("issue") or "原因未知"]) + "）"
+                out.append(f"• Codex(订阅)：{state_tag} | 活跃槽位 {cx.get('active','?')} | 5h {cx.get('last_5h','?')} / 24h {cx.get('last_24h','?')}，冷却 {cx.get('cooldown') or '无'}")
+        for name, status in (("Gemini", ag), ("Codex", cx)):
+            tuning = status.get("tunables") or {}
+            if tuning:
+                warnings = " · ".join(_redact_secret_text(w) for w in tuning.get("warnings") or [])
+                out.append(f"• {name} 配置 {tuning.get('state', '?')}" + (f" · 告警 {warnings}" if warnings else ""))
         out.append(f"• 近 6h 任务：Codex {j6.get('codex_runs',0)} 次 | Claude {j6.get('claude_runs',0)} 次(${j6.get('claude_cost_usd',0)}) | 报错 {j6.get('claude_errors',0)}")
         ga = m.get("gateway_alerts_2h") or []
         out.append(f"• 近 2h 网关异常：{'无' if not ga else str(len(ga)) + '条（最新：' + ga[-1][:70] + '）'}")
@@ -1079,8 +1124,12 @@ def render_md(state, scope="all"):
 
 def refresh():
     os.makedirs(os.path.dirname(LOCK_FILE), exist_ok=True)
-    lk = open(LOCK_FILE, "w")
-    fcntl.flock(lk, fcntl.LOCK_EX)
+    with open(LOCK_FILE, "w") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        return _refresh_locked()
+
+
+def _refresh_locked():
     t0 = time.time()
     probes = {
         "gpu": probe_gpu,
@@ -1095,9 +1144,10 @@ def refresh():
         futs = {k: ex.submit(fn) for k, fn in probes.items()}
         for k, f in futs.items():
             try:
-                state[k] = f.result(timeout=15)
-            except Exception as e:
-                state[k] = {"error": str(e)[:120]}
+                failure = f.exception(timeout=15)
+            except (CancelledError, FutureTimeout) as e:
+                failure = e
+            state[k] = {"error": str(failure)[:120]} if failure is not None else f.result()
     state["elapsed_s"] = round(time.time() - t0, 2)
     atomic_write(JSON_OUT, json.dumps(state, ensure_ascii=False, indent=2))
     atomic_write(MD_OUT, render_md(state, "all") + "\n")
@@ -1106,12 +1156,10 @@ def refresh():
 
 def load_or_refresh(force=False):
     if not force and os.path.exists(JSON_OUT):
-        try:
-            st = json.load(open(JSON_OUT, encoding="utf-8"))
+        with suppress(*_RECORD_ERRORS):
+            st = json.loads(Path(JSON_OUT).read_text(encoding="utf-8"))
             if time.time() - st.get("ts", 0) <= STALE_SEC:
                 return st
-        except Exception:
-            pass
     return refresh()
 
 

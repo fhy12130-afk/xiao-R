@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "codex_task": {
+    "max_5h": 40,
+    "max_day": 80,
+    "max_concurrency": 2,
+    "pacing_sec": 60.0,
+    "default_model": "gpt-6.3-astra",
+    "default_effort": "high"
+  }
+}

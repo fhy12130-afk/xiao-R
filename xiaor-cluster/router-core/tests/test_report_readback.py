@@ -10,9 +10,9 @@ import casebook
 import inbox_review as inbox
 import router_core
 import worker_history
+
 from tests.test_alwayson_recovery import plan
 from tests.test_inbox_review import InboxFixture
-
 
 QUESTION = "Token 计费准不准？"
 DRAFT = "Token 计费实测明细因摘要截断暂未看到，先不下结论。建议再派工补测。"
@@ -401,9 +401,9 @@ class ReportReadbackTests(InboxFixture):
         archive.write_text(json.dumps({"type": "assistant", "message": {"content": DETAIL}}))
         root.symlink_to(data, target_is_directory=True)
 
-        def read(hint):
+        def read(hint, worker="paper"):
             note = f"## Token 计费\n【摘要已截断】完整记录见 {hint}"
-            return worker_history.receipt(self.c, root, "paper", "worker:paper:summary", note)
+            return worker_history.receipt(self.c, root, worker, f"worker:{worker}:summary", note)
 
         for path in (job, archive):
             relative = path.relative_to(data)
@@ -412,6 +412,10 @@ class ReportReadbackTests(InboxFixture):
                     record = read(hint)
                     self.assertEqual(record["report"], DETAIL)
                     self.assertEqual(record["report_path"], str(path.resolve()))
+                with self.subTest(hint=hint, worker="shop"):
+                    record = read(hint, worker="shop")
+                    self.assertFalse(record["report"])
+                    self.assertFalse(record["report_path"])
 
         sessions = root / "workers/paper/ctx/codex/sessions"
         (sessions / "linked").symlink_to(archive.parent, target_is_directory=True)

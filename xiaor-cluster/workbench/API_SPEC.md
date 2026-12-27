@@ -67,6 +67,14 @@
 Query: `?fresh=0|1`（默认 `0` 毫秒级读缓存；`1` 尝试刷新 `world-state`）。
 各子块独立容错：任一子系统不可用时返回 `available: false` 而非整接口报错。
 
+`ultra_quota` 调用 `agy-task --status --cached-only`，通过本地缓存查看周额度，不触发网络刷新。`cache_age_sec` 是缓存年龄，未命中时为 `null`。四道的 `*_5h` 和 `*_24h` 是已完成且计入守卫额度的调用数，运行中的预占单列在 `inflight_by_lane`。批处理道沿用 API 的 `batch_*` 字段名，其余三道及合计直接采用守卫的字段。所有上限均为当前生效值。旧守卫缺失的数值返回 `null`，界面显示问号。
+
+`*_max_5h` 为 `0` 表示取消该道的 5 小时限制。此时卡片按 24 小时用量显示进度，并标明 5 小时不限。批处理道默认取消 5 小时限制，每 24 小时最多 120 次。任一道取消 5 小时限制时，`aggregate_max_5h` 也为 `0`，其余各道的独立限制仍然有效。各道 `*_max_day` 必须大于零，`aggregate_max_day` 始终为四道日上限之和。
+
+`tunables.state` 的 `default`、`loaded`、`degraded`、`rejected` 分别表示默认配置、已加载配置、沿用最近有效快照、拒收无效文件并回退默认值。显式环境变量仍有更高优先级。`sources` 逐字段标明实际来源，`revision` 是当前配置或快照的摘要，无文件时可为 `null`，`warnings` 仅包含脱敏告警。
+
+Codex 订阅状态取自最近的 `live_state.raw.models.codex_sub` 快照。`can_launch` 表示采样时能否准入，`blocked_by` 给出阻塞原因，`tunables` 随同额度与活跃槽位一起显示。
+
 ```json
 {
   "ok": true,
@@ -122,9 +130,40 @@ Query: `?fresh=0|1`（默认 `0` 毫秒级读缓存；`1` 尝试刷新 `world-st
     "interactive_24h": 18,
     "interactive_max_day": 240,
     "batch_5h": 2,
-    "batch_max_5h": 40,
+    "batch_max_5h": 0,
     "batch_24h": 9,
-    "batch_max_day": 150,
+    "batch_max_day": 120,
+    "selftask_5h": 1,
+    "selftask_max_5h": 25,
+    "selftask_24h": 3,
+    "selftask_max_day": 90,
+    "xiaor_bg_5h": 0,
+    "xiaor_bg_max_5h": 50,
+    "xiaor_bg_24h": 4,
+    "xiaor_bg_max_day": 200,
+    "aggregate_5h": 7,
+    "aggregate_max_5h": 0,
+    "aggregate_24h": 34,
+    "aggregate_max_day": 650,
+    "inflight_by_lane": {"interactive": 0, "batch": 1, "selftask": 0, "xiaor-bg": 0},
+    "batch_pacing_sec": 3.0,
+    "execution_lock_enabled": false,
+    "cache_age_sec": 78,
+    "tunables": {
+      "version": 1,
+      "state": "default",
+      "path": "/data/agents/router/tunables/agy-task.json",
+      "revision": null,
+      "sources": {
+        "max_5h": "default", "max_day": "default",
+        "interactive_max_5h": "default", "interactive_max_day": "default",
+        "selftask_max_5h": "default", "selftask_max_day": "default",
+        "xiaor_bg_max_5h": "default", "xiaor_bg_max_day": "default",
+        "batch_pacing_sec": "default"
+      },
+      "warnings": []
+    },
+    "by_module_24h": {},
     "cooldown": null
   },
   "agents_registry": {

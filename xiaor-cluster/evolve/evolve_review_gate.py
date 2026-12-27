@@ -24,6 +24,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path, PurePosixPath
@@ -48,7 +49,7 @@ SECRETS = re.compile(
 )
 # Hard boundaries remain protected even if a path is omitted in the site policy.
 GUARDS = {"router/protected", "router/releases", "router/current", "router/lkg",
-          "router/core-repo", "router/agy-router-settings.json", "workers/evolver",
+          "router/core-repo", "router/agy-router-settings.json", "router/tunables", "workers/evolver",
           "worker-roles/evolver", ".config/opencode"}
 
 
@@ -611,16 +612,19 @@ def _agy_review(prompt, primary):
         cmd = [binary, "--readonly", "--no-tools", "--model", model, "--name",
                "evolve-primary" if primary else "evolve-blind", "--tier", "deep",
                "--cwd", tmp, "--schema", str(schema), "--timeout", "600"]
-        p = subprocess.run(cmd, input=prompt, capture_output=True, text=True,
-                           cwd=tmp, timeout=660, check=False)
+        deadline = time.monotonic() + 660
+        rc, stdout, stderr = _run_subprocess_pg(cmd, input_text=prompt, cwd=tmp, timeout=660)
         # The bundled agy-task always sets --mode plan --sandbox unless given
         # --exec-settings. It predates the explicit --readonly spelling.
-        if p.returncode == 2 and "unrecognized arguments: --readonly" in p.stderr:
-            cmd.remove("--readonly")
-            p = subprocess.run(cmd, input=prompt, capture_output=True, text=True,
-                               cwd=tmp, timeout=660, check=False)
-        p.check_returncode()
-        envelope = json.loads(p.stdout.strip().splitlines()[-1])
+        if rc == 2 and "unrecognized arguments: --readonly" in stderr:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(cmd, 660)
+            cmd = [binary, *cmd[2:]]
+            rc, stdout, stderr = _run_subprocess_pg(cmd, input_text=prompt, cwd=tmp, timeout=remaining)
+        if rc:
+            raise subprocess.CalledProcessError(rc, cmd, output=stdout, stderr=stderr)
+        envelope = json.loads(stdout.strip().splitlines()[-1])
         if envelope.get("ok") is not True or envelope.get("model", model) != model:
             raise ValueError("unexpected reviewer response")
         return envelope["data"]
@@ -695,7 +699,7 @@ CODEX_SAFE_SKIP_STATUSES = frozenset({"not_logged_in", "busy", "cooldown", "quot
 
 
 def _run_subprocess_pg(cmd, *, input_text, cwd, timeout):
-    proc = subprocess.Popen(
+    with subprocess.Popen(
         cmd,
         cwd=str(cwd),
         stdin=subprocess.PIPE,
@@ -703,24 +707,30 @@ def _run_subprocess_pg(cmd, *, input_text, cwd, timeout):
         stderr=subprocess.PIPE,
         text=True,
         start_new_session=True,
-    )
-    try:
-        stdout, stderr = proc.communicate(input=input_text, timeout=timeout)
-        return proc.returncode, stdout, stderr
-    except subprocess.TimeoutExpired:
+    ) as proc:
         try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except OSError:
-            pass
-        try:
-            proc.wait(timeout=5)
+            stdout, stderr = proc.communicate(input=input_text, timeout=timeout)
+            return proc.returncode, stdout, stderr
         except subprocess.TimeoutExpired:
+            # agy-task owns a separate CLI session. Let its SIGTERM handler
+            # reap that group and finalize accounting before forced cleanup.
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except OSError:
+                os.killpg(proc.pid, signal.SIGTERM)
+                grace = time.monotonic() + 5
+                while True:
+                    proc.poll()
+                    # The group may outlive its leader.
+                    with contextlib.suppress(PermissionError):
+                        os.killpg(proc.pid, 0)
+                    remaining = grace - time.monotonic()
+                    if remaining <= 0:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                        break
+                    time.sleep(min(remaining, 0.05))
+            except ProcessLookupError:
                 pass
             proc.wait(timeout=5)
-        raise
+            raise
 
 
 def _codex_review(prompt):
@@ -731,6 +741,7 @@ def _codex_review(prompt):
         schema = Path(tmp) / "schema.json"
         release_mgr.atomic_write_json(schema, SCHEMA)
         cmd = [binary, "review", "-C", tmp, "--name", "evolve-skill-codex",
+               "--model", "gpt-6.3-astra", "--effort", "high",
                "--schema", str(schema), "--timeout", "600", "--lock-wait", "120", "--json"]
         try:
             rc, stdout, _stderr = _run_subprocess_pg(cmd, input_text=prompt, cwd=tmp, timeout=840)
@@ -756,6 +767,49 @@ def _codex_review(prompt):
         return {"engine": "codex-sub", "verdict": data["verdict"], "reason": str(data.get("reason", ""))}
 
 
+# Review sidecars persist across retries. Only copy known diagnostics and
+# bounded quota counters, never arbitrary provider text, argv or prompt echoes.
+_AGY_FAILURE_STATUSES = {
+    "rate_limited", "quota_low", "cooldown", "busy", "timeout", "stalled",
+    "interrupted", "force_interrupted", "loop", "provider.auth",
+}
+_AGY_DIAGNOSTIC = re.compile(
+    r"本地配额上限(?:（(?:batch|interactive|selftask|xiaor-bg|aggregate)）："
+    r"5h [0-9]{1,6}/(?:[0-9]{1,6}|不限)，24h [0-9]{1,6}/[0-9]{1,6})?"
+    r"|Argument list too long|Permission denied|No such file or directory|command not found"
+    r"|状态文件或执行失败|未获得合法 structured_output|OpenCode 未返回合法 JSON 对象"
+    r"|provider\.auth|sign-in expired|authentication failed|unauthorized|quota exceeded"
+    r"|rate limit(?:ed)?|too many requests|HTTP (?:401|403|429|5[0-9]{2})\b|timed out",
+    re.IGNORECASE | re.ASCII,
+)
+
+
+def _review_failure_reason(error):
+    stdout = error.stdout or ""
+    if isinstance(stdout, bytes):
+        stdout = stdout.decode("utf-8", "replace")
+    try:
+        envelope = json.loads(stdout.rstrip().rsplit("\n", 1)[-1])
+    except (ValueError, RecursionError):
+        envelope = None
+    if not isinstance(envelope, dict):
+        envelope = {}
+    status = envelope.get("status")
+    if not isinstance(status, str) or status not in _AGY_FAILURE_STATUSES:
+        status = ""
+    summary = status or f"exit {error.returncode}"
+    detail = envelope.get("error")
+    if isinstance(detail, dict):
+        detail = detail.get("message")
+    for text in (detail, error.stderr):
+        if isinstance(text, bytes):
+            text = text.decode("utf-8", "replace")
+        if isinstance(text, str) and (match := _AGY_DIAGNOSTIC.search(text)):
+            summary = f"{status} ({match[0]})" if status else match[0]
+            break
+    return f"CalledProcessError: {summary}"[:180]
+
+
 def _review(engine, home, evidence):
     try:
         prompt = _prompt(evidence, engine == "gemini-agy")
@@ -764,6 +818,8 @@ def _review(engine, home, evidence):
         if not isinstance(result, dict) or result.get("verdict") not in VERDICTS:
             raise ValueError("invalid verdict")
         return {"engine": engine, "verdict": result["verdict"], "reason": str(result.get("reason", ""))}
+    except subprocess.CalledProcessError as error:
+        return {"engine": engine, "verdict": "unavailable", "reason": _review_failure_reason(error)}
     except (ValueError, OSError, subprocess.SubprocessError, LookupError, TypeError, AttributeError) as error:
         # Provider errors can include headers, credentials and raw prompts.
         return {"engine": engine, "verdict": "unavailable", "reason": type(error).__name__}

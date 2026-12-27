@@ -28,8 +28,24 @@ def load_script(relative):
     return module
 
 
+def _guard_paths(home):
+    return {
+        "AGY_TASK_STATE": str(home / ".local/state/agy-task"),
+        "CODEX_TASK_STATE": str(home / ".local/state/codex-task"),
+    }
+
+
+def _isolate_guards(home, monkeypatch):
+    for key in tuple(os.environ):
+        if key.startswith(("AGY_", "CODEX_TASK_")):
+            monkeypatch.delenv(key)
+    for key, value in _guard_paths(home).items():
+        monkeypatch.setenv(key, value)
+
+
 @pytest.fixture(autouse=True)
 def isolated_home(tmp_path, monkeypatch):
+    _isolate_guards(tmp_path, monkeypatch)
     for key in ("HOME", "AGENTS", "XIAOR_HOME"):
         monkeypatch.setenv(key, str(tmp_path))
     monkeypatch.setenv("XIAOR_CONFIG", str(tmp_path / "xiaor.yaml"))
@@ -328,6 +344,27 @@ def test_world_state_hosts_are_opt_in(tmp_path, monkeypatch):
     assert state["nas"]["error"] and state["dell_4080"]["error"]
 
 
+def test_world_state_refresh_survives_one_failed_probe_and_bad_cache(tmp_path, monkeypatch):
+    world = load_script("control-plane/world-state")
+    (tmp_path / "board").mkdir()
+    Path(world.JSON_OUT).write_text("[]")
+    for key in ("gpu", "hpc", "infra", "workers", "research"):
+        monkeypatch.setattr(world, "probe_" + key, dict)
+
+    def offline():
+        raise RuntimeError("probe offline")
+
+    monkeypatch.setattr(world, "probe_gpu", offline)
+    models = {"codex_sub": {"can_launch": False, "max_5h": 9}}
+    monkeypatch.setattr(world, "probe_models", lambda: models)
+    state = world.load_or_refresh()
+    assert state["gpu"] == {"error": "probe offline"}
+    assert state["models"] == models
+    assert json.loads(Path(world.JSON_OUT).read_bytes()) == state
+    monkeypatch.setattr(world, "refresh", offline)
+    assert world.load_or_refresh() == state
+
+
 def test_world_state_reports_probe_errors(monkeypatch):
     world = load_script("control-plane/world-state")
     monkeypatch.setitem(sys.modules, "router_core", SimpleNamespace(systems=list))
@@ -361,7 +398,7 @@ def test_overseer_ignore_note(tmp_path, monkeypatch):
 def test_gemini_cooldown_preserves_deadline_and_error_boundary(tmp_path):
     agy = load_script("control-plane/agy-task")
     ctl = load_script("control-plane/agentctl")
-    Path(agy.STATE).mkdir(parents=True)
+    Path(agy.STATE).mkdir(mode=0o700, parents=True)
     first = agy.set_cooldown("long", "Resets in 3h")
     assert ctl._agy_set_cooldown("short", "")["until"] == first["until"]
     assert agy.set_cooldown("short", "Resets in 5m")["until"] == first["until"]
@@ -370,6 +407,41 @@ def test_gemini_cooldown_preserves_deadline_and_error_boundary(tmp_path):
     for delta in (-5, -4, -3, 1):
         agy.append_usage({"ts": cutoff + delta, "status": "error"})
     assert agy.recent_batch_errors(cutoff) == ctl._agy_recent_consec_errors() == 1
+
+
+@pytest.mark.parametrize("fault", ["locked", "unsafe"])
+def test_agentctl_cooldown_write_failure_preserves_result_and_usage(tmp_path, worker, monkeypatch, fault):
+    import fcntl
+
+    (worker / "tree").mkdir()
+    state = Path(os.environ["AGY_TASK_STATE"])
+    state.mkdir(mode=0o700, parents=True)
+    lock = state / "cooldown.json.lock"
+    binary = tmp_path / "opt/bin/agy"
+    binary.parent.mkdir(parents=True)
+    binary.write_text(
+        "#!/usr/bin/env python3\nimport os, sys\nfrom pathlib import Path\n"
+        "if os.environ['FAULT'] == 'unsafe':\n"
+        "    (Path(os.environ['AGY_TASK_STATE']) / 'cooldown.json.lock').chmod(0o664)\n"
+        "print('{\"event\":\"result\",\"result\":{\"status\":\"ERROR\",\"error\":{\"code\":429}}}')\n"
+        "sys.exit(9)\n"
+    )
+    binary.chmod(0o755)
+    monkeypatch.setenv("AGY_QUOTA_GUARD_DISABLE", "1")
+    monkeypatch.setenv("AGY_EXEC_TIMEOUT", "2")
+    monkeypatch.setenv("FAULT", fault)
+    lock.touch(mode=0o600)
+    with lock.open("a") as stream:
+        if fault == "locked":
+            fcntl.flock(stream, fcntl.LOCK_EX)
+        result = subprocess.run([sys.executable, PLANE / "agentctl", "send", worker.name, "--model", "gemini-test"],
+                                input="offline", text=True, capture_output=True, check=False, timeout=8)
+    assert result.returncode == 9, result.stderr
+    assert json.loads(result.stdout)["result"]["error"]["code"] == 429
+    assert "warning:" in result.stderr and str(state) not in result.stderr
+    assert not (state / "cooldown.json").exists()
+    assert json.loads((state / "usage.jsonl").read_text())["status"] == "cooldown"
+    assert json.loads((state / "inflight.json").read_text()) == {}
 
 
 def test_resume_reservation_and_cancel(tmp_path):
@@ -812,8 +884,190 @@ def test_agentctl_transient_unit_uses_resolved_cluster_environment(tmp_path, wor
     assert agentctl("start", worker.name)[0] == 0
     argv = capture.read_text().splitlines()
     assert {
-        f"--setenv=XIAOR_HOME={tmp_path}", f"--setenv=AGENTS={tmp_path}", f"--setenv=XIAOR_CONFIG={config}"
+        f"--setenv=XIAOR_HOME={tmp_path}", f"--setenv=AGENTS={tmp_path}", f"--setenv=XIAOR_CONFIG={config}",
+        f"--setenv=AGY_TASK_STATE={tmp_path}/.local/state/agy-task",
+        f"--setenv=AGY_TASK_TUNABLES_FILE={tmp_path}/router/tunables/agy-task.json",
     }.issubset(argv[:argv.index("_run")])
+
+
+def test_agentctl_unit_passes_only_valid_live_agy_overrides(tmp_path, worker, monkeypatch, capsys):
+    import io
+
+    monkeypatch.chdir(tmp_path)
+    state = tmp_path / "worker state"
+    settings = tmp_path / "settings" / "custom limits.json"
+    settings.parent.mkdir(mode=0o700)
+    settings.write_text(json.dumps({"version": 1, "agy_task": {"max_day": 20, "max_5h": 15}}))
+    settings.chmod(0o600)
+    valid = {
+        "AGY_WEEKLY_MIN_FRAC": "0.15", "AGY_LOCK_ENABLED": "1",
+        "AGY_EXEC_TIMEOUT": "48", "AGY_TOOL_STALL_SEC": "9",
+        "AGY_TASK_MAX_DAY_INTERACTIVE": "180", "AGY_TASK_MAX_5H_INTERACTIVE": "0",
+        "AGY_TASK_MAX_DAY_SELFTASK": "80", "AGY_TASK_MAX_5H_SELFTASK": "50",
+        "AGY_TASK_MAX_5H_XIAOR_BG": "51", "AGY_TASK_MAX_DAY_XIAOR_BG": "230", "AGY_BATCH_PACING_SEC": "7.5",
+    }
+    for key, value in {
+        "AGY_TASK_STATE": "~/worker state", "AGY_TASK_TUNABLES_FILE": "settings/custom limits.json",
+        **valid,
+        "AGY_TASK_MAX_DAY": "bad-input", "AGY_TASK_MAX_5H": "21",  # exceeds JSON max_day
+        "AGY_ALLOW_TEST_PACING": "1", "AGY_QUOTA_GUARD_DISABLE": "1",
+        "AGY_PRIVATE": "sensitive-value", "CODEX_TASK_MAX_5H": "44",
+    }.items():
+        monkeypatch.setenv(key, value)
+    ctl = load_script("control-plane/agentctl")
+    calls = []
+
+    def launch(cmd, **kwargs):
+        assert cmd[0] == "systemd-run"
+        calls.append(cmd)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(ctl.subprocess, "run", launch)
+    monkeypatch.setattr(sys, "stdin", io.StringIO("offline"))
+    assert ctl.cmd_start([worker.name, "--model", "gemini-test"]) == 0
+    sent = dict(arg.removeprefix("--setenv=").split("=", 1) for arg in calls[0] if arg.startswith("--setenv="))
+    assert {k: v for k, v in sent.items() if k.startswith(("AGY_", "CODEX_TASK_"))} == {
+        "AGY_TASK_STATE": str(state), "AGY_TASK_TUNABLES_FILE": str(settings), **valid,
+    }
+    assert all("sensitive-value" not in arg and "bad-input" not in arg for arg in calls[0])
+    warning = capsys.readouterr().err
+    assert "AGY_TASK_MAX_DAY" in warning and "bad-input" not in warning
+    # A unit with a fresh environment and a different cwd still sees the
+    # same regular file, state directory and effective limits.
+    with monkeypatch.context() as unit:
+        _isolate_guards(tmp_path, unit)
+        unit.chdir(worker)
+        for key, value in sent.items():
+            unit.setenv(key, value)
+        background = load_script("control-plane/agentctl")
+        assert background.AGY_STATE == str(state)
+        assert background._agy_lock_enabled() and background.guard.WEEKLY_MIN_FRAC == 0.15
+        assert (background.AGY_EXEC_TIMEOUT, background.AGY_TOOL_STALL_SEC) == (48, 9)
+        cfg = background.guard.load_agy_config()
+        assert cfg["max_5h"] == 15 and cfg["max_day"] == 20
+        assert cfg["interactive_max_5h"] == 0 and cfg["batch_pacing_sec"] == 7.5
+    monkeypatch.setenv("AGY_BATCH_PACING_SEC", "0")
+    assert "AGY_BATCH_PACING_SEC" not in ctl._agy_unit_env()
+
+
+@pytest.mark.parametrize(("fraction", "lock", "valid"), [
+    ("0.25", "true", {"AGY_WEEKLY_MIN_FRAC": "0.25", "AGY_LOCK_ENABLED": "1"}),
+    ("0", "0", {"AGY_WEEKLY_MIN_FRAC": "0.0", "AGY_LOCK_ENABLED": "0"}),
+    ("1", "yes", {"AGY_WEEKLY_MIN_FRAC": "1.0", "AGY_LOCK_ENABLED": "1"}),
+    ("nan", "invalid", {}),
+    ("-0.1", "private-value", {}),
+    ("1.01", "2", {}),
+    ("private-value", "no", {"AGY_LOCK_ENABLED": "0"}),
+])
+def test_agentctl_fallback_and_systemd_share_guard_env(tmp_path, worker, monkeypatch, capsys, fraction, lock, valid):
+    import io
+
+    state, limits = tmp_path / "guard", tmp_path / "settings/limits.json"
+    for key, value in {
+        "AGY_WEEKLY_MIN_FRAC": fraction, "AGY_LOCK_ENABLED": lock,
+        "AGY_EXEC_TIMEOUT": "private-value", "AGY_TOOL_STALL_SEC": "-1",
+        "AGY_TASK_STATE": "~/guard", "AGY_TASK_TUNABLES_FILE": "~/settings/limits.json",
+        "AGY_TASK_MAX_5H": "0", "AGY_TASK_MAX_DAY": "private-value",
+        "AGY_BATCH_PACING_SEC": "0", "AGY_ALLOW_TEST_PACING": "1",
+        "AGY_QUOTA_GUARD_DISABLE": "1", "AGY_PRIVATE": "private-value",
+        "CODEX_TASK_ALLOW_TEST_PACING": "1", "CODEX_TASK_SKIP_AUTH_CHECK": "1",
+        "CODEX_TASK_MAX_5H": "22", "OTHER_ENV": "keep",
+    }.items():
+        monkeypatch.setenv(key, value)
+    ctl = load_script("control-plane/agentctl")
+    launches = {}
+
+    def reject_systemd(argv, **kwargs):
+        assert argv[0] == "systemd-run"
+        launches["unit"] = dict(s.removeprefix("--setenv=").split("=", 1) for s in argv if s.startswith("--setenv="))
+        unset = next(s for s in argv if s.startswith("--property=UnsetEnvironment=")).split("=", 2)[2].split()
+        assert {"AGY_QUOTA_GUARD_DISABLE", "AGY_ALLOW_TEST_PACING", "CODEX_TASK_ALLOW_TEST_PACING",
+                "CODEX_TASK_SKIP_AUTH_CHECK", "AGY_TASK_MAX_DAY", "AGY_BATCH_PACING_SEC",
+                "AGY_EXEC_TIMEOUT", "AGY_TOOL_STALL_SEC"}.issubset(unset)
+        assert launches["unit"].keys().isdisjoint(unset)
+        launches["launcher"] = kwargs["env"]
+        return SimpleNamespace(returncode=1)
+
+    def fallback(argv, **kwargs):
+        assert "_run" in argv
+        launches["popen"] = kwargs["env"]
+        return SimpleNamespace(pid=123)
+
+    monkeypatch.setattr(ctl.subprocess, "run", reject_systemd)
+    monkeypatch.setattr(ctl.subprocess, "Popen", fallback)
+    monkeypatch.setattr(sys, "stdin", io.StringIO("offline"))
+    assert ctl.cmd_start([worker.name, "--model", "gemini-test"]) == 0
+    assert set(launches) == {"unit", "launcher", "popen"}
+    for env in launches.values():
+        assert {k: v for k, v in env.items() if k.startswith(("AGY_", "CODEX_TASK_"))} == {
+            "AGY_TASK_STATE": str(state), "AGY_TASK_TUNABLES_FILE": str(limits), "AGY_TASK_MAX_5H": "0", **valid,
+        }
+    assert launches["popen"]["OTHER_ENV"] == "keep"
+    assert os.environ["AGY_QUOTA_GUARD_DISABLE"] == os.environ["CODEX_TASK_ALLOW_TEST_PACING"] == "1"
+    assert "private-value" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("unit", [True, False])
+@pytest.mark.parametrize(("timeout", "stall"), [("31", "7"), ("0", "0")])
+def test_agentctl_background_worker_receives_timeouts(tmp_path, worker, monkeypatch, unit, timeout, stall):
+    (worker / "tree").mkdir()
+    tools = tmp_path / "opt/bin"
+    tools.mkdir(parents=True)
+    (tools / "python3").symlink_to(sys.executable)
+    # Replay just --setenv in a clean service environment, or force the
+    # local Popen branch. Both paths run the actual agentctl _run entry.
+    systemd = tools / "systemd-run"
+    systemd.write_text(
+        "#!/usr/bin/env python3\nimport os, sys\n"
+        "if os.environ['USE_UNIT'] != '1': sys.exit(1)\n"
+        "env = {k: os.environ[k] for k in ('HOME', 'PATH')}\n"
+        "env.update(a[9:].split('=', 1) for a in sys.argv if a.startswith('--setenv='))\n"
+        "cmd = sys.argv[sys.argv.index('_run') - 3:]\n"
+        "os.execve(cmd[0], cmd, env)\n"
+    )
+    systemd.chmod(0o755)
+    binary = tools / "agy"
+    binary.write_text(
+        "#!/usr/bin/env python3\nimport json, os, sys\nfrom pathlib import Path\n"
+        "values = [os.getenv(k) for k in ('AGY_EXEC_TIMEOUT', 'AGY_TOOL_STALL_SEC', "
+        "'AGY_ALLOW_TEST_PACING', 'AGY_QUOTA_GUARD_DISABLE')]\n"
+        "(Path.home()/'received').write_text(json.dumps(values))\n"
+        "print('{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"done\"}}')\n"
+    )
+    binary.chmod(0o755)
+    state = Path(os.environ["AGY_TASK_STATE"])
+    state.mkdir(mode=0o700, parents=True)
+    quota = state / "quota.json"
+    quota.write_text(json.dumps({"checked_ts": time.time(), "gemini_weekly_fraction": .8}))
+    quota.chmod(0o600)
+    for key, value in {
+        "PATH": str(tools), "USE_UNIT": str(int(unit)), "AGY_EXEC_TIMEOUT": timeout, "AGY_TOOL_STALL_SEC": stall,
+        "AGY_ALLOW_TEST_PACING": "1", "AGY_QUOTA_GUARD_DISABLE": "1",
+    }.items():
+        monkeypatch.setenv(key, value)
+    code, result = agentctl("start", worker.name, "--model", "gemini-test")
+    assert code == 0
+    job = tmp_path / "jobs" / result["job"]
+    deadline = time.monotonic() + 5
+    while not (job / "exit").exists() and time.monotonic() < deadline:
+        time.sleep(.02)
+    assert (job / "unit").exists() is unit
+    assert (job / "exit").read_text() == "0", (job / "err.log").read_text()
+    assert json.loads((tmp_path / "received").read_bytes()) == [timeout, stall, None, None]
+
+
+def test_guard_environment_isolation_protects_host_state(tmp_path, monkeypatch):
+    host_state = tmp_path / "host"
+    for name in ("AGY_TASK_STATE", "AGY_TASK_TUNABLES_FILE", "AGY_TASK_MAX_DAY", "AGY_QUOTA_GUARD_DISABLE",
+                 "CODEX_TASK_STATE", "CODEX_TASK_TUNABLES_FILE", "CODEX_TASK_BIN"):
+        monkeypatch.setenv(name, str(host_state))
+    _isolate_guards(tmp_path, monkeypatch)
+    assert {k: v for k, v in os.environ.items() if k.startswith(("AGY_", "CODEX_TASK_"))} == _guard_paths(tmp_path)
+    result = subprocess.run([sys.executable, PLANE / "agy-task", "--status", "--cached-only"],
+                            check=True, capture_output=True, text=True, timeout=5)
+    assert json.loads(result.stdout)["tunables"]["state"] == "default"
+    assert (Path(os.environ["AGY_TASK_STATE"]) / ".admit.lock").is_file()
+    assert not host_state.exists()
 
 
 @pytest.mark.parametrize("configured", [False, True])
@@ -1166,7 +1420,7 @@ def test_agy_task_selftask_lane_isolated_from_batch_lock(tmp_path, monkeypatch, 
 
     agy = load_script("control-plane/agy-task")
     state = tmp_path / "agy-state"
-    state.mkdir()
+    state.mkdir(mode=0o700)
     monkeypatch.setattr(agy, "STATE", str(state))
     monkeypatch.setattr(agy, "LOCK_FILE", str(state / ".lock"))
     monkeypatch.setattr(agy, "LOCK_FILE_INTERACTIVE", str(state / ".lock-interactive"))
@@ -1183,12 +1437,14 @@ def test_agy_task_selftask_lane_isolated_from_batch_lock(tmp_path, monkeypatch, 
 
     # Hold batch .lock exclusively to simulate a legacy lock holder.
     with (state / ".lock").open("w") as batch_lk:
+        os.fchmod(batch_lk.fileno(), 0o600)
         fcntl.flock(batch_lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
         (tmp_path / "p.txt").write_text("hello", encoding="utf-8")
         (state / "cooldown.json").write_text(
             json.dumps({"until": time.time() + 60, "until_str": "2099-01-01 00:00:00", "reason": "test"}),
             encoding="utf-8",
         )
+        (state / "cooldown.json").chmod(0o600)
         # 0) Default lockless concurrent mode: batch must NOT block on .lock (proceeds straight to cooldown)
         monkeypatch.delenv("AGY_TASK_LOCK_ENABLED", raising=False)
         monkeypatch.setattr(
@@ -1249,6 +1505,7 @@ def test_agy_task_selftask_lane_isolated_from_batch_lock(tmp_path, monkeypatch, 
             + "\n",
             encoding="utf-8",
         )
+        (state / "usage.jsonl").chmod(0o600)
         monkeypatch.setattr(sys, "argv", ["agy-task", "--status"])
         assert agy.main() == 0
         st = json.loads(capsys.readouterr().out)
@@ -1275,6 +1532,7 @@ def test_agentctl_excludes_selftask_from_batch_quota(tmp_path, monkeypatch):
         + "\n",
         encoding="utf-8",
     )
+    usage.chmod(0o600)
     monkeypatch.setattr(ctl, "AGY_USAGE", str(usage))
     monkeypatch.setattr(ctl, "AGY_COOLDOWN", str(tmp_path / "cooldown.json"))
     assert ctl._agy_usage_counts() == (1, 1)
@@ -1801,7 +2059,7 @@ elif mode == "run_cmd_hang":
     )
     fake_agy.chmod(0o755)
     agy_task = PLANE / "agy-task"
-    base_env = {**os.environ, "HOME": str(home), "AGENTS": str(agents), "XIAOR_HOME": str(agents)}
+    base_env = {**os.environ, **_guard_paths(home), "HOME": str(home), "AGENTS": str(agents), "XIAOR_HOME": str(agents)}
 
     def _run_case(mode, touch_file, delay=0.35, use_force=False):
         sig = tmp_path / f"sig-{mode}"
@@ -2139,7 +2397,7 @@ elif mode == "quota_err":
     schema_file = tmp_path / "schema.json"
     schema_file.write_text('{"type":"object","properties":{"ok":{"type":"boolean"}}}', encoding="utf-8")
     agy_task = PLANE / "agy-task"
-    base_env = {**os.environ, "HOME": str(home), "AGENTS": str(agents), "XIAOR_HOME": str(agents)}
+    base_env = {**os.environ, **_guard_paths(home), "HOME": str(home), "AGENTS": str(agents), "XIAOR_HOME": str(agents)}
     base_env.pop("OPENCODE_DISABLE", None)
     base_env.pop("AGY_QUOTA_GUARD_DISABLE", None)
 

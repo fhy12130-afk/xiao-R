@@ -401,7 +401,14 @@ def _merge_map(merge_fn, rows, vetoes):
     from memory_index import redact
     payload = {
         "topics": [{k: redact(v) for k, v in sample.items()} for sample in samples.values()],
-        "instruction": "将表达完全同一习惯/偏好的同义 subject 归并到同一个简短规范 subject，返回 merges 数组 [{category, from_subject, to_subject}]；不确定的不要合并。",
+        "instruction": (
+            "在同一维度（category）内对照 observation 判断含义。表达相同核心分工、汇报习惯、巡检口径"
+            "或其他同一偏好的同义 subject 必须归并，即使一个是旧 SQLite 长句标题，另一个是新蒸馏短标题。"
+            "例如都要求后台开发只报最终结果时，将「开发协作与汇报方式」和「后台开发与改造任务不再汇报中间过程」"
+            "统一为「开发汇报方式」。仅在含义或约束条件确实不同时保留拆分。"
+            "返回 merges 数组 [{category, from_subject, to_subject}]，逐一列出需改名的原标题，"
+            "同组直接指向同一个简短规范 subject（2–12 字），不要链式改名。"
+        ),
     }
     try:
         res = merge_fn(payload)
@@ -499,8 +506,27 @@ def _short_subject(subject, text=""):
     short_subj = _line(subject)
     if len(short_subj) > 24 or (text and _key(short_subj) == _key(text)):
         m_colon = re.match(r"^([^：:；;，,。]{2,20})[：:；;，,。]", short_subj)
-        short_subj = m_colon.group(1).strip() if m_colon else short_subj[:18].rstrip("，,、：:；; ")
-    return short_subj
+        if m_colon:
+            short_subj = m_colon.group(1)
+        if not m_colon or (text and _key(short_subj) == _key(text)):
+            end = 18
+            for word in re.finditer(r"[A-Za-z0-9]+", short_subj):
+                if word.start() < end < word.end():
+                    end = word.end() if word.end() <= 24 else word.start()
+                    break
+            while end < min(24, len(short_subj)) and short_subj[end] in ")）":
+                end += 1
+            short_subj = short_subj[:end]
+    # Drop a partial parenthetical, including any complete pairs nested inside it.
+    opened = []
+    for pos, char in enumerate(short_subj):
+        if char in "(（":
+            opened.append(pos)
+        elif char in ")）" and opened:
+            opened.pop()
+    if opened:
+        short_subj = short_subj[:opened[0]]
+    return short_subj.rstrip("，,、：:；; ")
 
 
 def _apply_profile(home, directory, eligible, choices, day):
@@ -545,17 +571,16 @@ def _apply_profile(home, directory, eligible, choices, day):
         if item:
             item_key = _subject(item[1])
             if item_key == subject_key:
-                return True
-            short_key = entry["short_key"]
-            if short_key and short_key != subject_key and item_key == short_key:
-                if claim_subj == subject_key or _claim_key(claim_text) in entry["all_claims"]:
-                    return True
-                if short_key_counts[(section_name, short_key)] == 1:
-                    # Do not absorb a retracted self-subject sentence that only shared a truncated prefix.
-                    if not (claim_subj.startswith(short_key) and claim_subj != subject_key):
-                        return True
-            return False
-        return claim_subj == subject_key
+                # A longer subject can back up to this exact title at a word boundary.
+                return (short_key_counts[(section_name, item_key)] <= 1
+                        or _claim_key(claim_text) in entry["all_claims"])
+            if item_key != entry["short_key"]:
+                return False
+        elif entry["short_key"] or not _EVIDENCE.search(line_text):
+            return claim_subj == subject_key
+        # A shortened or omitted display label cannot establish the topic, even if
+        # unique in this batch. Require the full subject or a supported claim.
+        return claim_subj == subject_key or _claim_key(claim_text) in entry["all_claims"]
 
     kept, changes = [], []
     section = ""

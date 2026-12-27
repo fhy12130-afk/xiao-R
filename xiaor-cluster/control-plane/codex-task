@@ -9,9 +9,9 @@
 防封号与稳定性护栏（对标 agy-task）：
   1. 唯一登录源：复用 fhy-center 本机独立 ChatGPT OAuth 登录态 `~/.codex/auth.json`（不拷贝、不接受纯 API Key 伪装）。
   2. 防火墙强制代理：固定 127.0.0.1:7890（Clash 🤖AI网站 固定出口）+ Linux `codexnet` 组出站防火墙，无法确认隔离时拒绝启动（exit 75）。
-  3. 槽位并发控制 + 错峰启动锁 + 原子额度预占：默认最大并发 = 2（slot-0/slot-1），任意两次启动间隔 ≥ 60s（launch.lock），
+  3. 槽位并发控制 + 错峰启动锁 + 原子额度预占：默认最大并发 = 2（slot-0/slot-1），默认启动间隔 ≥ 60s（launch.lock），
      在状态锁内原子预占 inflight 额度，防止双槽并发越过 5h/24h 上限或同刻刷新 OAuth token。
-  4. 保守配额红线：默认 5h ≤ 12 次、24h ≤ 30 次；遇 429/401/403/挑战拦截或连续 3 错，原子记账并触发全局 cooldown.json，
+  4. 保守配额红线：默认 5h ≤ 40 次、24h ≤ 80 次；遇 429/401/403/挑战拦截或连续 3 错，原子记账并触发全局 cooldown.json，
      同时按 `evolve_client`/`release_mgr` 共享锁与格式写入 `evolve/alerts.jsonl`；冷却解除或过期后推进断路器游标防死循环。
   5. 强制 OS 沙箱（read-only / workspace-write），禁用 `--dangerously-bypass-approvals-and-sandbox`，
      全模式校验写路径与输出路径（防软链覆写、防排队期目录替换、Evolver 模式严格锁定至指定 worktree）。
@@ -21,13 +21,13 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-from datetime import datetime, timezone
 import errno
 import fcntl
 import grp
+import importlib.util
 import json
+import math
 import os
-from pathlib import Path
 import re
 import secrets
 import shlex
@@ -38,8 +38,16 @@ import subprocess
 import sys
 import tempfile
 import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+# Load only the control-plane copy, including under runpy and SourceFileLoader.
+_spec = importlib.util.spec_from_file_location("xiaor_tunables", Path(__file__).resolve().parent / "xiaor_tunables.py")
+_tunables = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_tunables)
 
 EX_TEMPFAIL = 75
+MAX_CONCURRENCY_HARD_CAP = 4
 SKIP_STATUSES = frozenset({"busy", "cooldown", "quota_cap", "not_logged_in", "config_error", "guard_error"})
 
 RATE_LIMIT_RE = re.compile(
@@ -69,34 +77,23 @@ def _redact(text: str) -> str:
     return SECRET_RE.sub("[redacted]", str(text or ""))
 
 
-def _env_int(name: str, default: int, lo: int = 0, hi: int = 100000) -> int:
+def _env_int(name: str, default: int, lo: int, hi: int, warnings: list[str]) -> int:
     try:
         val = int(os.environ.get(name, str(default)))
+        if lo <= val <= hi:
+            return val
     except ValueError:
-        val = default
-    return max(lo, min(hi, val))
-
-
-def _env_float(name: str, default: float, lo: float = 0.0, hi: float = 86400.0) -> float:
-    try:
-        val = float(os.environ.get(name, str(default)))
-    except ValueError:
-        val = default
-    return max(lo, min(hi, val))
+        pass
+    warnings.append(f"{name} 无效，已使用默认值")
+    return default
 
 
 def _xiaor_home() -> Path:
-    env = os.environ.get("XIAOR_HOME") or os.environ.get("AGENTS")
-    if env:
-        return Path(env).expanduser().resolve()
-    if Path("/data/agents/router/evolve").is_dir():
-        return Path("/data/agents")
-    return Path("~/.xiaor").expanduser().resolve()
+    return _tunables.resolve_xiaor_home()
 
 
 def _state_dir() -> Path:
-    raw = os.environ.get("CODEX_TASK_STATE") or "~/.local/state/codex-task"
-    return Path(raw).expanduser().resolve()
+    return _tunables.state_dir("codex-task")
 
 
 def _codex_home() -> Path:
@@ -119,17 +116,14 @@ def _find_codex_bin() -> str:
 
 
 def _cfg() -> dict:
+    cfg = _tunables.load_config("codex-task", state_dir=_state_dir())
+    warnings = cfg["tunables"]["warnings"]
     return {
-        "max_concurrency": _env_int("CODEX_TASK_MAX_CONCURRENCY", 2, lo=1, hi=4),
-        "pacing_sec": _env_float("CODEX_TASK_PACING_SEC", 60.0, lo=0.0, hi=3600.0),
-        "max_5h": _env_int("CODEX_TASK_MAX_5H", 12, lo=1, hi=200),
-        "max_day": _env_int("CODEX_TASK_MAX_DAY", 30, lo=1, hi=500),
-        "consec_fail_limit": _env_int("CODEX_TASK_CONSEC_FAIL", 3, lo=2, hi=20),
-        "rate_cooldown_sec": _env_int("CODEX_TASK_RATE_COOLDOWN_SEC", 1800, lo=300, hi=21600),
-        "auth_cooldown_sec": _env_int("CODEX_TASK_AUTH_COOLDOWN_SEC", 21600, lo=600, hi=86400),
-        "consec_cooldown_sec": _env_int("CODEX_TASK_CONSEC_COOLDOWN_SEC", 1800, lo=300, hi=21600),
-        "default_model": os.environ.get("CODEX_TASK_MODEL", "gpt-6.3-astra").strip() or "gpt-6.3-astra",
-        "default_effort": os.environ.get("CODEX_TASK_EFFORT", "high").strip() or "high",
+        **cfg,
+        "consec_fail_limit": _env_int("CODEX_TASK_CONSEC_FAIL", 3, 2, 20, warnings),
+        "rate_cooldown_sec": _env_int("CODEX_TASK_RATE_COOLDOWN_SEC", 1800, 300, 21600, warnings),
+        "auth_cooldown_sec": _env_int("CODEX_TASK_AUTH_COOLDOWN_SEC", 21600, 600, 86400, warnings),
+        "consec_cooldown_sec": _env_int("CODEX_TASK_CONSEC_COOLDOWN_SEC", 1800, 300, 21600, warnings),
         "proxy": os.environ.get("CODEX_TASK_PROXY", "http://127.0.0.1:7890").strip(),
         "no_proxy": os.environ.get(
             "CODEX_TASK_NO_PROXY_LIST",
@@ -141,6 +135,12 @@ def _cfg() -> dict:
         "allow_api_provider": os.environ.get("CODEX_TASK_ALLOW_API_PROVIDER", "") == "1",
         "provider_override": os.environ.get("CODEX_TASK_PROVIDER", "").strip(),
     }
+
+
+def _warn_tunables(cfg: dict) -> None:
+    meta = cfg["tunables"]
+    for warning in meta["warnings"]:
+        print(f"codex-task tunables {meta['state']}: {warning}", file=sys.stderr)
 
 
 def _atomic_bytes(path: Path, data: bytes) -> None:
@@ -167,7 +167,7 @@ def _atomic_json(path: Path, data: dict) -> None:
 
 @contextlib.contextmanager
 def _state_lock(state: Path):
-    state.mkdir(parents=True, exist_ok=True)
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
     lock_path = state / ".state.lock"
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
@@ -246,7 +246,7 @@ def _read_cooldown(state: Path, now: float | None = None) -> dict | None:
         return None
     return {
         **cd,
-        "remaining_sec": int(round(until - now)),
+        "remaining_sec": round(until - now),
         "until_iso": datetime.fromtimestamp(until, tz=timezone.utc).isoformat(timespec="seconds"),
     }
 
@@ -263,7 +263,7 @@ def _reconcile_expired_cooldown_unlocked(state: Path, now: float) -> dict | None
         return None
     return {
         **cd,
-        "remaining_sec": int(round(until - now)),
+        "remaining_sec": round(until - now),
         "until_iso": datetime.fromtimestamp(until, tz=timezone.utc).isoformat(timespec="seconds"),
     }
 
@@ -356,7 +356,7 @@ def _read_usage(state: Path, since_sec: float | None = None) -> list[dict]:
 
 
 def _append_usage_unlocked(state: Path, rec: dict) -> None:
-    state.mkdir(parents=True, exist_ok=True)
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
     path = state / "usage.jsonl"
     if path.is_symlink():
         raise ValueError("usage.jsonl cannot be a symlink")
@@ -484,50 +484,79 @@ def _check_egress_guard(cfg: dict) -> tuple[bool, bool, str]:
     return True, True, ""
 
 
-def _probe_active_slots(state: Path, max_concurrency: int) -> list[int]:
+def _slot_error(idx: int, exc: OSError) -> dict:
+    return {"slot": idx, "error": errno.errorcode.get(exc.errno, type(exc).__name__)}
+
+
+def _open_slot(path: Path, *, create: bool = False) -> int:
+    flags = os.O_RDWR | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    if create:
+        flags |= os.O_CREAT
+    fd = os.open(path, flags, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise OSError(errno.EINVAL, "invalid slot lock")
+    except OSError:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _probe_active_slots(state: Path) -> tuple[list[int], list[dict]]:
+    """An unobservable slot counts as occupied and blocks all launches until repaired."""
     active: list[int] = []
-    if not state.is_dir():
-        return active
-    for idx in range(max_concurrency):
-        path = state / f"slot-{idx}.lock"
-        if not path.exists() or path.is_symlink():
-            continue
-        fd = -1
+    errors: list[dict] = []
+    for idx in range(MAX_CONCURRENCY_HARD_CAP):
         try:
-            fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW)
+            try:
+                fd = _open_slot(state / f"slot-{idx}.lock")
+            except FileNotFoundError:
+                continue
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                fcntl.flock(fd, fcntl.LOCK_UN)
             except BlockingIOError:
                 active.append(idx)
+            finally:
+                os.close(fd)  # also releases a successful probe lock
+        except OSError as exc:
+            if idx not in active:
+                active.append(idx)
+            errors.append(_slot_error(idx, exc))
+    return active, errors
+
+
+def _acquire_slot(state: Path, active: list[int]) -> tuple[int, int] | None:
+    """Called only after a complete, successful probe under launch.lock."""
+    for idx in range(MAX_CONCURRENCY_HARD_CAP):
+        if idx in active:
+            continue
+        fd = _open_slot(state / f"slot-{idx}.lock", create=True)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            os.ftruncate(fd, 0)
+            os.write(fd, f"{os.getpid()} {int(time.time())}\n".encode("ascii"))
+            return fd, idx
+        except BlockingIOError:
+            os.close(fd)
+            # A concurrent legacy launcher got the lock. Re-probe before any retry.
+            return None
         except OSError:
-            pass
-        finally:
-            if fd >= 0:
-                os.close(fd)
-    return active
+            os.close(fd)
+            raise
+    return None
 
 
-def _acquire_slot(state: Path, cfg: dict, deadline: float) -> tuple[int | None, int | None, str, dict | None]:
-    state.mkdir(parents=True, exist_ok=True)
-    while True:
-        cd = _read_cooldown(state)
-        if cd:
-            return None, None, "cooldown", cd
-        for idx in range(cfg["max_concurrency"]):
-            path = state / f"slot-{idx}.lock"
-            fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                os.ftruncate(fd, 0)
-                os.lseek(fd, 0, os.SEEK_SET)
-                os.write(fd, f"{os.getpid()} {int(time.time())}\n".encode("ascii"))
-                return fd, idx, "", None
-            except BlockingIOError:
-                os.close(fd)
-        if time.monotonic() >= deadline:
-            return None, None, "busy", {"reason": f"并发槽位已满 ({cfg['max_concurrency']}/{cfg['max_concurrency']})"}
-        time.sleep(min(0.25, max(0.05, deadline - time.monotonic())))
+def _pacing_remaining(state: Path, cfg: dict) -> float:
+    path = state / ".last-launch-ts"
+    try:
+        if not path.is_symlink():
+            last_ts = float(path.read_text(encoding="utf-8").strip())
+            if math.isfinite(last_ts):
+                return max(0.0, last_ts + cfg["pacing_sec"] - time.time())
+    except (OSError, ValueError):
+        pass
+    return 0.0
 
 
 def _release_slot(fd: int | None) -> None:
@@ -552,46 +581,59 @@ def _launch_gate(
     lock_wait: float,
     timeout_sec: int,
 ):
-    """Hold launch.lock through pacing, atomic quota reservation, AND actual subprocess Popen."""
-    state.mkdir(parents=True, exist_ok=True)
+    """Serialize the final pacing check, slot and quota reservation, and Popen."""
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
     lock_path = state / "launch.lock"
     ts_path = state / ".last-launch-ts"
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    slot = None
     try:
         while True:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
             except BlockingIOError:
                 cd = _read_cooldown(state)
                 if cd:
-                    yield False, "cooldown", cd, None
+                    yield None, "cooldown", cd, None
                     return
                 if time.monotonic() >= deadline:
-                    yield False, "busy", {"reason": "等待错峰启动锁超时"}, None
+                    yield None, "busy", {"reason": "等待错峰启动锁超时"}, None
                     return
                 time.sleep(min(0.25, max(0.05, deadline - time.monotonic())))
+                continue
 
-        pacing = cfg["pacing_sec"]
-        if pacing > 0:
-            last_ts = 0.0
-            try:
-                if not ts_path.is_symlink():
-                    last_ts = float(ts_path.read_text(encoding="utf-8").strip())
-            except (OSError, ValueError):
-                last_ts = 0.0
-            while True:
-                cd = _read_cooldown(state)
-                if cd:
-                    yield False, "cooldown", cd, None
+            # Queueing never occupies a slot. Reload limits and model defaults
+            # after every wait, while admission is serialized.
+            cd = _read_cooldown(state)
+            if cd:
+                yield None, "cooldown", cd, None
+                return
+            latest = _cfg()
+            if latest["tunables"] != cfg["tunables"]:
+                _warn_tunables(latest)
+            cfg.update(latest)
+            active, errors = _probe_active_slots(state)
+            if errors:
+                yield None, "guard_error", {"reason": "无法确认并发槽位状态", "slot_probe_errors": errors}, None
+                return
+            rem = _pacing_remaining(state, cfg)
+            if rem <= 0 and len(active) < cfg["max_concurrency"]:
+                try:
+                    slot = _acquire_slot(state, active)
+                except OSError:
+                    yield None, "guard_error", {"reason": "无法安全获取并发槽位"}, None
                     return
-                rem = (last_ts + pacing) - time.time()
-                if rem <= 0:
+                if slot is not None:
                     break
-                if lock_wait <= 0 or (time.monotonic() + rem) > deadline + 0.5:
-                    yield False, "busy", {"reason": f"错峰间隔保护中（还需 {int(rem) + 1}s）"}, None
-                    return
-                time.sleep(min(0.5, rem))
+            left = deadline - time.monotonic()
+            if lock_wait <= 0 or left <= 0 or rem > left + 0.5:
+                reason = (f"错峰间隔保护中（还需 {math.ceil(rem)}s）" if rem > 0
+                          else f"并发槽位已满（当前上限 {cfg['max_concurrency']}）")
+                yield None, "busy", {"reason": reason}, None
+                return
+            # Older guards may already hold a slot while waiting for this lock.
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            time.sleep(min(0.25, left, rem if rem > 0 else 0.25))
 
         alert_to_send = None
         cd_trip = None
@@ -599,14 +641,14 @@ def _launch_gate(
             now = time.time()
             cd = _reconcile_expired_cooldown_unlocked(state, now)
             if cd:
-                yield False, "cooldown", cd, None
+                yield None, "cooldown", cd, None
                 return
             stats = _usage_stats_unlocked(state, cfg, now)
             if stats["last_5h"] >= cfg["max_5h"]:
-                yield False, "quota_cap", {"reason": f"5h 达本地保守上限 {stats['last_5h']}/{cfg['max_5h']}"}, None
+                yield None, "quota_cap", {"reason": f"5h 达本地保守上限 {stats['last_5h']}/{cfg['max_5h']}"}, None
                 return
             if stats["last_24h"] >= cfg["max_day"]:
-                yield False, "quota_cap", {"reason": f"24h 达本地保守上限 {stats['last_24h']}/{cfg['max_day']}"}, None
+                yield None, "quota_cap", {"reason": f"24h 达本地保守上限 {stats['last_24h']}/{cfg['max_day']}"}, None
                 return
             if stats["consec_fail"] >= cfg["consec_fail_limit"]:
                 cd_trip, is_new = _set_cooldown_unlocked(
@@ -633,14 +675,18 @@ def _launch_gate(
         if cd_trip is not None:
             if alert_to_send:
                 _append_evolve_alert("warning", "codex_guard", alert_to_send[0], alert_to_send[1])
-            yield False, "cooldown", cd_trip, None
+            yield None, "cooldown", cd_trip, None
             return
 
         def mark_launched() -> None:
             _atomic_bytes(ts_path, f"{time.time():.3f}\n".encode("ascii"))
 
-        yield True, "", None, mark_launched
+        # The caller keeps the slot through execution, past launch.lock.
+        acquired, slot = slot, None
+        yield acquired, "", None, mark_launched
     finally:
+        if slot is not None:
+            _release_slot(slot[0])
         try:
             fcntl.flock(fd, fcntl.LOCK_UN)
         except OSError:
@@ -700,17 +746,6 @@ def _is_under(path: Path, root: Path) -> bool:
         return False
 
 
-def _has_symlink_component(path: Path) -> bool:
-    cur = Path("/") if path.is_absolute() else Path(".")
-    for part in path.parts:
-        if part in ("/", ""):
-            continue
-        cur = cur / part
-        if cur.is_symlink():
-            return True
-    return False
-
-
 def _evolver_worktree_root() -> Path:
     xhome = _xiaor_home()
     core_repo = xhome / "router/core-repo"
@@ -724,29 +759,19 @@ def validate_write_path(
     *,
     allow_evolver_worktree: bool = False,
     expected_worktree: Path | None = None,
-    allow_existing_symlink: bool = False,
 ) -> str | None:
     """Return error message if target overlaps a protected/sensitive path or violates evolver boundary."""
-    expanded = target.expanduser()
-    if not allow_existing_symlink and expanded.is_symlink():
-        return f"拒绝写入符号链接目标: {expanded}"
-    resolved = expanded.resolve()
+    try:
+        resolved = _tunables.validate_output_path(target)
+    except ValueError as exc:
+        return str(exc)
     home = Path.home().resolve()
     xhome = _xiaor_home()
-
-    if allow_evolver_worktree:
-        wt_root = _evolver_worktree_root()
-        if not (_is_under(resolved, wt_root) and resolved != wt_root):
-            return f"--allow-evolver-worktree 仅允许写入 {wt_root}/<branch> 内: {resolved}"
-        if expected_worktree is not None and not _is_under(resolved, expected_worktree):
-            return f"--allow-evolver-worktree 禁止越出本次 worktree ({expected_worktree}): {resolved}"
-        return None
 
     if any(part.casefold() == "obsidian vault" for part in resolved.parts):
         return f"禁止对 Obsidian Vault 目录开启写入: {resolved}"
 
     protected = [
-        _state_dir(),
         _codex_home(),
         home / "Documents/Obsidian Vault",
         home / ".ssh",
@@ -763,12 +788,19 @@ def validate_write_path(
         xhome / "router/state",
         xhome / "router/longterm",
         xhome / "router/evolve",
-        xhome / "router/core-repo",
     ]
+    if not allow_evolver_worktree:
+        protected.append(xhome / "router/core-repo")
     for p in protected:
         pr = p.resolve() if p.exists() else p
         if resolved == pr or _is_under(resolved, pr) or _is_under(pr, resolved):
             return f"写目录触及受保护路径 ({pr}): {resolved}"
+    if allow_evolver_worktree:
+        wt_root = _evolver_worktree_root()
+        if not (_is_under(resolved, wt_root) and resolved != wt_root):
+            return f"--allow-evolver-worktree 仅允许写入 {wt_root}/<branch> 内: {resolved}"
+        if expected_worktree is not None and not _is_under(resolved, expected_worktree):
+            return f"--allow-evolver-worktree 禁止越出本次 worktree ({expected_worktree}): {resolved}"
     return None
 
 
@@ -987,10 +1019,10 @@ def _wait_subprocess(proc: subprocess.Popen, prompt: str, timeout_sec: int, t0: 
 
 
 def _safe_copy_raw_log(events_path: Path, dest: Path) -> None:
-    if dest.is_symlink():
-        raise ValueError(f"拒绝写入软链 raw_log: {dest}")
-    data = events_path.read_bytes()
-    _atomic_bytes(dest, data)
+    bad = validate_write_path(dest)
+    if bad:
+        raise ValueError(bad)
+    _tunables.write_output(dest, events_path.read_bytes())
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -1003,17 +1035,26 @@ def cmd_status(args: argparse.Namespace) -> int:
         now = time.time()
         cd = _reconcile_expired_cooldown_unlocked(state, now)
         stats = _usage_stats_unlocked(state, cfg, now)
-    active = _probe_active_slots(state, cfg["max_concurrency"])
-    last_launch = None
-    try:
-        ts_path = state / ".last-launch-ts"
-        if not ts_path.is_symlink():
-            last_launch = float(ts_path.read_text(encoding="utf-8").strip())
-    except (OSError, ValueError):
-        pass
-    pacing_rem = max(0, int(round((last_launch + cfg["pacing_sec"]) - time.time()))) if last_launch else 0
+    active, slot_probe_errors = _probe_active_slots(state)
+    draining = any(idx >= cfg["max_concurrency"] for idx in active)
+    pacing_rem = math.ceil(_pacing_remaining(state, cfg))
+    blocked_by = [reason for reason, blocked in (
+        ("auth", not auth["ready"]),
+        ("egress_guard", not egress_ok),
+        ("cooldown", cd is not None),
+        ("slot_probe_error", bool(slot_probe_errors)),
+        ("concurrency", len(active) >= cfg["max_concurrency"]),
+        ("pacing", pacing_rem > 0),
+        ("max_5h", stats["last_5h"] >= cfg["max_5h"]),
+        ("max_day", stats["last_24h"] >= cfg["max_day"]),
+        ("consec_fail", stats["consec_fail"] >= cfg["consec_fail_limit"]),
+    ) if blocked]
     payload = {
-        "ok": auth["ready"] and egress_ok and cd is None,
+        "ok": auth["ready"] and egress_ok and cd is None and not slot_probe_errors,
+        "slot_probe_errors": slot_probe_errors,
+        "can_launch": not blocked_by,
+        "blocked_by": blocked_by,
+        "tunables": {**cfg["tunables"], "draining": draining},
         "codex_bin": _find_codex_bin(),
         "default_model": cfg["default_model"],
         "default_effort": cfg["default_effort"],
@@ -1023,6 +1064,7 @@ def cmd_status(args: argparse.Namespace) -> int:
             "active": len(active),
             "max": cfg["max_concurrency"],
             "active_slots": active,
+            "draining": draining,
         },
         "pacing_sec": cfg["pacing_sec"],
         "pacing_remaining_sec": pacing_rem,
@@ -1053,6 +1095,19 @@ def cmd_execute(mode: str, args: argparse.Namespace) -> int:
     state = _state_dir()
     codex_home = _codex_home()
     cfg = _cfg()
+    _warn_tunables(cfg)
+    try:
+        explicit = {}
+        for option in ("model", "effort"):
+            values = getattr(args, option)
+            if values is not None:
+                if len(values) != 1:
+                    raise ValueError(f"--{option} 不能重复指定")
+                explicit["default_" + option] = values[0]
+        _tunables.validate_fields("codex-task", explicit)
+    except ValueError as exc:
+        print(json.dumps({"ok": False, "status": "invalid_args", "error": str(exc)}, ensure_ascii=False))
+        return 2
     raw_cwd = Path(args.cwd).expanduser()
     if raw_cwd.is_symlink():
         print(json.dumps({"ok": False, "status": "forbidden_path", "error": f"工作目录不能是符号链接: {raw_cwd}"}, ensure_ascii=False))
@@ -1130,22 +1185,16 @@ def cmd_execute(mode: str, args: argparse.Namespace) -> int:
         return EX_TEMPFAIL
 
     queue_deadline = time.monotonic() + max(0.0, args.lock_wait)
-    slot_fd, slot_idx, slot_err, slot_detail = _acquire_slot(state, cfg, queue_deadline)
-    if slot_fd is None:
-        detail = slot_detail or {"reason": slot_err}
-        print(json.dumps({"ok": False, "status": slot_err, "error": detail.get("reason", slot_err), "detail": detail}, ensure_ascii=False))
-        return EX_TEMPFAIL
-
-    model = (args.model or cfg["default_model"]).strip()
-    effort = (args.effort or cfg["default_effort"]).strip()
+    slot_fd = None
     name = re.sub(r"[^A-Za-z0-9._-]+", "-", (args.name or mode)).strip("-")[:48] or mode
     sandbox = "workspace-write" if mode == "write" else "read-only"
-    run_id = f"{datetime.now().strftime('%H%M%S')}-{name}-{secrets.token_hex(4)}"
+    started = datetime.now(timezone.utc).astimezone()
+    run_id = f"{started.strftime('%H%M%S')}-{name}-{secrets.token_hex(4)}"
     reserved = False
 
     try:
         # Prepare exclusive per-run output directory BEFORE launch.lock so launch pacing covers actual Popen.
-        day = datetime.now().strftime("%Y%m%d")
+        day = started.strftime("%Y%m%d")
         if out_dir_explicit is not None:
             if out_dir_explicit.exists() or out_dir_explicit.is_symlink():
                 print(json.dumps({"ok": False, "status": "forbidden_path", "error": f"--out-dir 必须是尚不存在的独占新目录: {out_dir_explicit}"}, ensure_ascii=False))
@@ -1166,37 +1215,16 @@ def cmd_execute(mode: str, args: argparse.Namespace) -> int:
         stderr_path = out_dir / "stderr.log"
         last_path = out_dir / "last.md"
 
-        codex_bin = _find_codex_bin()
-        inner_cmd = [
-            codex_bin, "exec",
-            "-m", model,
-            "-s", sandbox,
-            "-c", 'approval_policy="never"',
-            "-c", f'model_reasoning_effort="{effort}"',
-            "--skip-git-repo-check",
-            "--json",
-            "-o", str(last_path),
-        ]
-        if cfg["provider_override"]:
-            inner_cmd += ["-c", f'model_provider="{cfg["provider_override"]}"']
-        if mode != "write":
-            inner_cmd.append("--ephemeral")
-        if getattr(args, "schema", None):
-            inner_cmd += ["--output-schema", str(Path(args.schema).expanduser().resolve())]
-        for _, pinned_extra in pinned_add_dirs:
-            inner_cmd += ["--add-dir", str(pinned_extra[0])]
-        inner_cmd.append("-")
-
-        cmd = ["sg", "codexnet", "-c", "exec " + shlex.join(inner_cmd)] if use_sg else inner_cmd
-        env = _build_env(codex_home, cfg)
-
+        pinned_out = _pin_dir_identity(out_dir)
         proc = None
         t0 = 0.0
         with _launch_gate(state, cfg, run_id, queue_deadline, args.lock_wait, args.timeout) as (
-            ok_launch, gate_status, gate_info, mark_launched
+            slot, gate_status, gate_info, mark_launched
         ):
-            if not ok_launch:
-                shutil.rmtree(out_dir, ignore_errors=True)
+            if slot is None:
+                if _verify_dir_identity(out_dir, pinned_out):
+                    with contextlib.suppress(OSError):
+                        out_dir.rmdir()
                 print(json.dumps({
                     "ok": False,
                     "status": gate_status,
@@ -1204,17 +1232,46 @@ def cmd_execute(mode: str, args: argparse.Namespace) -> int:
                     "detail": gate_info,
                 }, ensure_ascii=False))
                 return EX_TEMPFAIL
+            slot_fd, slot_idx = slot
             reserved = True
 
-            # Re-verify directory identities right before Popen to prevent TOCTOU symlink swaps.
-            if not _verify_dir_identity(raw_cwd, pinned_cwd) or any(
-                not _verify_dir_identity(r, p) for r, p in pinned_add_dirs
+            # Recheck the pinned directories and all explicit outputs after the queue.
+            if (
+                not _verify_dir_identity(raw_cwd, pinned_cwd)
+                or any(not _verify_dir_identity(r, p) for r, p in pinned_add_dirs)
+                or not _verify_dir_identity(out_dir, pinned_out)
+                or (out_dir_explicit is not None and validate_write_path(out_dir_explicit))
+                or (raw_log_path is not None and validate_write_path(raw_log_path))
+                or any(path.exists() or path.is_symlink() for path in (events_path, stderr_path, last_path))
             ):
-                _release_inflight_and_record(state, cfg, run_id, None)
-                reserved = False
-                shutil.rmtree(out_dir, ignore_errors=True)
-                print(json.dumps({"ok": False, "status": "forbidden_path", "error": "排队期间工作目录或附加写目录发生变化"}, ensure_ascii=False))
+                print(json.dumps({"ok": False, "status": "forbidden_path", "error": "排队期间工作目录、附加写目录或输出位置发生变化"}, ensure_ascii=False))
                 return 2
+
+            model = explicit.get("default_model", cfg["default_model"])
+            effort = explicit.get("default_effort", cfg["default_effort"])
+            codex_bin = _find_codex_bin()
+            inner_cmd = [
+                codex_bin, "exec",
+                "-m", model,
+                "-s", sandbox,
+                "-c", 'approval_policy="never"',
+                "-c", f'model_reasoning_effort="{effort}"',
+                "--skip-git-repo-check",
+                "--json",
+                "-o", str(last_path),
+            ]
+            if cfg["provider_override"]:
+                inner_cmd += ["-c", f'model_provider="{cfg["provider_override"]}"']
+            if mode != "write":
+                inner_cmd.append("--ephemeral")
+            if getattr(args, "schema", None):
+                inner_cmd += ["--output-schema", str(Path(args.schema).expanduser().resolve())]
+            for _, pinned_extra in pinned_add_dirs:
+                inner_cmd += ["--add-dir", str(pinned_extra[0])]
+            inner_cmd.append("-")
+
+            cmd = ["sg", "codexnet", "-c", "exec " + shlex.join(inner_cmd)] if use_sg else inner_cmd
+            env = _build_env(codex_home, cfg)
 
             with _open_excl_wb(events_path) as f_out, _open_excl_wb(stderr_path) as f_err:
                 t0 = time.monotonic()
@@ -1247,7 +1304,7 @@ def cmd_execute(mode: str, args: argparse.Namespace) -> int:
             try:
                 _safe_copy_raw_log(events_path, raw_log_path)
             except (OSError, ValueError):
-                pass
+                print("codex-task: 无法安全写入 --raw-log，已跳过", file=sys.stderr)
 
         if rc == 0:
             rec = {
@@ -1342,8 +1399,8 @@ def build_parser() -> argparse.ArgumentParser:
     def add_exec_flags(sp: argparse.ArgumentParser, *, writable: bool, default_timeout: int, default_json: bool) -> None:
         sp.add_argument("-C", "--cwd", default=".", help="工作目录")
         sp.add_argument("--name", default="", help="任务标签（用于审计与日志命名）")
-        sp.add_argument("--model", default="", help="覆盖默认模型（默认 gpt-6.3-astra）")
-        sp.add_argument("--effort", default="", help="推理强度（默认 high）")
+        sp.add_argument("--model", action="append", help="覆盖生效配置中的模型")
+        sp.add_argument("--effort", action="append", help="覆盖生效配置中的推理强度")
         sp.add_argument("--prompt", default=None, help="任务提示词（'-' 表示从 stdin 读取）")
         sp.add_argument("--brief", default=None, help="从文件读取任务书")
         sp.add_argument("--schema", default=None, help="JSON Schema 文件路径（强制结构化输出）")
@@ -1378,7 +1435,12 @@ def main(argv: list[str] | None = None) -> int:
         raw = ["status"]
     parser = build_parser()
     args = parser.parse_args(raw)
-    return int(args.func(args))
+    try:
+        return int(args.func(args))
+    except _tunables.ConfigSyncError as exc:
+        print(json.dumps({"ok": False, "status": "guard_error", "can_launch": False,
+                          "blocked_by": ["tunables"], "error": str(exc)}))
+        return EX_TEMPFAIL
 
 
 if __name__ == "__main__":

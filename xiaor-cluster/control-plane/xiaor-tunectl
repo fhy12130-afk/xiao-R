@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""Inspect and edit only the approved Codex/AGY runtime parameters."""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+_spec = importlib.util.spec_from_file_location(
+    "xiaor_tunables", Path(__file__).resolve().parent / "xiaor_tunables.py"
+)
+tunables = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(tunables)
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        # argparse otherwise echoes arbitrary values, including rejected keys.
+        super().error("invalid command, option or missing value (see --help)")
+
+
+def build_parser():
+    parser = Parser(prog="xiaor-tunectl", description=__doc__, allow_abbrev=False)
+    commands = parser.add_subparsers(dest="command", required=True)
+    targets = tuple(tunables.DEFAULTS)
+    for command in ("show", "validate"):
+        commands.add_parser(command).add_argument(
+            "target", nargs="?", default="all", choices=(*targets, "all")
+        )
+    setters = commands.add_parser("set").add_subparsers(dest="target", required=True)
+    for target in targets:
+        setter = setters.add_parser(target, allow_abbrev=False)
+        for key in tunables.DEFAULTS[target]:
+            setter.add_argument("--" + key.replace("_", "-"), action="append", metavar="VALUE")
+        setter.add_argument("--reason", default="")
+    reset = commands.add_parser("reset", allow_abbrev=False)
+    reset.add_argument("target", choices=targets)
+    reset.add_argument("--reason", default="")
+    return parser
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    if args.command in ("set", "reset"):
+        try:
+            changes = {}
+            for name in tunables.DEFAULTS[args.target]:
+                values = getattr(args, name, None)
+                if values is not None:
+                    if len(values) != 1:
+                        raise tunables.ConfigError(f"{name}: duplicate option")
+                    changes[name] = tunables.parse_argument(args.target, name, values[0])
+            tunables.update_config(args.target, changes, reason=args.reason, reset=args.command == "reset")
+        except (OSError, ValueError, RuntimeError) as exc:
+            status = exc.status if isinstance(exc, tunables.TransactionError) else "not_committed"
+            error = str(exc) if isinstance(exc, tunables.ConfigError) else "unsafe path or I/O error"
+            print(json.dumps({"target": args.target, "transaction": status, "error": error}), file=sys.stderr)
+            return 1
+    result = {}
+    invalid = False
+    unavailable = False
+    for target in tunables.DEFAULTS if args.target == "all" else [args.target]:
+        try:
+            cfg = tunables.load_config(target)
+            meta = cfg.pop("tunables")
+        except tunables.ConfigSyncError as exc:
+            unavailable = True
+            cfg = None
+            meta = {"version": 1, "state": "rejected", "path": str(tunables.config_path(target)),
+                    "revision": None, "sources": {}, "warnings": [str(exc)]}
+        result[target] = {**meta, "effective": cfg}
+        if args.command in ("set", "reset"):
+            result[target]["transaction"] = "committed"
+        invalid |= meta["state"] in ("degraded", "rejected")
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return int(unavailable or (args.command == "validate" and invalid))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

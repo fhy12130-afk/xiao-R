@@ -25,6 +25,8 @@ SCHEMA_VERSION = "2"
 MAX_CHARS = 600
 HALF_LIFE_DAYS = 60.0
 REFRESH_MAX_AGE = 120
+BM25_LIMIT = 300
+QUOTA_SOURCES = ("chat", "workspace")
 DEFAULT_CONFIG = {
     "vec_weight": 0.8,           # semantic share; median-normalized fusion preserves exact BM25 hits
     "half_life_days": 60.0,
@@ -35,9 +37,9 @@ DEFAULT_CONFIG = {
 }
 NO_DECAY = {"memory", "profile", "facts", "rules", "topic"}
 SOURCE_WEIGHT = {
-    "memory": 1.15, "rules": 1.1, "facts": 1.1, "profile": 1.05, "topic": 1.0, "daily": 1.0,
-    "episode": 1.02,
-    "chat": 0.95, "shared": 0.95, "workspace": 0.9, "digest": 0.85, "dream": 0.6, "archive": 0.6,
+    "memory": 1.35, "rules": 1.25, "facts": 1.20, "profile": 1.15, "episode": 1.08,
+    "daily": 1.05, "topic": 1.05, "shared": 0.92, "chat": 0.78, "workspace": 0.70,
+    "digest": 0.80, "dream": 0.60, "archive": 0.60,
 }
 # Session titles that are notification plumbing, not conversations worth remembering.
 SKIP_SESSION_TITLES = ("待办发送前核实", "待决通知整理", "历史通知整理", "debug")
@@ -658,9 +660,12 @@ _ROW_SQL = ("select c.id,c.path,c.source,c.title,c.date,c.start_line,c.end_line,
 
 def search(query: str, *, k: int = 6, scope: list[str] | str | None = None, since: str = "",
            origin: str = "", state: Path | None = None, refresh_first: bool = True,
-           log: bool = True, use_vectors: bool = True, conf: dict | None = None, **kw) -> list[dict]:
+           log: bool = True, use_vectors: bool = True, conf: dict | None = None,
+           exclude_sources: set[str] | tuple[str, ...] | None = None, min_score: float = 0.0,
+           **kw) -> list[dict]:
     """Hybrid search: BM25 (CJK bigrams) + local vectors, time decay, source weight, near-dup removal.
 
+    Source exclusions apply before normalization. The weighted score floor applies before quotas and logging.
     Returns [{id, path, source, title, lines, date, score, vec, text}].
     """
     state = state_dir(state, home=kw.get("home"), cfg=kw.get("cfg"))
@@ -677,10 +682,14 @@ def search(query: str, *, k: int = 6, scope: list[str] | str | None = None, sinc
     if not tokens and not vhits:
         return []
     scopes = [scope] if isinstance(scope, str) else list(scope or [])
+    first_limit = None if len(set(scopes)) == 1 else max(2, k // 2)
     filters, fparams = [], []
     if scopes:
-        filters.append("c.source in (%s)" % ",".join("?" * len(scopes)))
+        filters.append(f"c.source in ({','.join('?' * len(scopes))})")
         fparams += scopes
+    if exclude_sources:
+        filters.append(f"c.source not in ({','.join('?' * len(exclude_sources))})")
+        fparams.extend(exclude_sources)
     if since:
         filters.append("(c.date='' or c.date>=?)")
         fparams.append(since[:10])
@@ -689,14 +698,28 @@ def search(query: str, *, k: int = 6, scope: list[str] | str | None = None, sinc
         rows = {}
         if tokens:
             fts = " OR ".join('"' + t.replace('"', '""') + '"' for t in tokens)
-            sql = _ROW_SQL.format(bm="bm25(chunks_fts)", src="chunks_fts join chunks c on c.id=chunks_fts.rowid",
-                                  cond="chunks_fts match ?" + extra) + " order by bm limit 300"
-            for r in conn.execute(sql, [fts, *fparams]):
-                rows[r["id"]] = r
+            fts_sql = _ROW_SQL.format(bm="bm25(chunks_fts)", src="chunks_fts join chunks c on c.id=chunks_fts.rowid",
+                                      cond="chunks_fts match ?" + extra)
+
+            def add_lexical_hits(limit, clause="", params=()):
+                for r in conn.execute(fts_sql + clause + " order by bm limit ?", [fts, *fparams, *params, limit]):
+                    rows[r["id"]] = r
+
+            add_lexical_hits(BM25_LIMIT)
+            if first_limit is not None and len(rows) == BM25_LIMIT:
+                # A saturated BM25 shortlist can hide whole sources before weighting or quotas run.
+                sources = [r["source"] for r in rows.values()]
+                if sum(src not in QUOTA_SOURCES for src in sources) < k:
+                    if not scopes or set(scopes).difference(QUOTA_SOURCES):
+                        placeholders = ",".join("?" * len(QUOTA_SOURCES))
+                        add_lexical_hits(min(2 * k, BM25_LIMIT), f" and c.source not in ({placeholders})", QUOTA_SOURCES)
+                    for source in QUOTA_SOURCES:
+                        if (not scopes or source in scopes) and sources.count(source) < first_limit:
+                            add_lexical_hits(min(2 * first_limit, BM25_LIMIT), " and c.source=?", (source,))
         missing = [i for i in vhits if i not in rows]
         if missing:
             sql = _ROW_SQL.format(bm="0.0", src="chunks c",
-                                  cond="c.id in (%s)" % ",".join("?" * len(missing)) + extra)
+                                  cond=f"c.id in ({','.join('?' * len(missing))})" + extra)
             for r in conn.execute(sql, [*missing, *fparams]):
                 rows[r["id"]] = r
         if not rows:
@@ -730,20 +753,31 @@ def search(query: str, *, k: int = 6, scope: list[str] | str | None = None, sinc
                 * SOURCE_WEIGHT.get(r["source"], 0.9)
             if r["source"] == "shared" and r["path"].endswith("/MEMORY.md"):
                 score *= 0.75  # the shared index is a pointer list; prefer the topic file itself
-            if score <= 0:
+            if score <= 0 or score < min_score:
                 continue
             scored.append((score, r, body, sim))
         scored.sort(key=lambda x: -x[0])
-        picked, per_path = [], {}
-        for score, r, body, sim in scored:
-            if per_path.get(r["path"], 0) >= 2:
-                continue
-            if any(len(body & b) / max(1, len(body | b)) > 0.8 for _, _, b, _ in picked):
-                continue
-            picked.append((score, r, body, sim))
-            per_path[r["path"]] = per_path.get(r["path"], 0) + 1
-            if len(picked) >= k:
-                break
+        picked, per_path, deferred = [], {}, []
+        per_source = dict.fromkeys(QUOTA_SOURCES, 0)
+        # Give other sources a chance, then backfill in score order with the same duplicate checks.
+        for candidates, limit in ((scored, first_limit), (deferred, None)):
+            for hit in candidates:
+                if len(picked) >= k:
+                    break
+                _, r, body, _ = hit
+                source = r["source"]
+                if limit is not None and per_source.get(source, 0) >= limit:
+                    deferred.append(hit)
+                    continue
+                if per_path.get(r["path"], 0) >= 2:
+                    continue
+                if any(len(body & b) / max(1, len(body | b)) > 0.8 for _, _, b, _ in picked):
+                    continue
+                picked.append(hit)
+                per_path[r["path"]] = per_path.get(r["path"], 0) + 1
+                if source in per_source:
+                    per_source[source] += 1
+        picked.sort(key=lambda x: -x[0])
         results = [{
             "id": r["id"], "path": r["path"], "source": r["source"], "title": r["title"] or "",
             "lines": f"{r['start_line']}-{r['end_line']}", "date": r["date"] or "",
@@ -792,8 +826,8 @@ def auto_recall(text: str, *, k: int = 4, max_chars: int = 1400, origin: str = "
         return ""
     try:
         conf = load_config()
-        hits = [h for h in search(query, k=k, origin=origin, conf=conf, refresh_first=not index_path().exists())
-                if h["score"] >= conf["auto_recall_threshold"] and h["source"] not in ("dream", "archive")]
+        hits = search(query, k=k, origin=origin, conf=conf, refresh_first=not index_path().exists(),
+                      exclude_sources=("dream", "archive"), min_score=conf["auto_recall_threshold"])
     except Exception:
         hits = []
     return "\n".join(filter(None, (context, format_hits(hits, max_chars=max_chars))))[:max_chars]

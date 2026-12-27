@@ -1,13 +1,13 @@
 """Workbench security and sync regressions, isolated from installed tools and user data."""
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
-from importlib import import_module
 import asyncio
 import json
 import os
-from pathlib import Path
 import re
 import runpy
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from importlib import import_module
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -17,6 +17,17 @@ from starlette.testclient import WebSocketDenialResponse
 
 CLUSTER = Path(__file__).resolve().parents[1] / "xiaor-cluster"
 BACKEND = "xiaor-cluster.workbench.backend"
+
+
+@pytest.fixture(autouse=True)
+def local_guard_environment(tmp_path, monkeypatch):
+    for key in tuple(os.environ):
+        if key.startswith(("AGY_", "CODEX_TASK_")):
+            monkeypatch.delenv(key)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("AGY_TASK_STATE", str(tmp_path / "agy-state"))
+    monkeypatch.setenv("CODEX_TASK_STATE", str(tmp_path / "codex-state"))
+    monkeypatch.setenv("XIAOR_HOME", str(tmp_path))
 
 
 @pytest.fixture
@@ -68,9 +79,10 @@ def test_protected_routes_validate_host_first(bench):
     for path in ("/api/health", "/api/chat/targets", "/mail", "/mcp/"):
         headers = {"Host": "unknown.example", "Origin": "http://unknown.example"}
         assert bench.client.get(path, headers=headers).status_code == 403
-    with pytest.raises(WebSocketDenialResponse) as denied:
-        with bench.client.websocket_connect("ws://unknown.example/mail/events"):
-            pass
+    with pytest.raises(WebSocketDenialResponse) as denied, bench.client.websocket_connect(
+        "ws://unknown.example/mail/events"
+    ):
+        pass
     assert denied.value.status_code == 403
 
 
@@ -147,9 +159,10 @@ def test_token_headers_login_cookie_and_proxy(bench):
 ])
 def test_websocket_denial(bench, headers, status):
     bench.configure(auth_token="secret")
-    with pytest.raises(WebSocketDenialResponse) as denied:
-        with bench.client.websocket_connect("ws://127.0.0.1:8788/mail/events", headers=headers):
-            pass
+    with pytest.raises(WebSocketDenialResponse) as denied, bench.client.websocket_connect(
+        "ws://127.0.0.1:8788/mail/events", headers=headers
+    ):
+        pass
     assert denied.value.status_code == status
 
 
@@ -476,24 +489,25 @@ def test_agentctl_agy_lock_queue_status_and_owner_cleanup(tmp_path, monkeypatch,
     assert not owner_file.exists()
 
     # 2. Contended acquisition emits queued -> running with live holder name
-    holder_fh = open(lock_file, "a+", encoding="utf-8")
-    fcntl.flock(holder_fh, fcntl.LOCK_EX)
-    owner_file.write_text(json.dumps({"holder": "ml-train", "pid": os.getpid(), "started": time.time() - 65}),
-                          encoding="utf-8")
+    with lock_file.open("a+", encoding="utf-8") as holder_fh:
+        fcntl.flock(holder_fh, fcntl.LOCK_EX)
+        owner_file.write_text(json.dumps({"holder": "ml-train", "pid": os.getpid(), "started": time.time() - 65}),
+                              encoding="utf-8")
+        owner_file.chmod(0o600)
 
-    def _release_later():
-        time.sleep(0.12)
-        holder_fh.close()
+        def _release_later():
+            time.sleep(0.12)
+            fcntl.flock(holder_fh, fcntl.LOCK_UN)
 
-    t = threading.Thread(target=_release_later)
-    t.start()
-    try:
-        fh2, waited2 = mod["_acquire_agy_lock"](
-            "shop-ops", conv_id="conv-1", lock_path=str(lock_file),
-            owner_path=str(owner_file), poll_sec=0.03, status_interval_sec=30.0,
-        )
-    finally:
-        t.join()
+        t = threading.Thread(target=_release_later)
+        t.start()
+        try:
+            fh2, waited2 = mod["_acquire_agy_lock"](
+                "shop-ops", conv_id="conv-1", lock_path=str(lock_file),
+                owner_path=str(owner_file), poll_sec=0.03, status_interval_sec=30.0,
+            )
+        finally:
+            t.join()
     lines = [json.loads(ln) for ln in capsys.readouterr().out.splitlines() if ln.strip()]
     assert waited2 > 0
     assert len(lines) == 2
@@ -507,6 +521,7 @@ def test_agentctl_agy_lock_queue_status_and_owner_cleanup(tmp_path, monkeypatch,
 
     # 3. Dead PID owner metadata is ignored
     owner_file.write_text(json.dumps({"holder": "ghost", "pid": 999999999, "started": 1.0}), encoding="utf-8")
+    owner_file.chmod(0o600)
     assert mod["_read_agy_lock_owner"](str(owner_file)) is None
 
 
@@ -763,6 +778,131 @@ def test_conflict_nested_markdown_can_be_previewed_resolved_and_restored(bench):
     assert path.read_text() == "current"
 
 
+def test_overview_survives_malformed_world_state(bench, tmp_path):
+    bench.configure(board_dir=tmp_path)
+    for data in ("bad JSON", "[]", "null"):
+        (tmp_path / "LIVE-STATE.json").write_text(data)
+        assert not bench.main.overview._read_live_state()["available"]
+
+
+def test_overview_falls_back_only_for_legacy_status(bench, tmp_path, monkeypatch):
+    binary = tmp_path / "agy-task"
+    bench.configure(agy_task_bin=binary)
+    old = {"last_5h": 4, "max_5h": 22, "last_24h": 19, "max_day": 70}
+    for err in ("unrecognized arguments: --cached-only", ""):
+        probe = AsyncMock(side_effect=[(2, "", err), (0, json.dumps(old), "")])
+        monkeypatch.setattr(bench.main.overview, "run_cmd", probe)
+        quota = asyncio.run(bench.main.overview._read_ultra_quota())
+        assert quota["available"] and quota["batch_5h"] == 4 and quota["batch_max_day"] == 70
+        assert quota["tunables"] is None and quota["selftask_5h"] is None
+        assert [call.args[0] for call in probe.await_args_list] == [
+            [str(binary), "--status", "--cached-only"], [str(binary), "--status"],
+        ]
+        assert "env" not in probe.await_args_list[0].kwargs
+        env = probe.await_args_list[1].kwargs["env"]
+        assert env["AGY_QUOTA_GUARD_DISABLE"] == "1" and env["AGY_TASK_STATE"] == os.environ["AGY_TASK_STATE"]
+        assert "AGY_QUOTA_GUARD_DISABLE" not in os.environ
+    for code, err in ((1, "failed"), (124, "timed out"), (2, "invalid state")):
+        probe = AsyncMock(return_value=(code, "", err))
+        monkeypatch.setattr(bench.main.overview, "run_cmd", probe)
+        assert asyncio.run(bench.main.overview._read_ultra_quota()) == {"available": False}
+        probe.assert_awaited_once()
+
+
+def test_overview_real_legacy_cli_runs_offline_child_only(bench, tmp_path, monkeypatch):
+    binary = tmp_path / "agy-task"
+    binary.write_text(
+        "#!/bin/sh\n"
+        'printf "%s %s\\n" "$*" "$AGY_QUOTA_GUARD_DISABLE" >> "$HOME/probes"\n'
+        'if [ "$2" = "--cached-only" ]; then exit 2; fi\n'
+        '[ "$AGY_QUOTA_GUARD_DISABLE" = "1" ] || exit 99\n'
+        "echo '{\"last_5h\": 3, \"max_5h\": 8}'\n"
+    )
+    binary.chmod(0o755)
+    bench.configure(agy_task_bin=binary)
+    monkeypatch.setenv("AGY_QUOTA_GUARD_DISABLE", "0")
+    quota = asyncio.run(bench.main.overview._read_ultra_quota())
+    assert quota["available"] and quota["batch_5h"] == 3 and quota["batch_max_5h"] == 8
+    assert (tmp_path / "probes").read_text().splitlines() == ["--status --cached-only 0", "--status 1"]
+    assert os.environ["AGY_QUOTA_GUARD_DISABLE"] == "0"
+
+
+def test_overview_cached_quota_and_four_lane_warning_display(bench, tmp_path, monkeypatch):
+    import shutil
+    import subprocess
+
+    binary = tmp_path / "agy-task"
+    bench.configure(agy_task_bin=binary)
+    status = {
+        "last_5h": 1, "max_5h": 21, "last_24h": 5, "max_day": 98,
+        "interactive_5h": 2, "interactive_max_5h": 61,
+        "selftask_5h": 3, "selftask_max_5h": 32, "xiaor_bg_5h": 0, "xiaor_bg_max_5h": 37,
+        "inflight_by_lane": {"xiaor-bg": 2}, "aggregate_5h": 6, "aggregate_max_5h": 151,
+        "tunables": {"state": "degraded", "warnings": ["<warning>"]},
+        "cache_age_sec": 52, "batch_pacing_sec": 5, "execution_lock_enabled": False,
+    }
+    probe = AsyncMock(return_value=(0, json.dumps(status), ""))
+    monkeypatch.setattr(bench.main.overview, "run_cmd", probe)
+    quota = asyncio.run(bench.main.overview._read_ultra_quota())
+    probe.assert_awaited_once_with([str(binary), "--status", "--cached-only"], timeout=10)
+    assert quota["available"] and quota["batch_max_5h"] == 21 and quota["batch_max_day"] == 98
+    for k in ("tunables", "inflight_by_lane", "cache_age_sec", "batch_pacing_sec", "execution_lock_enabled"):
+        assert quota[k] == status[k]
+    probe.return_value = (0, json.dumps({
+        **status, "max_5h": 0, "last_5h": 44, "last_24h": 60, "max_day": 120,
+        "selftask_max_5h": None, "xiaor_bg_max_5h": 0, "xiaor_bg_24h": 4, "xiaor_bg_max_day": 200,
+        "aggregate_5h": 49, "aggregate_max_5h": 0, "aggregate_24h": 69, "aggregate_max_day": 650,
+    }), "")
+    unlimited = asyncio.run(bench.main.overview._read_ultra_quota())
+    assert unlimited["batch_max_5h"] == unlimited["xiaor_bg_max_5h"] == unlimited["aggregate_max_5h"] == 0
+    assert unlimited["selftask_max_5h"] is None
+    probe.return_value = (0, "{}", "")
+    legacy = asyncio.run(bench.main.overview._read_ultra_quota())
+    assert legacy["batch_max_5h"] is None and legacy["batch_max_day"] is None
+
+    # Exercise the same API and ES module render path as the browser, without network access.
+    shutil.copytree(CLUSTER / "workbench/static/js", tmp_path / "js")
+    (tmp_path / "package.json").write_text('{"type":"module"}')
+    (tmp_path / "quota.json").write_text(json.dumps([quota, unlimited]))
+    script = r"""
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+globalThis.document = {
+  documentElement: { getAttribute: () => null },
+  getElementById: () => null,
+  addEventListener() {},
+};
+const [quota, unlimited] = JSON.parse(readFileSync('quota.json'));
+const codex_sub = {
+  active: '2/1', last_5h: '7/40', last_24h: '20/80', can_launch: false,
+  blocked_by: ['concurrency'], tunables: { state: 'loaded', warnings: [] },
+};
+globalThis.fetch = async () => Response.json({
+  ultra_quota: quota, live_state: { raw: { models: { codex_sub } } },
+});
+const { initOverview, load } = await import('./js/tabs/overview.js');
+const el = { querySelector: () => null, querySelectorAll: () => [] };
+initOverview(el);
+await load();
+for (const item of ['1 / 21', '5 / 98', '2 / 61', '3 / 32', '0 / 37', '6 / 151',
+                    '运行中 2', '降级', '&lt;warning&gt;', 'Codex 配置 已加载',
+                    '活跃槽位 2/1', '暂不可启动 concurrency', '52 秒前更新']) {
+  assert.ok(el.innerHTML.includes(item), item);
+}
+assert.ok(!el.innerHTML.includes('<warning>'));
+Object.assign(quota, unlimited);
+await load();
+for (const item of ['批处理额度 (24h)', '60 / 120', 'width:50.0%', '5h：44 / 不限',
+                    '小r后台额度 (24h)', '4 / 200', '5h：0 / 不限 · 运行中 2',
+                    '合计额度 (24h)', '69 / 650', '5h：49 / 不限',
+                    '交互额度 (5h)', '2 / 61', '自办额度 (5h)', '3 / ?']) {
+  assert.ok(el.innerHTML.includes(item), item);
+}
+assert.doesNotMatch(el.innerHTML, /[0-9?] *[/] *0\b|Infinity%|NaN%/);
+"""
+    subprocess.run(["node", "--input-type=module"], cwd=tmp_path, input=script, text=True, check=True)
+
+
 def test_overview_rejects_symlink_registry(bench, tmp_path):
     root = bench.cfg.memory_dir
     root.mkdir()
@@ -878,23 +1018,21 @@ def test_agy_concurrent_default_no_lock_and_dream_orphan_tree(tmp_path, monkeypa
 
     # Process tree: active concurrent agy (>2h) under agentctl -> sg -> agy must NOT be killed,
     # while detached orphan (ppid=1, >2h) MUST be detected.
-    ps_out = "\n".join([
-        "  PID  PPID ELAPSED   UID COMMAND",
-        "  100     1    9000  1000 python3 /home/fhy/opt/bin/agentctl _run 20261219-010203-aa0001",
-        "  101   100    9000     0 sg codexnet -c exec /home/fhy/opt/agy/agy",
-        "  102   101    9000  1000 /home/fhy/opt/agy/agy -p active-worker",
-        "  200     1    9000  1000 python3 /home/fhy/opt/bin/agy-task --lane interactive",
-        "  201   200    9000  1000 /home/fhy/opt/agy/agy -p active-agytask",
-        "  300     1    9000  1000 /home/fhy/opt/agy/agy -p true-orphan",
-        "  301     1    1000  1000 /home/fhy/opt/agy/agy -p young-orphan",
-        "  400     1    9000  1000 /home/fhy/opt/agy/agy -p live-job-owned",
-    ])
+    ps_out = """  PID  PPID ELAPSED   UID COMMAND
+  100     1    9000  1000 python3 /home/test/opt/bin/agentctl _run 20261219-010203-aa0001
+  101   100    9000     0 sg codexnet -c exec /home/test/opt/agy/agy
+  102   101    9000  1000 /home/test/opt/agy/agy -p active-worker
+  200     1    9000  1000 python3 /home/test/opt/bin/agy-task --lane interactive
+  201   200    9000  1000 /home/test/opt/agy/agy -p active-agytask
+  300     1    9000  1000 /home/test/opt/agy/agy -p true-orphan
+  301     1    1000  1000 /home/test/opt/agy/agy -p young-orphan
+  400     1    9000  1000 /home/test/opt/agy/agy -p live-job-owned"""
     orphans = dream_mod["_find_orphan_agy_pids"](ps_out, uid=1000, live_job_pids={400}, min_etimes=7200)
     # pid 400 has ppid=1; live_job_pids tracks runner PIDs (ancestors). Verify runner PID in ancestry works too:
     assert 102 not in orphans
     assert 201 not in orphans
     assert 300 in orphans
     assert 301 not in orphans
-    ps_live = ps_out + "\n  401   400    9000  1000 /home/fhy/opt/agy/agy -p child-of-live-job"
+    ps_live = ps_out + "\n  401   400    9000  1000 /home/test/opt/agy/agy -p child-of-live-job"
     orphans2 = dream_mod["_find_orphan_agy_pids"](ps_live, uid=1000, live_job_pids={400}, min_etimes=7200)
     assert 401 not in orphans2

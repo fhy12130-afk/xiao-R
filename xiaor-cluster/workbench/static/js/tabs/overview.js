@@ -34,6 +34,19 @@ function renderQuotaCard(label, valueText, pct, subText = '', iconName = 'cpu') 
     </div>`;
 }
 
+function renderGuardStatus(name, tuning, details) {
+  const labels = { default: '默认', loaded: '已加载', degraded: '降级，沿用快照', rejected: '拒收，回退默认值' };
+  const warnings = Array.isArray(tuning?.warnings) ? tuning.warnings : [];
+  const warn = warnings.length || ['degraded', 'rejected'].includes(tuning?.state);
+  const statusLabel = tuning?.state ? ` 配置 ${labels[tuning.state] || tuning.state}` : '';
+  return `
+    <div style="grid-column:1/-1;display:flex;align-items:center;flex-wrap:wrap;gap:8px;overflow-wrap:anywhere">
+      <span class="pill ${warn ? 'amber' : 'green'}">${esc(name + statusLabel)}</span>
+      <span>${esc(details.join(' · '))}</span>
+      ${warnings.map((message) => `<span style="color:var(--amber-text)">配置告警 · ${esc(message)}</span>`).join('')}
+    </div>`;
+}
+
 function renderQuotasSection(d) {
   const cards = [];
   const gpuCards = d.live_state?.gpu?.cards || [];
@@ -79,34 +92,40 @@ function renderQuotasSection(d) {
     ));
   }
 
-  // Ultra Quota
+  const codex = d.live_state?.raw?.models?.codex_sub;
+  if (codex?.tunables) {
+    const details = [`活跃槽位 ${codex.active ?? '?'} · 5h ${codex.last_5h ?? '?'} · 24h ${codex.last_24h ?? '?'}`];
+    if (codex.can_launch === false) {
+      const reason = Array.isArray(codex.blocked_by) ? codex.blocked_by.join('、') : codex.issue;
+      details.push(`暂不可启动 ${reason || ''}`);
+    }
+    cards.push(renderGuardStatus('Codex', codex.tunables, details));
+  }
   const uq = d.ultra_quota;
-  if (uq && uq.available) {
-    const i5Pct = uq.interactive_max_5h ? (uq.interactive_5h / uq.interactive_max_5h) * 100 : 0;
-    const i24Pct = uq.interactive_max_day ? (uq.interactive_24h / uq.interactive_max_day) * 100 : 0;
-    const b5Pct = uq.batch_max_5h ? (uq.batch_5h / uq.batch_max_5h) * 100 : 0;
-    cards.push(renderQuotaCard(
-      'Ultra 交互额度 (5h)',
-      `${uq.interactive_5h ?? 0} / ${uq.interactive_max_5h ?? '-'}`,
-      i5Pct,
-      `24h：${uq.interactive_24h ?? 0} / ${uq.interactive_max_day ?? '-'}${uq.cooldown ? ` · 冷却中 ${uq.cooldown}` : ''}`,
-      'bolt'
-    ));
-    if (uq.batch_max_5h || uq.batch_max_day) {
+  if (uq?.available) {
+    const details = [];
+    if (uq.cooldown) details.push(`冷却中 · 至 ${uq.cooldown.until_str ?? '?'}`);
+    if (uq.batch_pacing_sec != null) details.push(`批处理启动间隔 ${uq.batch_pacing_sec} 秒`);
+    if (uq.cache_age_sec != null) details.push(`周额度缓存于 ${Math.floor(uq.cache_age_sec)} 秒前更新`);
+    if (uq.tunables || details.length) cards.push(renderGuardStatus('Ultra', uq.tunables, details));
+    for (const [lane, title] of [
+      ['interactive', '交互'], ['batch', '批处理'], ['selftask', '自办'], ['xiaor_bg', '小r后台'], ['aggregate', '合计']
+    ]) {
+      const used = uq[`${lane}_5h`];
+      const limit = uq[`${lane}_max_5h`];
+      const day = uq[`${lane}_24h`];
+      const dayLimit = uq[`${lane}_max_day`];
+      if (lane === 'aggregate' && used == null && day == null) continue;
+      const inflight = uq.inflight_by_lane?.[lane === 'xiaor_bg' ? 'xiaor-bg' : lane];
+      const daily = limit === 0;
+      const [count, cap] = daily ? [day, dayLimit] : [used, limit];
+      const secondary = daily ? `5h：${used ?? '?'} / 不限` : `24h：${day ?? '?'} / ${dayLimit ?? '?'}`;
       cards.push(renderQuotaCard(
-        'Ultra 批处理额度 (5h)',
-        `${uq.batch_5h ?? 0} / ${uq.batch_max_5h ?? '-'}`,
-        b5Pct,
-        `24h：${uq.batch_24h ?? 0} / ${uq.batch_max_day ?? '-'}`,
-        'activity'
-      ));
-    } else if (uq.interactive_max_day) {
-      cards.push(renderQuotaCard(
-        'Ultra 交互额度 (24h)',
-        `${uq.interactive_24h ?? 0} / ${uq.interactive_max_day ?? '-'}`,
-        i24Pct,
-        uq.cooldown ? `冷却中：${uq.cooldown}` : '每日滚动窗口',
-        'bolt'
+        `Ultra ${title}额度 (${daily ? '24h' : '5h'})`,
+        `${count ?? '?'} / ${cap ?? '?'}`,
+        cap > 0 && count != null ? (count / cap) * 100 : null,
+        secondary + (inflight != null ? ' · 运行中 ' + inflight : ''),
+        lane === 'interactive' ? 'bolt' : 'activity'
       ));
     }
   }
@@ -503,7 +522,7 @@ function render() {
         <!-- Compute / NAS / Ultra Quotas -->
         <div>
           <div class="section-heading">
-            <div class="section-title">${icon('activity', 14)} 集群算力 · 存储 · Ultra 额度</div>
+            <div class="section-title">${icon('activity', 14)} 集群算力 · 存储 · 模型额度</div>
           </div>
           ${renderQuotasSection(d)}
         </div>

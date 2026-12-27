@@ -30,6 +30,7 @@ import getopt
 import glob
 import hashlib
 import heapq
+import importlib.util
 import io
 import json
 import math
@@ -44,11 +45,22 @@ import sys
 import tempfile
 import time
 import uuid
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 
-AGENTS = os.path.abspath(os.path.expanduser(os.environ.get("XIAOR_HOME") or os.environ.get("AGENTS") or "/data/agents"))
+
+def _load_agy_guard():
+    path = Path(__file__).resolve().parent / "xiaor_agy_guard.py"
+    spec = importlib.util.spec_from_file_location("xiaor_agy_guard", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+guard = _load_agy_guard()
+tunables = guard.tunables
+AGENTS = str(tunables.resolve_xiaor_home())
 XIAOR_CONFIG = os.path.abspath(os.path.expanduser(os.environ.get("XIAOR_CONFIG") or f"{AGENTS}/router/xiaor.yaml"))
 HOME = os.path.expanduser("~")
 CLAUDE_CTX_WINDOW = 1_000_000
@@ -73,19 +85,15 @@ def _cli_env():
 
 
 # 2026-12-05 Gemini (agy) 合规护栏：与 ~/opt/bin/agy-task 共用串行锁、冷却表与配额审计日志
-AGY_STATE = os.path.expanduser("~/.local/state/agy-task")
+AGY_STATE = str(tunables.state_dir("agy-task"))
 AGY_LOCK = f"{AGY_STATE}/.lock"
 AGY_LOCK_OWNER = f"{AGY_STATE}/.lock.owner.json"
-AGY_LOCK_POLL_SEC = float(os.environ.get("AGY_LOCK_POLL_SEC", "0.5"))
-AGY_LOCK_STATUS_INTERVAL_SEC = float(os.environ.get("AGY_LOCK_STATUS_INTERVAL_SEC", "30"))
+AGY_LOCK_POLL_SEC = guard.env_number("AGY_LOCK_POLL_SEC", 0.5)
+AGY_LOCK_STATUS_INTERVAL_SEC = guard.env_number("AGY_LOCK_STATUS_INTERVAL_SEC", 30.0)
 AGY_USAGE = f"{AGY_STATE}/usage.jsonl"
 AGY_COOLDOWN = f"{AGY_STATE}/cooldown.json"
-AGY_MAX_5H = int(os.environ.get("AGY_TASK_MAX_5H", "35"))
-AGY_MAX_DAY = int(os.environ.get("AGY_TASK_MAX_DAY", "120"))
-AGY_BATCH_PACING_SEC = float(os.environ.get("AGY_BATCH_PACING_SEC", "3"))
-AGY_LAST_BATCH_TS = f"{AGY_STATE}/.last-batch-ts"
-AGY_EXEC_TIMEOUT = int(os.environ.get("AGY_EXEC_TIMEOUT", "0"))  # 0 = 不限长思考总时长（传 --print-timeout 0s）
-AGY_TOOL_STALL_SEC = int(os.environ.get("AGY_TOOL_STALL_SEC", "1200"))  # 单个工具调用无新事件上限（0 = 关闭；模型思考不受限）
+AGY_EXEC_TIMEOUT = guard.env_number("AGY_EXEC_TIMEOUT", 0)  # 0 = 不限总时长
+AGY_TOOL_STALL_SEC = guard.env_number("AGY_TOOL_STALL_SEC", 1200)
 AGY_RUNS_DIR = f"{AGY_STATE}/runs"
 
 
@@ -161,100 +169,35 @@ def _kill_proc_tree(root_pid, grace=2.0):
 
 
 def _agy_recent_consec_errors():
-    """统计最近后台 agy 连续 error 次数，用于防异常连打熔断。"""
-    n = 0
-    cutoff = _agy_cooldown_record().get("until", 0)
-    try:
-        lines = Path(AGY_USAGE).read_text(encoding="utf-8").splitlines()[-20:]
-        for line in reversed(lines):
-            try:
-                rec = json.loads(line)
-            except ValueError:
-                continue
-            if rec.get("ts", 0) <= cutoff:
-                continue
-            if rec.get("lane") in ("interactive", "selftask", "xiaor-bg") or rec.get("status") in ("cooldown", "rate_limited", "busy"):
-                continue
-            if rec.get("status") == "error":
-                n += 1
-            else:
-                break
-    except OSError:
-        pass
-    return n
+    return guard.recent_batch_errors(guard.read_usage_records(AGY_USAGE), _agy_cooldown_record().get("until", 0))
 
 
 def _agy_open_run_log(target_name):
     day_dir = os.path.join(AGY_RUNS_DIR, time.strftime("%Y%m%d"))
-    os.makedirs(day_dir, mode=0o700, exist_ok=True)
+    tunables.ensure_directory(day_dir)
     safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", f"agentctl-{target_name}")[:44]
     return os.path.join(day_dir, f"{time.strftime('%H%M%S')}-{safe}-{os.getpid()}")
 
 
 def _agy_cooldown_record():
+    return guard.cooldown_record(AGY_COOLDOWN)
+
+
+def _agy_set_cooldown(model, err_text, *, deadline=None):
     try:
-        with open(AGY_COOLDOWN, encoding="utf-8") as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return {}
-
-
-def _agy_get_cooldown():
-    record = _agy_cooldown_record()
-    return record if record.get("until", 0) > time.time() else None
-
-
-def _agy_set_cooldown(model, err_text):
-    clean_err = _sanitize_utf8(err_text)
-    m = re.search(r"Resets in\s+(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?", clean_err, re.IGNORECASE)
-    if m and any(m.groups()):
-        sec = max(120, min(int(m.group(1) or 0) * 3600 + int(m.group(2) or 0) * 60 + int(m.group(3) or 0) + 30, 6 * 3600))
-    else:
-        sec = 1800
-    d = {"until": time.time() + sec, "until_str": time.strftime("%F %T", time.localtime(time.time() + sec)),
-         "model": _sanitize_utf8(model), "reason": clean_err[:240]}
-    os.makedirs(AGY_STATE, exist_ok=True)
-    with open(AGY_COOLDOWN + ".lock", "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        current = _agy_cooldown_record()
-        if current.get("until", 0) >= d["until"]:
-            return current
-        tmp = f"{AGY_COOLDOWN}.{os.getpid()}.tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(_sanitize_json_obj(d), f, ensure_ascii=False, indent=2)
-        os.replace(tmp, AGY_COOLDOWN)
-    return d
+        return guard.set_cooldown(AGY_COOLDOWN, _sanitize_utf8(model), _sanitize_utf8(err_text),
+                                  deadline=guard.cleanup_deadline(deadline))
+    except (OSError, tunables.ConfigError):
+        print("[agentctl] warning: AGY 冷却状态写入失败，继续记账", file=sys.stderr)
+        return None
 
 
 def _agy_usage_counts():
-    now = time.time()
-    c5 = c24 = 0
-    try:
-        with open(AGY_USAGE, encoding="utf-8") as f:
-            for line in f:
-                try:
-                    rec = json.loads(line)
-                except ValueError:
-                    continue
-                if rec.get("status") in ("cooldown", "rate_limited", "busy") or rec.get("lane") in ("interactive", "selftask", "xiaor-bg"):
-                    continue
-                age = now - rec.get("ts", 0)
-                if age <= 86400:
-                    c24 += 1
-                    if age <= 18000:
-                        c5 += 1
-    except OSError:
-        pass
-    return c5, c24
+    return tuple(guard.usage_counts(guard.read_usage_records(AGY_USAGE, 86400))["batch"])
 
 
-def _agy_append_usage(rec):
-    os.makedirs(AGY_STATE, exist_ok=True)
-    line = json.dumps(_sanitize_json_obj(rec), ensure_ascii=False) + "\n"
-    with open(AGY_USAGE + ".lock", "a") as lk:
-        fcntl.flock(lk, fcntl.LOCK_EX)
-        with open(AGY_USAGE, "a", encoding="utf-8") as f:
-            f.write(line)
+def _agy_append_usage(rec, *, deadline=None):
+    guard.append_unreserved(AGY_USAGE, _sanitize_json_obj(rec), deadline=deadline)
 
 
 def _agy_lock_enabled():
@@ -289,8 +232,7 @@ def _pid_alive(pid):
 def _read_agy_lock_owner(owner_path=None):
     path = owner_path or AGY_LOCK_OWNER
     try:
-        with open(path, encoding="utf-8") as f:
-            info = json.load(f)
+        info = tunables.read_state_json(path)
         if not isinstance(info, dict):
             return None
         if info.get("pid") and not _pid_alive(info.get("pid")):
@@ -302,25 +244,17 @@ def _read_agy_lock_owner(owner_path=None):
 
 def _write_agy_lock_owner(holder, owner_path=None):
     path = owner_path or AGY_LOCK_OWNER
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = f"{path}.tmp.{os.getpid()}"
     payload = {"holder": str(holder or ""), "pid": os.getpid(), "started": time.time()}
     try:
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False)
-        os.replace(tmp, path)
+        tunables.atomic_json(path, payload)
     except OSError:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
+        pass
 
 
 def _clear_agy_lock_owner(owner_path=None):
     path = owner_path or AGY_LOCK_OWNER
     try:
-        with open(path, encoding="utf-8") as f:
-            info = json.load(f)
+        info = tunables.read_state_json(path)
         if isinstance(info, dict) and info.get("pid") not in (None, os.getpid()):
             return
     except (OSError, ValueError):
@@ -359,14 +293,13 @@ def _emit_stream_status(status, message="", holder="", conv_id=""):
 
 
 def _acquire_agy_lock(holder, conv_id="", lock_path=None, owner_path=None,
-                      poll_sec=None, status_interval_sec=None):
+                      poll_sec=None, status_interval_sec=None, deadline=None):
     import fcntl
     lpath = lock_path or AGY_LOCK
     opath = owner_path or (lpath + ".owner.json" if lock_path else AGY_LOCK_OWNER)
     p_sec = AGY_LOCK_POLL_SEC if poll_sec is None else float(poll_sec)
     s_int = AGY_LOCK_STATUS_INTERVAL_SEC if status_interval_sec is None else float(status_interval_sec)
-    os.makedirs(os.path.dirname(lpath), exist_ok=True)
-    fh = open(lpath, "a+", encoding="utf-8")  # noqa: SIM115 - 返回持锁句柄，由 _release_agy_lock 关闭
+    fh = tunables.open_state_file(lpath, "a+")
     try:
         try:
             fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -381,7 +314,13 @@ def _acquire_agy_lock(holder, conv_id="", lock_path=None, owner_path=None,
                             holder=last_holder, conv_id=conv_id)
         last_emit = wait_t0
         while True:
-            time.sleep(max(0.02, p_sec))
+            delay = max(0.02, p_sec)
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("等待 AGY 执行锁超出任务总时限")
+                delay = min(remaining, delay)
+            time.sleep(delay)
             try:
                 fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
@@ -1499,6 +1438,14 @@ def cmd_send(args, fifo=None):
     fifo 不为空时进入「可插话」模式：claude 的 stdin 改用 --input-format stream-json，
     首条消息由这里写，之后由 inject 往同一个 fifo 写、这里转发过去（steering），
     所以进程不退出、也不主动关 stdin，直到一轮结束又没有新话进来才收工。"""
+    try:
+        with ExitStack() as cleanup:
+            return _send(args, fifo, cleanup)
+    except tunables.ConfigError:
+        return fail("AGY 状态文件或目录不安全，已停止执行")
+
+
+def _send(args, fifo, cleanup):
     name = args[0]
     d = target_dirs(name)
     if not d:
@@ -1547,8 +1494,6 @@ def cmd_send(args, fifo=None):
     if effort not in ("low", "medium", "high", "extra", "max"):
         effort = ""
 
-    agy_lock_fh = None
-    agy_t0 = time.time()
     agy_last_res = None
     agy_run_base = ""
     agy_nd_fh = None
@@ -1557,49 +1502,100 @@ def cmd_send(args, fifo=None):
     agy_tools = []
     agy_seen_steps = set()
     agy_last_step_usage = None
+    agy_deadline = time.monotonic() + AGY_EXEC_TIMEOUT if kind == "gemini" and AGY_EXEC_TIMEOUT else None
     env = _cli_env()
 
+    def new_stderr_file():
+        stream = tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace")  # noqa: SIM115 - ExitStack owns it.
+        return cleanup.enter_context(stream)
+
+    def launch():
+        if kind == "gemini" and agy_deadline is not None:
+            remaining = agy_deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("AGY 排队超出任务总时限")
+            cmd[cmd.index("--print-timeout") + 1] = f"{math.ceil(remaining)}s"
+        return subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=errfile, text=True,
+                                start_new_session=(kind == "gemini"))
+
     if kind == "gemini":
+        def _on_term(_signum, _frame):
+            raise SystemExit(143)
+
+        with suppress(ValueError, OSError):
+            cleanup.callback(signal.signal, signal.SIGTERM, signal.signal(signal.SIGTERM, _on_term))
+
+        tunables.ensure_directory(AGY_STATE)
         if _agy_lock_enabled():
-            agy_lock_fh, _ = _acquire_agy_lock(name, conv_id=agy_conv_id)
-        agy_t0 = time.time()
-        cd = _agy_get_cooldown()
-        c5, c24 = _agy_usage_counts()
-        throttle_msg = ""
-        throttle_st = ""
-        if cd:
-            throttle_st = "cooldown"
-            throttle_msg = f"Gemini 处于冷却期至 {cd.get('until_str')}（{cd.get('reason','')[:120]}）"
-        elif c5 >= AGY_MAX_5H or c24 >= AGY_MAX_DAY:
-            throttle_st = "rate_limited"
-            throttle_msg = f"达到本地合规配额上限：5h {c5}/{AGY_MAX_5H}，24h {c24}/{AGY_MAX_DAY}"
-        elif _agy_recent_consec_errors() >= 3:
-            cd_auto = _agy_set_cooldown(model, "连续 3 次异常，自动熔断冷却 30 分钟以保护账号")
-            throttle_st = "cooldown"
-            throttle_msg = f"后台 agy 连续异常触发保护熔断（至 {cd_auto.get('until_str')}）"
-        if throttle_st:
-            _agy_append_usage({"ts": time.time(), "name": f"agentctl:{name}", "tier": "exec",
-                               "model": model, "status": throttle_st, "seconds": 0, "error": throttle_msg})
-            agy_lock_fh = _release_agy_lock(agy_lock_fh)
-            if switched:
-                sys.stderr.write(f"[agentctl] {throttle_msg}，自动回退 {orig_kind} 继续执行\n")
-                kind, cfg, model = orig_kind, orig_cfg, None
-            else:
-                print(json.dumps({"event": "result", "result": {"status": "ERROR", "error": throttle_msg}}, ensure_ascii=False))
-                return 1
-        elif _agy_lock_enabled() and AGY_BATCH_PACING_SEC > 0:
             try:
-                prev_ts = float(Path(AGY_LAST_BATCH_TS).read_text(encoding="utf-8").strip())
-                wait_s = AGY_BATCH_PACING_SEC - (time.time() - prev_ts)
-                if 0 < wait_s <= AGY_BATCH_PACING_SEC:
-                    time.sleep(wait_s)
-            except (OSError, ValueError):
-                pass
+                agy_lock_fh, _ = _acquire_agy_lock(name, conv_id=agy_conv_id, deadline=agy_deadline)
+            except TimeoutError:
+                sys.stderr.write("等待 AGY 执行锁超出任务总时限\n")
+                return 124
+            cleanup.callback(_release_agy_lock, agy_lock_fh)
+        # 注入该 worker 的长期指令文件（AGENTS.md / CLAUDE.md），确保切到 agy 后完整保留连接方式、红线与记忆目录
+        w_base = f"{AGENTS}/workers/{name}"
+        cand_docs = [p for p in (f"{w_base}/ctx/codex/AGENTS.md", f"{w_base}/ctx/claude/CLAUDE.md") if os.path.isfile(p)]
+        if cand_docs and not resume:
+            cand_docs.sort(key=os.path.getmtime, reverse=True)
             try:
-                with open(AGY_LAST_BATCH_TS, "w", encoding="utf-8") as f:
-                    f.write(str(time.time()))
+                w_rules = Path(cand_docs[0]).read_text(encoding="utf-8", errors="replace").strip()
+                if w_rules:
+                    prompt = f"=== Worker 长期规范（来自 {cand_docs[0]}） ===\n{w_rules}\n\n=== 本次任务 ===\n{prompt}"
             except OSError:
                 pass
+        if images:
+            listed = "\n".join(f"- {p}" for p in images)
+            prompt += "\n\n【附件】以下文件已上传到本机，需要时直接读取：\n" + listed
+        env.update(guard.prepare_prompt_files(prompt, cleanup))
+        agy_settings = f"{AGENTS}/agy-exec-settings.json"
+        pt = f"{AGY_EXEC_TIMEOUT}s" if AGY_EXEC_TIMEOUT > 0 else "0s"
+        cmd = [f"{HOME}/opt/bin/agy", "--output-format", "stream-json", "--model", model,
+               "--add-dir", AGENTS, "--print-timeout", pt]
+        if os.path.exists(agy_settings):
+            cmd += ["--settings", agy_settings]
+        if perm == "bypassPermissions":
+            cmd += ["--dangerously-skip-permissions"]
+        elif perm == "plan":
+            cmd += ["--mode", "plan", "--sandbox"]
+        # agy 模型名已自带档位后缀（-low/-medium/-high/-xhigh）时不能再叠传 --effort，否则会报 conflicts with --effort
+        if effort and not any((model or "").endswith(sfx) for sfx in ("-low", "-medium", "-high", "-xhigh")):
+            cmd += ["--effort", {"extra": "xhigh", "max": "xhigh"}.get(effort, effort)]
+        if resume:
+            cmd += ["--resume", resume]
+        try:
+            agy_run_base = _agy_open_run_log(name)
+            with tunables.open_state_file(agy_run_base + ".prompt.txt", "w") as f:
+                f.write(prompt)
+            agy_nd_fh = tunables.open_state_file(agy_run_base + ".ndjson", "w")
+            agy_nd_fh.reconfigure(line_buffering=True)
+            cleanup.callback(agy_nd_fh.close)
+            agy_nd_fh.write(json.dumps({
+                "event": "agentctl_agy_start", "time": time.strftime("%F %T"),
+                "target": name, "model": model, "cwd": cwd, "print_timeout": pt,
+            }, ensure_ascii=False) + "\n")
+        except (OSError, ValueError):
+            agy_nd_fh = None
+        errfile = new_stderr_file()
+        ticket = cleanup.enter_context(guard.admit(
+            AGY_STATE, "batch", model, f"agentctl:{name}", "exec", f"{HOME}/opt/bin/agy", launch=launch,
+            deadline=agy_deadline,
+        ))
+        if ticket.status == "timeout":
+            sys.stderr.write(ticket.message + "\n")
+            return 124
+        if ticket.status:
+            _agy_append_usage({**ticket.record, "ts": time.time(), "status": ticket.status,
+                               "seconds": 0, "error": ticket.message}, deadline=agy_deadline)
+            cleanup.close()  # End the Gemini guard and restore signals before any fallback.
+            if switched:
+                sys.stderr.write(f"[agentctl] {ticket.message}，自动回退 {orig_kind} 继续执行\n")
+                kind, cfg, model = orig_kind, orig_cfg, None
+                prompt, env = raw_user_prompt, _cli_env()
+            else:
+                print(json.dumps({"event": "result", "result": {"status": "ERROR", "error": ticket.message}}, ensure_ascii=False))
+                return 1
 
     if kind == "claude":
         env["CLAUDE_CONFIG_DIR"] = cfg
@@ -1624,53 +1620,7 @@ def cmd_send(args, fifo=None):
             listed = "\n".join(f"- {p}" for p in images)
             prompt += ("\n\n【附件】以下文件已上传到本机，需要时用 Read 工具打开"
                        "（图片也可以直接 Read）：\n" + listed)
-    elif kind == "gemini":
-        # 注入该 worker 的长期指令文件（AGENTS.md / CLAUDE.md），确保切到 agy 后完整保留连接方式、红线与记忆目录
-        w_base = f"{AGENTS}/workers/{name}"
-        cand_docs = [p for p in (f"{w_base}/ctx/codex/AGENTS.md", f"{w_base}/ctx/claude/CLAUDE.md") if os.path.isfile(p)]
-        if cand_docs and not resume:
-            cand_docs.sort(key=os.path.getmtime, reverse=True)
-            try:
-                w_rules = Path(cand_docs[0]).read_text(encoding="utf-8", errors="replace").strip()
-                if w_rules:
-                    prompt = f"=== Worker 长期规范（来自 {cand_docs[0]}） ===\n{w_rules}\n\n=== 本次任务 ===\n{prompt}"
-            except OSError:
-                pass
-        if images:
-            listed = "\n".join(f"- {p}" for p in images)
-            prompt += "\n\n【附件】以下文件已上传到本机，需要时直接读取：\n" + listed
-        with tempfile.NamedTemporaryFile(mode="w", prefix="agy-prompt-", suffix=".txt", delete=False, encoding="utf-8") as pf:
-            pf.write(prompt)
-        env["AGY_PROMPT_FILE"] = pf.name
-        agy_settings = f"{AGENTS}/agy-exec-settings.json"
-        pt = f"{AGY_EXEC_TIMEOUT}s" if AGY_EXEC_TIMEOUT > 0 else "0s"
-        cmd = [f"{HOME}/opt/bin/agy", "--output-format", "stream-json", "--model", model,
-               "--add-dir", AGENTS, "--print-timeout", pt]
-        if os.path.exists(agy_settings):
-            cmd += ["--settings", agy_settings]
-        if perm == "bypassPermissions":
-            cmd += ["--dangerously-skip-permissions"]
-        elif perm == "plan":
-            cmd += ["--mode", "plan", "--sandbox"]
-        # agy 模型名已自带档位后缀（-low/-medium/-high/-xhigh）时不能再叠传 --effort，否则会报 conflicts with --effort
-        if effort and not any((model or "").endswith(sfx) for sfx in ("-low", "-medium", "-high", "-xhigh")):
-            cmd += ["--effort", {"extra": "xhigh", "max": "xhigh"}.get(effort, effort)]
-        if resume:
-            cmd += ["--resume", resume]
-        try:
-            agy_run_base = _agy_open_run_log(name)
-            with open(agy_run_base + ".prompt.txt", "w", encoding="utf-8") as f:
-                f.write(prompt)
-            os.chmod(agy_run_base + ".prompt.txt", 0o600)
-            agy_nd_fh = open(agy_run_base + ".ndjson", "w", encoding="utf-8", buffering=1)  # noqa: SIM115 - 流式日志跨越启动和读流阶段，结束时关闭
-            os.chmod(agy_run_base + ".ndjson", 0o600)
-            agy_nd_fh.write(json.dumps({
-                "event": "agentctl_agy_start", "time": time.strftime("%F %T"),
-                "target": name, "model": model, "cwd": cwd, "print_timeout": pt,
-            }, ensure_ascii=False) + "\n")
-        except OSError:
-            agy_nd_fh = None
-    else:
+    elif kind != "gemini":
         env["CODEX_HOME"] = cfg
         # 该 worker 自己的 key 优先，否则用全局 ~/.config/aaaapi/codex.env
         own = f"{cfg}/key.env"
@@ -1716,24 +1666,18 @@ def cmd_send(args, fifo=None):
         for img in images:
             prompt += f"\n\n【附件】{img}"
 
-    errfile = tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace")  # noqa: SIM115 - 子进程运行期间保持打开，读取 stderr 后关闭
-    try:
-        p = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.PIPE,
-                             stdout=subprocess.PIPE, stderr=errfile, text=True,
-                             start_new_session=(kind == "gemini"))
-    except BaseException:
-        agy_lock_fh = _release_agy_lock(agy_lock_fh)
-        raise
-    _prev_sigterm = None
     if kind == "gemini":
-        def _on_term(_signum, _frame):
-            _kill_proc_tree(p.pid, grace=1.0)
-            _release_agy_lock(agy_lock_fh)
-            raise SystemExit(143)
-        try:
-            _prev_sigterm = signal.signal(signal.SIGTERM, _on_term)
-        except (ValueError, OSError):
-            _prev_sigterm = None
+        p, agy_t0 = ticket.process, ticket.started
+
+        def _stop_unfinished():
+            if p.poll() is None:
+                _kill_proc_tree(p.pid, grace=1.0)
+                p.wait()
+
+        cleanup.callback(_stop_unfinished)
+    else:
+        errfile = new_stderr_file()
+        p = launch()
     with suppress(OSError, ValueError):
         if kind != "gemini":
             p.stdin.write(user_line(prompt) if steer else prompt)
@@ -1755,10 +1699,17 @@ def cmd_send(args, fifo=None):
     agy_tool_active = ""
     agy_last_activity = time.time()
     agy_stalled_reason = ""
+    agy_timed_out = False
+
+    def expire_agy():
+        nonlocal agy_timed_out, agy_stalled_reason
+        agy_timed_out = True
+        agy_stalled_reason = "AGY 已达到任务总时限"
+        guard._kill_proc(p)
 
     def _iter_stdout():
         nonlocal agy_last_activity, agy_stalled_reason
-        if kind != "gemini" or AGY_TOOL_STALL_SEC <= 0:
+        if kind != "gemini" or (AGY_TOOL_STALL_SEC <= 0 and agy_deadline is None):
             yield from p.stdout
             return
         import codecs
@@ -1768,7 +1719,13 @@ def cmd_send(args, fifo=None):
         dec = codecs.getincrementaldecoder("utf-8")("replace")
         buf = ""
         while True:
-            ready, _, _ = select.select([fd], [], [], 2.0)
+            interval = 2.0
+            if agy_deadline is not None:
+                interval = min(interval, agy_deadline - time.monotonic())
+                if interval <= 0:
+                    expire_agy()
+                    break
+            ready, _, _ = select.select([fd], [], [], interval)
             if ready:
                 try:
                     chunk = os.read(fd, 65536)
@@ -1787,7 +1744,7 @@ def cmd_send(args, fifo=None):
                     ln, buf = buf.split("\n", 1)
                     yield ln + "\n"
             else:
-                if agy_tool_active and (time.time() - agy_last_activity) > AGY_TOOL_STALL_SEC:
+                if AGY_TOOL_STALL_SEC > 0 and agy_tool_active and (time.time() - agy_last_activity) > AGY_TOOL_STALL_SEC:
                     agy_stalled_reason = (
                         f"工具 {agy_tool_active} 超过 {AGY_TOOL_STALL_SEC}s 无事件输出，自动中止以释放 agy 锁"
                     )
@@ -1889,27 +1846,24 @@ def cmd_send(args, fifo=None):
                 state["result_at"] = None   # 又开始出新一轮了
     except (BrokenPipeError, OSError):
         pass
-    finally:
-        if _prev_sigterm is not None:
-            try:
-                signal.signal(signal.SIGTERM, _prev_sigterm)
-            except (ValueError, OSError):
-                pass
     state["stop"] = True
     _RETRIES["n"] = state.get("retries", 0)
-    if agy_stalled_reason:
-        sys.stdout.write(json.dumps({"event": "error", "status": "stalled", "error": agy_stalled_reason}, ensure_ascii=False) + "\n")
     sys.stdout.flush()
-    p.wait()
+    if kind == "gemini" and agy_deadline is not None:
+        try:
+            p.wait(timeout=max(0, agy_deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            expire_agy()
+    else:
+        p.wait()
+    if agy_stalled_reason:
+        sys.stdout.write(json.dumps({"event": "error", "status": "timeout" if agy_timed_out else "stalled",
+                                    "error": agy_stalled_reason}, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
     errfile.seek(0)
     err = errfile.read()
     errfile.close()
     if kind == "gemini":
-        if env.get("AGY_PROMPT_FILE"):
-            try:
-                os.unlink(env["AGY_PROMPT_FILE"])
-            except OSError:
-                pass
         sec = round(time.time() - agy_t0, 1)
         if agy_nd_fh is not None:
             try:
@@ -1921,10 +1875,9 @@ def cmd_send(args, fifo=None):
                 pass
         if agy_run_base and err.strip():
             try:
-                with open(agy_run_base + ".stderr.txt", "w", encoding="utf-8") as f:
+                with tunables.open_state_file(agy_run_base + ".stderr.txt", "w") as f:
                     f.write(err[-200000:])
-                os.chmod(agy_run_base + ".stderr.txt", 0o600)
-            except OSError:
+            except (OSError, ValueError):
                 pass
         res_obj = agy_last_res or {}
         if name != "router" and (agy_conv_id or res_obj.get("conversation_id")):
@@ -1981,26 +1934,23 @@ def cmd_send(args, fifo=None):
         # Never scan tool-event JSON stdout for 429; only inspect failure envelope, explicit error events, plain non-JSON stdout, and stderr.
         quota_tail = "" if res_obj else agy_plain_err_tail
         quota_resp = raw_res_resp if (not ok and isinstance(raw_res_resp, str)) else ""
-        try:
-            if agy_stalled_reason:
-                st = "stalled"
-            elif not ok and _is_agy_quota_err(res_obj if res_obj else raw_res_err, err_msg, err, quota_tail, fail_resp=quota_resp):
-                # Never write raw agy_out_tail into shared cooldown reason; fall back to fixed safe text.
-                _agy_set_cooldown(model, err_msg or "触发配额/限流保护（详见本机运行日志）")
-                st = "cooldown"
-            else:
-                st = "ok" if ok else "error"
-            rec_u = {
-                "ts": time.time(), "name": f"agentctl:{name}", "tier": "exec",
-                "model": model, "status": st, "seconds": sec,
-                "usage": res_obj.get("usage") or {},
-                "error": "" if ok else err_msg[:300],
-            }
-            if agy_run_base:
-                rec_u["log"] = agy_run_base
-            _agy_append_usage(rec_u)
-        finally:
-            agy_lock_fh = _release_agy_lock(agy_lock_fh)
+        if agy_stalled_reason:
+            st = "timeout" if agy_timed_out else "stalled"
+        elif not ok and _is_agy_quota_err(res_obj if res_obj else raw_res_err, err_msg, err, quota_tail, fail_resp=quota_resp):
+            # Never write raw agy_out_tail into shared cooldown reason; fall back to fixed safe text.
+            _agy_set_cooldown(model, err_msg or "触发配额/限流保护（详见本机运行日志）", deadline=agy_deadline)
+            st = "cooldown"
+        else:
+            st = "ok" if ok else "error"
+        rec_u = {
+            "ts": time.time(), "name": f"agentctl:{name}", "tier": "exec",
+            "model": model, "status": st, "seconds": sec,
+            "usage": res_obj.get("usage") or {},
+            "error": "" if ok else err_msg[:300],
+        }
+        if agy_run_base:
+            rec_u["log"] = agy_run_base
+        ticket.record.update(_sanitize_json_obj(rec_u))
         if agy_stalled_reason:
             sys.stderr.write(agy_stalled_reason + "\n")
             return 124
@@ -3578,6 +3528,39 @@ def _start_job(args, prompt, want):
         return launch_job(jid, d)
 
 
+def _agy_unit_env():
+    """Whitelist guard settings for both launchers and pin paths before any cwd change."""
+    unit_env = {
+        "AGY_TASK_STATE": AGY_STATE,
+        "AGY_TASK_TUNABLES_FILE": str(tunables.config_path("agy-task")),
+    }
+    for key, default in (("AGY_WEEKLY_MIN_FRAC", 0.01), ("AGY_EXEC_TIMEOUT", 0), ("AGY_TOOL_STALL_SEC", 1200)):
+        if key in os.environ:
+            value = guard.env_number(key, default, invalid=None)
+            if value is not None:
+                unit_env[key] = str(value)
+    if "AGY_LOCK_ENABLED" in os.environ:
+        flag = os.environ["AGY_LOCK_ENABLED"].strip().lower()
+        if flag in ("0", "1", "no", "yes", "false", "true"):
+            unit_env["AGY_LOCK_ENABLED"] = "1" if _agy_lock_enabled() else "0"
+        else:
+            print("[agentctl] warning: invalid AGY_LOCK_ENABLED, using default", file=sys.stderr)
+    names = tunables.ENV_NAMES["agy-task"]
+    if any(var in os.environ for var in names.values()):
+        cfg = guard.load_agy_config(AGY_STATE)
+        for warning in cfg["tunables"]["warnings"]:
+            print(f"[agentctl] warning: {warning}", file=sys.stderr)
+        for key, var in names.items():
+            if var not in os.environ or cfg["tunables"]["sources"][key] != "env":
+                continue
+            # The test-only lower pacing bound and the switch activating it
+            # must never be exported to a background service.
+            if key == "batch_pacing_sec" and cfg[key] < tunables.BOUNDS["agy-task"][key][0]:
+                continue
+            unit_env[var] = str(cfg[key])
+    return unit_env
+
+
 def launch_job(jid, d):
     # 2026-12-09 用 systemd-run --user 把每个后台 worker job 放进独立瞬态 cgroup，
     # 彻底避免调用方（如 xiaor-wechat-* 瞬态服务）退出时被 KillMode=control-group 连坐误杀
@@ -3585,14 +3568,28 @@ def launch_job(jid, d):
     unit = f"agentctl-job-{jid}"
     with open(jpath(jid, "unit"), "w") as f:
         f.write(unit)
-    cluster_env = {"XIAOR_HOME": AGENTS, "AGENTS": AGENTS, "XIAOR_CONFIG": XIAOR_CONFIG}
+    cluster_env = {"XIAOR_HOME": AGENTS, "AGENTS": AGENTS, "XIAOR_CONFIG": XIAOR_CONFIG, **_agy_unit_env()}
+    # Neither the systemd-run client nor the local fallback should inherit raw
+    # guard overrides, including offline test switches and quota bypasses.
+    launch_env = {k: v for k, v in os.environ.items() if not k.startswith(("AGY_", "CODEX_TASK_"))}
+    launch_env.update(cluster_env)
+    # A user manager can also carry its own stale values. UnsetEnvironment
+    # runs after --setenv, so preserve the validated overrides explicitly.
+    manager_only = {
+        *tunables.ENV_NAMES["agy-task"].values(), *tunables.ENV_NAMES["codex-task"].values(),
+        "AGY_WEEKLY_MIN_FRAC", "AGY_LOCK_ENABLED", "AGY_TASK_LOCK_ENABLED",
+        "AGY_ALLOW_TEST_PACING", "AGY_QUOTA_GUARD_DISABLE", "AGY_QUOTA_TTL_SEC", "AGY_QUOTA_LOW_RECHECK_SEC",
+        "AGY_EXEC_TIMEOUT", "AGY_TOOL_STALL_SEC", "AGY_LOCK_POLL_SEC", "AGY_LOCK_STATUS_INTERVAL_SEC",
+        "CODEX_TASK_ALLOW_TEST_PACING", "CODEX_TASK_SKIP_AUTH_CHECK", "CODEX_TASK_STATE", "CODEX_TASK_TUNABLES_FILE",
+    } - cluster_env.keys()
     try:
         launch = subprocess.run(
             ["systemd-run", "--user", "--collect", "--quiet",
              *(f"--setenv={key}={value}" for key, value in cluster_env.items()),
+             "--property=UnsetEnvironment=" + " ".join(sorted(manager_only)),
              f"--unit={unit}", "--property=KillMode=control-group", *run_cmd],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            timeout=15, check=False,
+            env=launch_env, timeout=15, check=False,
         )
         spawned = launch.returncode == 0
     except FileNotFoundError:
@@ -3604,7 +3601,7 @@ def launch_job(jid, d):
     if not spawned:
         os.unlink(jpath(jid, "unit"))
         try:
-            proc = subprocess.Popen(run_cmd, env={**os.environ, **cluster_env}, stdin=subprocess.DEVNULL,
+            proc = subprocess.Popen(run_cmd, env=launch_env, stdin=subprocess.DEVNULL,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                     start_new_session=True, close_fds=True)
         except OSError as e:
@@ -4927,4 +4924,7 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except tunables.ConfigSyncError as exc:
+        sys.exit(f"agentctl: {exc}")

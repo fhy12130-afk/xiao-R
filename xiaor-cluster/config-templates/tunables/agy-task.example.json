@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "agy_task": {
+    "max_5h": 0,
+    "max_day": 120,
+    "interactive_max_5h": 60,
+    "interactive_max_day": 240,
+    "selftask_max_5h": 25,
+    "selftask_max_day": 90,
+    "xiaor_bg_max_5h": 50,
+    "xiaor_bg_max_day": 200,
+    "batch_pacing_sec": 3.0
+  }
+}

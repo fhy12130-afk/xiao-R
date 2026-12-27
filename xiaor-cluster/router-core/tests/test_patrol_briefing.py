@@ -2,13 +2,15 @@
 import io
 import json
 import os
+import sqlite3
 import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+import alwayson
 import patrol
 
 
@@ -80,6 +82,15 @@ class BriefingTests(unittest.TestCase):
         self.assertIn("昨晚的变化", result["wechat_text"])
         self.assertLessEqual(result["wechat_bytes"], 96)
         self.assertIn(diff, result["summary_md_preview"])
+
+    def test_missing_high_issues_with_no_decisions_is_incomplete(self):
+        self.snap["checks"] = {"decision_issues": [], "info_notes": ["仅获取到部分节点"]}
+        with patch.object(patrol, "_call_agy", return_value=None) as model:
+            result = self.preview()
+        self.assertIn("仅获取到部分节点", model.call_args.args[3])
+        for field in ("headline", "wechat_text", "summary_md_preview"):
+            self.assertIn("巡检数据不完整", result[field])
+            self.assertNotIn("整体平稳", result[field])
 
     def test_partial_checks_preserve_sampling_alerts_within_budget(self):
         alert = "#32 当日已连续 2 轮采样异常"
@@ -214,3 +225,29 @@ class BriefingTests(unittest.TestCase):
         self.assertEqual(offline, failed)
         self.assertNotIn("快照末尾", model.call_args.args[3])
         self.assertIn("快照末尾", offline["summary_md_preview"])
+
+
+class TimerContractTests(unittest.TestCase):
+    def test_two_argument_call_marks_failed_launch_and_records_reminder(self):
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        alwayson.initialize(db)
+        with db:
+            db.execute("insert into router_timers(due_at,note,kind,created_at) values(0,'wake','self',0)")
+            tid = db.execute("insert into router_timers(due_at,note,created_at) values(0,'review',0)").lastrowid
+        record_event = Mock()
+        failure = subprocess.CalledProcessError(1, "systemd-run")
+        with tempfile.TemporaryDirectory() as home, \
+                patch.object(alwayson.xc, "resolve_path", return_value=Path(home)), \
+                patch.object(alwayson, "flush_pending"), redirect_stderr(io.StringIO()), \
+                patch.object(alwayson.subprocess, "run", side_effect=failure) as launch:
+            alwayson.fire_due_timers(db, record_event)
+        launch.assert_called_once()
+        self.assertEqual(launch.call_args.args[0][0], "systemd-run")
+        self.assertTrue(launch.call_args.kwargs["check"])
+        self.assertGreater(launch.call_args.kwargs["timeout"], 0)
+        statuses = dict(db.execute("select kind,status from router_timers"))
+        self.assertEqual(statuses, {"self": "failed", "remind": "fired"})
+        record_event.assert_called_once()
+        self.assertEqual(record_event.call_args.args[:3], (db, f"timer:{tid}", "router"))
+        self.assertIn("review", record_event.call_args.args[3])

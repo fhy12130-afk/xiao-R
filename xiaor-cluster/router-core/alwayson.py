@@ -1501,26 +1501,44 @@ def owner_callname(persona_path=None):
 
 
 def agy_status_text():
-    p = subprocess.run([AGY_TASK, "--status"], check=False, capture_output=True, text=True, timeout=10)
     try:
+        status = [AGY_TASK, "--status"]
+        p = subprocess.run([*status, "--cached-only"], check=False, capture_output=True, text=True, timeout=10)
+        if p.returncode == 2 and (not p.stderr or "--cached-only" in p.stderr):
+            p = subprocess.run(status, check=False, capture_output=True, text=True, timeout=10,
+                               env={**os.environ, "AGY_QUOTA_GUARD_DISABLE": "1"})
         d = json.loads(p.stdout)
-    except ValueError:
-        return p.stdout.strip() or "无法读取 agy-task 状态"
-    lines = [
-        "Gemini（agy-task / Ultra）状态：",
-        f"• 交互道（小r）：5h {d.get('interactive_5h', 0)}/{d.get('interactive_max_5h', 60)}，24h {d.get('interactive_24h', 0)}/{d.get('interactive_max_day', 240)}",
-    ]
-    if "selftask_5h" in d:
-        lines.append(
-            f"• 自办道（后台/闹钟）：5h {d.get('selftask_5h', 0)}/{d.get('selftask_max_5h', 25)}，24h {d.get('selftask_24h', 0)}/{d.get('selftask_max_day', 90)}"
-        )
-    if "xiaor_bg_5h" in d:
-        lines.append(
-            f"• 小r后台道（记忆/做梦/巡查）：5h {d.get('xiaor_bg_5h', 0)}/{d.get('xiaor_bg_max_5h', 50)}，24h {d.get('xiaor_bg_24h', 0)}/{d.get('xiaor_bg_max_day', 200)}"
-        )
-    lines.append(
-        f"• Worker道（ml-train/hpc-ops）：5h {d['last_5h']}/{d['max_5h']}，24h {d['last_24h']}/{d['max_day']}"
-    )
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return "无法读取 agy-task 状态"
+    if p.returncode or not isinstance(d, dict):
+        return "无法读取 agy-task 状态"
+
+    def value(key):
+        return d[key] if d.get(key) is not None else "?"
+
+    lines = ["Gemini（agy-task / Ultra）状态："]
+    for prefix, label in (
+        ("interactive_", "交互道（小r）"),
+        ("selftask_", "自办道（后台/闹钟）"),
+        ("xiaor_bg_", "小r后台道（记忆/做梦/巡查）"),
+        ("", "Worker道（ml-train/hpc-ops）"),
+        ("aggregate_", "四道合计"),
+    ):
+        used = prefix or "last_"
+        if prefix == "aggregate_" and "aggregate_5h" not in d:
+            continue
+        cap5 = value(prefix + "max_5h")
+        lines.append(f"• {label}：5h {value(used + '5h')}/{'不限' if cap5 == 0 else cap5}，"
+                     f"24h {value(used + '24h')}/{value(prefix + 'max_day')}")
+    tuning = d.get("tunables") or {}
+    if tuning:
+        state = tuning.get("state")
+        label = {"degraded": "降级，沿用上次有效配置", "rejected": "拒收，回退默认配置",
+                 "default": "默认", "loaded": "已加载"}.get(state, "未知")
+        lines.append(f"运行参数：{label}（{state or '?'}）")
+        lines.extend(f"配置告警：{_brief_evidence(w)}" for w in tuning.get("warnings") or [])
+    if d.get("cache_age_sec") is not None:
+        lines.append(f"周额度缓存：{int(d['cache_age_sec'])} 秒前更新")
     if d.get("cooldown"):
         lines.append(f"冷却中：至 {d['cooldown'].get('until_str')}（{d['cooldown'].get('reason','')[:80]}）")
     else:
@@ -2647,7 +2665,9 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
             "=== 运行模式说明（全权自主执行模式 · 工作区 git 托管） ===\n"
             f"1. 你拥有授权范围内的全权执行能力：可直接用自带终端与文件工具读/写文件、改本机配置与服务（含 `{xc.xiaor_home()}/workbench/` 后端与前端开发、重启用户级服务、跑单测）、下载开源源码、以及通过 `ssh -n -o ConnectTimeout=10 <host>` 登录主人的自有设备（含 Mac、工位机、NAS、自有云主机）执行命令、修改系统/应用设置、打包或部署。"
             f"你自己的笔记、追踪表与项目草稿优先放进 `{ROUTER_WORKSPACE}/`（按 `notes/`、`tracking/`、`drafts/` 归类，git 自动托管）。"
-            f"本机或自有服务器上承接较复杂编码、重构、修 Bug 或代码独立复核任务时，优先通过 `{_BIN_DIR}/codex-task`（走 fhy-center 本机 ChatGPT 订阅，24/7 可用、受并发 2 与防封护栏保护，支持 `status`/`write`/`review`/`ask`；严禁写受保护路径与核心引擎，改完必须检查 `git diff` 并实测验收；遇限流冷却返 75 时勿循环重试）。"
+            f"个人小工具脚本放在 `{ROUTER_WORKSPACE}/bin/`，用显式路径执行，绝不加入 PATH。"
+            f"本机或自有服务器上承接较复杂编码、重构、修 Bug 或代码独立复核任务时，优先通过 `{_BIN_DIR}/codex-task`（走 fhy-center 本机 ChatGPT 订阅，支持 `status`/`write`/`review`/`ask`，用 `codex-task status` 查看实际并发上限及准入状态。严禁写受保护路径与核心引擎，改完必须检查 `git diff` 并实测验收，遇限流冷却返 75 时勿循环重试）。"
+            f"在授权范围内调整 codex-task 或 agy-task 参数只用 `{_BIN_DIR}/xiaor-tunectl`，先 show，按需 set 或 reset，再 validate 并核对实际生效值与告警。禁止直接改 router/tunables/。"
             "SSH 登录 Mac 时记得补齐 `PATH=\"/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$PATH\"`；仅当目标项目在 Mac 本地且 Mac 开机在线时，再通过 "
             f"`{_BIN_DIR}/mac-codex`（先 `mac-codex status` 探测在线，支持 `write`/`review`/`ask`/`resume` 及 `--worktree`，Mac 离线返 75 则切回本机处理）；不要在远程 Windows 上裸跑会阻塞等待交互的命令（如 `gpupdate /force`）。\n"
             "2. 区分「改自己核心引擎」与「替主人端到端交付功能/改设备设置」：\n"

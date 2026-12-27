@@ -6,29 +6,81 @@ AGY_BIN="$HOME/opt/agy/agy"
 # 2026-12-09 合规兜底：若裸调用未显式指定 --settings，自动附带锁死 useG1Credits=false 的默认设置，防止误扣 AI Credits
 HAS_SETTINGS=0
 IS_META_CMD=0
+STREAM_OUTPUT=0
+EXPLICIT_INPUT=0
+prev=
 for a in "$@"; do
+  if [ "$prev" = --output-format ] && [ "$a" = stream-json ]; then
+    STREAM_OUTPUT=1
+  fi
   case "$a" in
     --settings|--settings=*) HAS_SETTINGS=1 ;;
-    --version|-v|--help|-h|auth|login|logout) IS_META_CMD=1 ;;
+    --version|-v|--help|-h|auth|login|logout|usage|models) IS_META_CMD=1 ;;
+    --output-format=stream-json) STREAM_OUTPUT=1 ;;
+    --input-format|--input-format=*|-p*|--print|--print=*|--prompt|--prompt=*) EXPLICIT_INPUT=1 ;;
+    --) break ;;
   esac
+  prev=$a
 done
 DEFAULT_SETTINGS="${XIAOR_HOME:-/data/agents}/agy-plan-settings.json"
 if [ "$HAS_SETTINGS" = 0 ] && [ "$IS_META_CMD" = 0 ] && [ -f "$DEFAULT_SETTINGS" ]; then
   set -- --settings "$DEFAULT_SETTINGS" "$@"
 fi
-if [ "$(id -gn)" != codexnet ]; then
-  if [ -n "$AGY_PROMPT_FILE" ] && [ -f "$AGY_PROMPT_FILE" ]; then
-    CMD="exec $AGY_BIN -p \"\$(cat \"\$AGY_PROMPT_FILE\")\""
-  else
-    CMD="exec $AGY_BIN"
+mode=none
+if [ "$IS_META_CMD" = 0 ] && [ "$EXPLICIT_INPUT" = 0 ]; then
+  if [ "$STREAM_OUTPUT" = 1 ] && [ -f "$AGY_PROMPT_NDJSON_FILE" ] && [ -r "$AGY_PROMPT_NDJSON_FILE" ]; then
+    mode=ndjson
+  elif [ -f "$AGY_PROMPT_FILE" ]; then
+    mode=plain
+    if [ "$STREAM_OUTPUT" = 1 ] && [ "$(wc -c < "$AGY_PROMPT_FILE")" -gt 98304 ]; then
+      mode=convert
+    fi
   fi
+fi
+case "$mode" in
+  ndjson|convert) set -- --input-format stream-json "$@" ;;
+esac
+
+if [ "$(id -gn)" != codexnet ]; then
+  # Keep file names in the environment. Only the inner shell expands them.
+  export AGY_BIN
+  CMD='exec "$AGY_BIN"'
+  if [ "$mode" = plain ]; then
+    CMD="$CMD"' -p "$(cat < "$AGY_PROMPT_FILE")"'
+  fi
+  # Single-quote every argument, preserving embedded quotes and trailing newlines.
   for a in "$@"; do
-    q=$(printf "%s" "$a" | sed "s/'/'\\\\''/g")
-    CMD="$CMD '$q'"
+    CMD="$CMD '"
+    while [ "${a#*\'}" != "$a" ]; do
+      CMD="$CMD${a%%\'*}'\\''"
+      a=${a#*\'}
+    done
+    CMD="$CMD$a'"
   done
-  exec sg codexnet -c "$CMD"
+  if [ "$mode" = ndjson ]; then
+    CMD="$CMD"' < "$AGY_PROMPT_NDJSON_FILE"'
+  fi
+  set -- sg codexnet -c "$CMD"
+else
+  case "$mode" in
+    ndjson) exec "$AGY_BIN" "$@" < "$AGY_PROMPT_NDJSON_FILE" ;;
+    plain) exec "$AGY_BIN" -p "$(cat < "$AGY_PROMPT_FILE")" "$@" ;;
+  esac
+  set -- "$AGY_BIN" "$@"
 fi
-if [ -n "$AGY_PROMPT_FILE" ] && [ -f "$AGY_PROMPT_FILE" ]; then
-  exec "$AGY_BIN" -p "$(cat "$AGY_PROMPT_FILE")" "$@"
+
+if [ "$mode" = convert ]; then
+  # Legacy callers with a large plain prompt: pass an anonymous file through exec.
+  exec python3 -c '
+import json, os, sys, tempfile
+with open(os.environ["AGY_PROMPT_FILE"], encoding="utf-8", newline="") as source:
+    event = {"event": "user", "message": {"role": "user", "content": source.read()}}
+with tempfile.TemporaryFile("w+", encoding="utf-8") as stream:
+    json.dump(event, stream, ensure_ascii=False, separators=(",", ":"))
+    stream.write("\n")
+    stream.seek(0)
+    os.dup2(stream.fileno(), 0)
+    os.execvp(sys.argv[1], sys.argv[1:])
+' "$@"
 fi
-exec "$AGY_BIN" "$@"
+exec "$@"

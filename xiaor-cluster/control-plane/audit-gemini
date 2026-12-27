@@ -1,11 +1,21 @@
 #!/usr/bin/env python3
 """audit-gemini：用 Gemini（经 agy-task 统一底座）做只读盲审。
 
-保持原有命令行与输出格式 100% 兼容，底层复用 ~/opt/bin/agy-task 的全局串行锁、
+保持原有命令行与输出格式 100% 兼容，底层复用 ~/opt/bin/agy-task 的共享准入守卫、
 429 自动冷却、用量审计与只读沙箱护栏。
 """
-import json, os, shutil, subprocess, sys, tempfile
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
+
+_spec = importlib.util.spec_from_file_location("xiaor_tunables", Path(__file__).resolve().parent / "xiaor_tunables.py")
+_tunables = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_tunables)
 
 AGY_TASK = os.path.expanduser("~/opt/bin/agy-task")
 MODEL = os.environ.get("AUDIT_GEMINI_MODEL", "gemini-4-neon-xhigh")
@@ -39,10 +49,8 @@ PREAMBLE = """你是独立审计员（Gemini），和执行方（Codex）、验�
 
 
 def write_json(path, obj):
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(obj, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
+    payload = (json.dumps(obj, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    _tunables.write_output(path, payload)
 
 
 def stage_evidence(src, dest):
@@ -87,17 +95,24 @@ def audit(review, workspace, schema_path):
     cmd = [AGY_TASK, "--name", "audit-gemini", "--tier", "deep", "--model", MODEL,
            "--cwd", str(workspace), "--schema", str(schema_path), "--timeout", str(TIMEOUT),
            "--raw-log", str(review / "gemini_raw.log")]
-    return subprocess.run(cmd, input=prompt, capture_output=True, text=True, cwd=workspace)
+    return subprocess.run(cmd, input=prompt, check=False, capture_output=True, text=True, cwd=workspace)
 
 
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == "--status":
-        return subprocess.run([AGY_TASK, "--status"]).returncode
+        return subprocess.run([AGY_TASK, "--status"], check=False).returncode
     if len(sys.argv) < 2:
         print("用法：audit-gemini <复核目录> | --status")
         return 2
-    review = Path(sys.argv[1]).resolve()
-    out = str(review / "gemini.json")
+    try:
+        review = _tunables.validate_output_path(sys.argv[1])
+        if not review.is_dir():
+            raise ValueError("复核目录无效")
+        out = _tunables.validate_output_path(review / "gemini.json")
+        _tunables.validate_output_path(review / "gemini_raw.log")
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
     try:
         with tempfile.TemporaryDirectory(prefix="blind-audit-") as temp:
             workspace = Path(temp) / "task"

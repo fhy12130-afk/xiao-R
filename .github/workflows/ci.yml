@@ -56,9 +56,16 @@ jobs:
       - name: Lint cluster Python sources
         run: |
           ruff check --select F \
-            xiaor-cluster/control-plane/{agentctl,agy-task,audit-codex,audit-gemini,codex-task,dream-nightly,world-state,xiaor-github-sync} \
+            xiaor-cluster/control-plane/{agentctl,agy-task,audit-codex,audit-gemini,codex-task,dream-nightly,world-state,xiaor-github-sync,xiaor-tunectl,xiaor_tunables.py,xiaor_agy_guard.py} \
             xiaor-cluster/{evolve,router-core,workbench/backend,worker-roles,mem-sync/mem-sync,skills-sync/skills-sync}
-      - run: pytest -q tests/test_xiaor_cluster_core.py tests/test_xiaor_workbench_sync.py tests/test_xiaor_evolve.py tests/test_repo_tooling.py
+      - name: Run cluster and guard tests
+        run: |
+          python -m pytest -q \
+            tests/test_codex_task.py tests/test_xiaor_agy_task.py \
+            tests/test_xiaor_tunables.py tests/test_xiaor_agy_guard.py \
+            tests/test_xiaor_cluster_core.py tests/test_xiaor_workbench_sync.py \
+            tests/test_xiaor_evolve.py tests/test_repo_tooling.py \
+            tests/test_xiaor_github_sync.py tests/test_xiaor_perf_and_models.py
       - name: Run router-core companion unittests
         run: PYTHONPATH=xiaor-cluster/router-core python -m unittest discover -s xiaor-cluster/router-core/tests
       - name: Check Bash scripts

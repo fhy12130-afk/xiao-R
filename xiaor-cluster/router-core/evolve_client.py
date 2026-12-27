@@ -272,11 +272,13 @@ def _protected_module(home, module, policy):
             or any(part in ("..", ".git", "protected") for part in path.parts)):
         return True
     names = {"router/protected", "router/releases", "router/current", "router/lkg", "router/core-repo",
-             "router/agy-router-settings.json", "workers/evolver", "worker-roles/evolver", "router/evolve",
+             "router/agy-router-settings.json", "router/tunables", "workers/evolver", "worker-roles/evolver", "router/evolve",
              "router/state", ".release_meta.json", "worktrees", *policy.get("protected_paths", ())}
     root = Path(home).resolve()
     blocked = [root / name for name in names]
-    for candidate in (root / path, root / "router" / path):
+    # Review both installed paths and their source bundle equivalents, as in the static gate.
+    relative = Path(module.removeprefix("xiaor-cluster/"))
+    for candidate in {root / path, root / "router" / path, root / relative, root / "router" / relative}:
         if any(candidate.is_relative_to(base) or candidate.resolve().is_relative_to(base.resolve())
                for base in blocked):
             return True
@@ -306,7 +308,7 @@ def _submit(home, title, source, expected, modules, acceptance, risk, plan_id=""
     if any(_protected_module(home, module, policy) for module in modules):
         return {
             "ok": False,
-            "error": "涉及模块含 protected 或不允许的模块路径（请填相对路径，router 核心模块直接写文件名如 router_core.py，禁止填 protected/releases/lkg/state 等受保护路径）",
+            "error": "涉及模块含 protected 或不允许的模块路径（请填相对路径，router 核心模块直接写文件名如 router_core.py，禁止填 protected、tunables、releases、lkg、state 等受保护路径）",
         }
     if risk not in ("low", "medium", "high"):
         return {"ok": False, "error": "风险等级须为 low、medium 或 high"}

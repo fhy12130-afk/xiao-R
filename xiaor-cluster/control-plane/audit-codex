@@ -6,13 +6,18 @@
 """
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
+
+_spec = importlib.util.spec_from_file_location("xiaor_tunables", Path(__file__).resolve().parent / "xiaor_tunables.py")
+_tunables = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_tunables)
 
 CODEX_TASK = os.environ.get("AUDIT_CODEX_TASK_BIN") or os.path.expanduser("~/opt/bin/codex-task")
 MODEL = os.environ.get("AUDIT_CODEX_MODEL", "gpt-6.3-astra")
@@ -56,21 +61,8 @@ PREAMBLE = """你是独立审计员（Codex），与执行方（Gemini）和验�
 
 
 def write_json(path: str | Path, obj: dict) -> None:
-    path = Path(path)
-    if path.is_symlink():
-        raise ValueError(f"拒绝写入软链输出: {path}")
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    tmp = Path(tmp_name)
-    try:
-        os.chmod(tmp, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(obj, f, ensure_ascii=False, indent=2)
-            f.write("\n")
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, path)
-    finally:
-        tmp.unlink(missing_ok=True)
+    payload = (json.dumps(obj, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    _tunables.write_output(path, payload)
 
 
 def stage_evidence(src: Path, dest: Path) -> None:
@@ -129,15 +121,15 @@ def audit(review: Path, workspace: Path, schema_path: Path) -> subprocess.Comple
         "--raw-log", str(review / "codex_raw.log"),
         "--json",
     ]
-    return subprocess.run(cmd, input=prompt, capture_output=True, text=True, cwd=workspace)
+    return subprocess.run(cmd, input=prompt, check=False, capture_output=True, text=True, cwd=workspace)
 
 
 def _validate_review_dir(raw_review: Path) -> Path:
     if raw_review.is_symlink() or not raw_review.is_dir():
         raise ValueError("复核目录无效或为符号链接")
-    resolved = raw_review.resolve()
+    resolved = _tunables.validate_output_path(raw_review)
     home = Path.home().resolve()
-    xhome = Path(os.environ.get("XIAOR_HOME") or os.environ.get("AGENTS") or "/data/agents").expanduser().resolve()
+    xhome = _tunables.resolve_xiaor_home()
     codex_home = Path(os.environ.get("CODEX_TASK_HOME") or "~/.codex").expanduser().resolve()
     codex_state = Path(os.environ.get("CODEX_TASK_STATE") or "~/.local/state/codex-task").expanduser().resolve()
     if any(part.casefold() == "obsidian vault" for part in resolved.parts):
@@ -167,7 +159,7 @@ def _validate_review_dir(raw_review: Path) -> Path:
 
 def main() -> int:
     if len(sys.argv) > 1 and sys.argv[1] in ("--status", "status"):
-        return subprocess.run([CODEX_TASK, "status"]).returncode
+        return subprocess.run([CODEX_TASK, "status"], check=False).returncode
     if len(sys.argv) < 2:
         print("用法：audit-codex <复核目录> | --status")
         return 2

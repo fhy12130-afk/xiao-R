@@ -1,4 +1,5 @@
 {
+  "toolPermission": "always-proceed",
   "useG1Credits": false,
   "enableTerminalSandbox": false,
   "permissions": {
@@ -13,6 +14,7 @@
       "execute_url(*)",
       "read_file(${HOME}/.gemini/antigravity-cli)",
       "read_file(${HOME}/.ssh)",
+      "write_file(${XIAOR_HOME}/router/tunables)",
       "write_file(${XIAOR_HOME}/router/protected)",
       "write_file(${XIAOR_HOME}/router/releases)",
       "write_file(${XIAOR_HOME}/router/current)",

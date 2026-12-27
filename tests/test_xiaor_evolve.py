@@ -750,6 +750,119 @@ class ReviewGateTests(IsolatedHome):
         usage = {"3p-weekly": 0.31, "3p-5h": 0.31}
         self.assertEqual(review_gate.choose_blind_engine(usage), "agy-claude")
 
+    def test_review_persists_only_safe_envelope_and_stderr_diagnostics(self):
+        review = self.evidence("failed-review")
+        quota = "本地配额上限（batch）：5h 73/不限，24h 120/120"
+        secret = "sk-" + "x" * 200
+        stdout = "ignored first line\n" + json.dumps({
+            "ok": False, "status": "rate_limited", "error": f"{quota} API_KEY={secret}",
+            "text": "private prompt",
+        }) + "\n\n"
+        stderr = f"Authorization: Bearer {secret}\nsh: 1: exec: /home/fhy/opt/agy/agy: Argument list too long"
+        with (
+            mock.patch.object(review_gate, "_usage", return_value={"3p-weekly": 1, "3p-5h": 1}),
+            mock.patch.object(review_gate, "_run_subprocess_pg", side_effect=[
+                (1, stdout, "Permission denied"), (126, "unparseable output", stderr),
+            ]),
+        ):
+            decision = review_gate.run_review(self.home, "code", review)
+        self.assertEqual(decision["decision"], "pending_user")
+        for filename, engine, reason in (
+            ("gemini.json", "gemini-agy", f"rate_limited ({quota})"),
+            ("claude.json", "agy-claude", "Argument list too long"),
+        ):
+            result = json.loads((review / filename).read_text())
+            self.assertEqual(result, {
+                "engine": engine, "verdict": "unavailable", "reason": f"CalledProcessError: {reason}"
+            })
+            self.assertLessEqual(len(result["reason"]), 180)
+
+    def test_review_failure_ignores_untrusted_status_and_raw_output(self):
+        for stdout, stderr, expected in (
+            (b'{"status":"error","error":"exec: Argument list too long"}', b"", "Argument list too long"),
+            (b'{"status":"cooldown","error":{"message":"sign-in expired: private"}}', b"", "cooldown (sign-in expired)"),
+            ('{"status":"busy","error":"private\u2028prompt"}', "", "busy"),
+            (b'{"status":[],"error":null}', b"token=private\nHTTP 429", "HTTP 429"),
+            (b'{"status":"opaque-secret","error":"private prompt"}', b"Password: private", "exit 1"),
+            (b"", b"", "exit 1"),
+        ):
+            error = subprocess.CalledProcessError(1, ["agy-task", "private"], output=stdout, stderr=stderr)
+            with self.subTest(expected=expected), mock.patch.object(review_gate, "_agy_review", side_effect=error):
+                result = review_gate._review("gemini-agy", self.home, {})
+                self.assertEqual(result["verdict"], "unavailable")
+                self.assertEqual(result["reason"], f"CalledProcessError: {expected}")
+
+    def test_agy_review_legacy_retry_reuses_outer_deadline(self):
+        reply = {"ok": True, "data": {"verdict": "pass", "reason": "offline"}}
+        with (
+            mock.patch.object(review_gate.time, "monotonic", side_effect=[100, 106]),
+            mock.patch.object(review_gate, "_run_subprocess_pg", side_effect=[
+                (2, "", "unrecognized arguments: --readonly"), (0, json.dumps(reply), ""),
+            ]) as run,
+        ):
+            self.assertEqual(review_gate._agy_review("offline", True), reply["data"])
+        first, second = run.call_args_list
+        self.assertIn("--readonly", first.args[0])
+        self.assertNotIn("--readonly", second.args[0])
+        self.assertEqual(first.kwargs["timeout"], 660)
+        self.assertEqual(second.kwargs["timeout"], 654)
+        self.assertEqual(second.args[0][-2:], ["--timeout", "600"])
+
+    def test_agy_review_outer_timeout_grants_cleanup_and_accounting(self):
+        state = self.home / "agy-state"
+        binary = self.home / "opt/bin/agy"
+        binary.parent.mkdir(parents=True)
+        binary.write_text(
+            "#!/usr/bin/env python3\nimport signal, time\nfrom pathlib import Path\n"
+            "def stopped(*args):\n"
+            "    time.sleep(.1)\n"
+            "    (Path.home() / 'cli-stopped').touch()\n"
+            "    raise SystemExit(0)\n"
+            "signal.signal(signal.SIGTERM, stopped)\n"
+            "(Path.home() / 'cli-started').touch()\n"
+            "time.sleep(10)\n"
+        )
+        binary.chmod(0o755)
+        run = review_gate._run_subprocess_pg
+
+        def shortened(cmd, *, timeout, **kwargs):
+            return run(cmd, timeout=1.5, **kwargs)
+
+        with (
+            mock.patch.dict(os.environ, AGY_TASK_STATE=str(state), AGY_QUOTA_GUARD_DISABLE="1",
+                            XIAOR_AGY_TASK_BIN=str(CLUSTER / "control-plane/agy-task")),
+            mock.patch.object(review_gate, "_run_subprocess_pg", side_effect=shortened),
+            self.assertRaises(subprocess.TimeoutExpired),
+        ):
+            review_gate._agy_review("offline", True)
+        self.assertTrue((self.home / "cli-started").exists())
+        self.assertTrue((self.home / "cli-stopped").exists())
+        self.assertEqual(json.loads((state / "inflight.json").read_text()), {})
+        self.assertEqual([entry["status"] for entry in read_jsonl(state / "usage.jsonl")], ["interrupted"])
+
+    def test_review_timeout_escalates_for_group_surviving_leader_exit(self):
+        command = ["offline-review"]
+        with (
+            mock.patch.object(review_gate.subprocess, "Popen") as launch,
+            mock.patch.object(review_gate.os, "killpg") as send,
+            mock.patch.object(review_gate.time, "monotonic", side_effect=[10, 11, 15]),
+            mock.patch.object(review_gate.time, "sleep") as sleep,
+            self.assertRaises(subprocess.TimeoutExpired),
+        ):
+            proc = launch.return_value.__enter__.return_value
+            proc.pid = 91
+            proc.poll.return_value = 0
+            proc.communicate.side_effect = subprocess.TimeoutExpired(command, 1)
+            review_gate._run_subprocess_pg(command, input_text="offline", cwd=self.home, timeout=1)
+        self.assertTrue(launch.call_args.kwargs["start_new_session"])
+        self.assertEqual(send.call_args_list, [
+            mock.call(91, review_gate.signal.SIGTERM),
+            mock.call(91, 0), mock.call(91, 0),
+            mock.call(91, review_gate.signal.SIGKILL),
+        ])
+        sleep.assert_called_once()
+        proc.wait.assert_called_once_with(timeout=5)
+
     def test_high_quota_calls_agy_with_independent_blind_evidence(self):
         review = self.evidence("candidate")
         usage = {"3p-weekly": 0.31, "3p-5h": 0.31}
@@ -814,6 +927,9 @@ class ReviewGateTests(IsolatedHome):
                 "enabled = True",
                 "protected path",
             ),
+            ("tunables", "router/tunables/agy-task.json", "{}", "protected path"),
+            ("tunables-short", "tunables/codex-task.json", "{}", "protected path"),
+            ("tunables-src", "xiaor-cluster/router/tunables/agy-task.json", "{}", "protected path"),
             ("credential", "stickers.py", f'example = "{synthetic}"', "credential"),
         ]
         with (
@@ -1346,6 +1462,16 @@ class EvolverRunnerTests(IsolatedHome):
         )
         (item,) = res["results"]
         self.assertEqual(item["status"], "stage_gated")
+
+    def test_skill_codex_review_pins_model_and_effort(self):
+        with (
+            mock.patch.dict(os.environ, XIAOR_CODEX_TASK_BIN=sys.executable),
+            mock.patch.object(review_gate, "_run_subprocess_pg", return_value=(75, "{}", "")) as run,
+        ):
+            review_gate._codex_review("prompt")
+        cmd = run.call_args.args[0]
+        self.assertEqual(cmd[cmd.index("--model") + 1], "gpt-6.3-astra")
+        self.assertEqual(cmd[cmd.index("--effort") + 1], "high")
 
     def test_skill_three_way_codex_review_approve_and_block(self):
         self.set_stage("P2")
@@ -2163,6 +2289,10 @@ class EvolveClientTests(IsolatedHome):
 
         for bad in (
             f"{home_str}/router/protected/policy.json",
+            f"{home_str}/router/tunables/agy-task.json",
+            "router/tunables",
+            "tunables/codex-task.json",
+            "xiaor-cluster/router/tunables/agy-task.json",
             f"{home_str}/router/releases/v1/router_core.py",
             "router/current",
             "router/current/.release_meta.json",
