@@ -49,6 +49,75 @@ class BriefingTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         return json.loads(out.getvalue())
 
+    def test_missing_checks_mark_health_unknown_in_preview_and_prompt(self):
+        self.snap.pop("checks")
+        for extra in ({}, {"checks": None}, {"checks": {}}, {"checks": ["invalid"]}):
+            with patch.dict(self.snap, extra), patch.object(patrol.casebook, "with_sampling_alerts") as append, \
+                    patch.object(patrol, "_call_agy", return_value=self.result) as model:
+                with self.subTest(extra=extra, no_llm=True):
+                    result = self.preview(no_llm=True)
+                    model.assert_not_called()
+                    self.assertLessEqual(result["wechat_bytes"], 96)
+                    for field in ("headline", "wechat_text", "summary_md_preview"):
+                        self.assertIn("未获取巡检数据", result[field])
+                        self.assertNotIn("整体平稳", result[field])
+                    append.assert_not_called()
+                with self.subTest(extra=extra, no_llm=False):
+                    self.assertTrue(self.preview()["used_llm"])
+                    self.assertIn("未获取巡检数据", model.call_args.args[3])
+                    append.assert_not_called()
+
+    def test_morning_diff_preserves_missing_checks_notice_on_model_failure(self):
+        self.snap["slot"] = "11:50"
+        self.snap.pop("checks")
+        diff = "昨晚的变化" * 15
+        with patch.object(patrol.evolve_client, "format_morning_diff", return_value=diff), \
+                patch("memory_dream.morning_summary", return_value=""), \
+                patch.object(patrol, "_call_agy", return_value=None):
+            result = self.preview()
+        self.assertFalse(result["used_llm"])
+        self.assertIn("未获取巡检数据", result["wechat_text"])
+        self.assertIn("昨晚的变化", result["wechat_text"])
+        self.assertLessEqual(result["wechat_bytes"], 96)
+        self.assertIn(diff, result["summary_md_preview"])
+
+    def test_partial_checks_preserve_sampling_alerts_within_budget(self):
+        alert = "#32 当日已连续 2 轮采样异常"
+        self.snap["checks"] = {"decision_issues": [alert], "sampling_alerts": [alert]}
+        for no_llm in (True, False):
+            with self.subTest(no_llm=no_llm), patch.object(patrol, "_call_agy", return_value=self.result) as model:
+                result = self.preview(no_llm=no_llm)
+                self.assertEqual(result["used_llm"], not no_llm)
+                self.assertEqual(result["wechat_text"].count(alert), 1)
+                self.assertLessEqual(result["wechat_bytes"], 96)
+                if not no_llm:
+                    self.assertIn(alert, model.call_args.args[3])
+
+    def test_partial_checks_do_not_imply_healthy_or_hide_valid_alerts(self):
+        self.snap["checks"] = {"high_issues": [], "sampling_alerts": [None]}
+        result = self.preview(no_llm=True)
+        self.assertNotIn("整体平稳", result["headline"])
+        self.assertIn("死锁：未知", result["summary_md_preview"])
+        self.snap["checks"].update(sampling_alerts=[None, "#32 采样异常"], evolve_alerts_detail=[{}, {"title": "同步告警"}])
+        with patch.object(patrol, "_call_agy", return_value=self.result) as model:
+            result = self.preview()
+        self.assertIn("#32 采样异常", result["wechat_text"])
+        self.assertIn("同步告警", model.call_args.args[3])
+
+    def test_patrol_signature_tolerates_missing_decisions_and_sampling_text(self):
+        high = ["磁盘紧张"]
+        for checks in (None, [], {}, {"decision_issues": None}):
+            with self.subTest(checks=checks):
+                self.assertEqual(patrol._patrol_signature(high, checks), patrol._alert_signature(high, []))
+        checks = {"sampling_keys": ["sampling:32:123"]}
+        self.assertEqual(patrol._patrol_signature(high, checks), patrol._alert_signature(high, checks["sampling_keys"]))
+
+    def test_invalid_error_details_leave_text_unchanged(self):
+        for checks in (None, ["invalid"], {"error_details": None}, {"error_details": {}},
+                       {"error_details": ["invalid"]}):
+            with self.subTest(checks=checks):
+                self.assertEqual(patrol._with_error_details("简报", checks), "简报")
+
     def test_default_fast_model_and_output_contract_survive_busy_retry(self):
         calls = []
 

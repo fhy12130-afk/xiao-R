@@ -1292,8 +1292,8 @@ def _check_proactive_alerts(cfg: dict) -> list[dict]:
 
 
 def _evolve_issue(alert: dict) -> str:
-    label = alert["title"] or alert["kind"] or alert["id"]
-    return f"演进告警 [{alert['ts']} · {alert['level']}] {label}：{alert['body']}".rstrip("：")
+    label = alert.get("title") or alert.get("kind") or alert.get("id") or "未命名"
+    return f"演进告警 [{alert.get('ts', '未知')} · {alert.get('level', '未知')}] {label}：{alert.get('body', '')}".rstrip("：")
 
 
 _ERROR_SIGNAL = re.compile(
@@ -1392,13 +1392,13 @@ def guard_status_reply(text, history, question):
 def _with_error_details(text, checks, limit=None):
     from worker_history import strip_report_deferrals
 
-    details = checks.get("error_details")
-    if not details or not text:
+    details = checks.get("error_details") if isinstance(checks, dict) else None
+    if not isinstance(details, dict) or not details or not text:
         return text
     if limit is not None:
         text = _clip_utf8(text, limit)
     text = strip_report_deferrals(text, missing_cause=True)
-    missing = [f"{key}：{value}" for key, value in details.items() if value not in text]
+    missing = [f"{key}：{value}" for key, value in details.items() if isinstance(value, str) and value not in text]
     if not missing:
         return text
     result = ("巡检记录：" + "；".join(missing) + "\n" + text).strip()
@@ -1437,20 +1437,32 @@ def _check_public_sync_queue(home: Path) -> list[str]:
     return issues
 
 
-def _model_check_fields(checks: dict, *, high=None, healed=None) -> dict:
+def _check_strings(checks: object, key: str) -> list[str]:
+    items = checks.get(key) if isinstance(checks, dict) else None
+    if not isinstance(items, list):
+        return []
+    return [item for item in items if isinstance(item, str) and item]
+
+
+def _model_check_fields(checks: object, *, high=None, healed=None) -> dict:
     """Send each alert once, with its original fields. Keep side-channel diagnostics out."""
-    alerts = checks.get("evolve_alerts_detail", [])
+    if not isinstance(checks, dict) or not checks:
+        return {}
+    alerts = checks.get("evolve_alerts_detail")
+    alerts = [alert for alert in alerts if isinstance(alert, dict) and alert] if isinstance(alerts, list) else []
     summaries = {_evolve_issue(alert) for alert in alerts}
+    decision = _check_strings(checks, "decision_issues") or _check_strings(checks, "sampling_alerts")
     snapshot = {
-        "high": checks["high_issues"] if high is None else high,
-        "decision": [issue for issue in checks["decision_issues"] if issue not in summaries],
+        "high": _check_strings(checks, "high_issues") if high is None else high,
+        "decision": [issue for issue in decision if issue not in summaries],
         "evolve_alerts_detail": alerts,
-        "info": checks["info_notes"],
+        "info": checks.get("info_notes") or [],
     }
     if healed is not None:
         snapshot["healed"] = healed
-    if checks.get("error_details"):
-        snapshot["error_details"] = checks["error_details"]
+    details = checks.get("error_details")
+    if isinstance(details, dict) and details:
+        snapshot["error_details"] = details
     return snapshot
 
 
@@ -1642,10 +1654,11 @@ def _alert_signature(high_issues: list[str], decision_issues: list[str]) -> str:
 
 def _patrol_signature(high_issues, checks):
     # Midnight and window expiry change the displayed trail without a new round.
-    decision = checks["decision_issues"]
-    if checks.get("sampling_keys"):
-        decision = [issue for issue in decision if issue not in checks["sampling_alerts"]]
-        decision.extend(checks["sampling_keys"])
+    decision = _check_strings(checks, "decision_issues")
+    if keys := _check_strings(checks, "sampling_keys"):
+        alerts = _check_strings(checks, "sampling_alerts")
+        decision = [issue for issue in decision if issue not in alerts]
+        decision.extend(keys)
     return _alert_signature(high_issues, decision)
 
 
@@ -2234,7 +2247,7 @@ def run_patrol(cfg: dict, *, dry: bool = False, if_due: bool = False, force: boo
 
     # Real run for high/decision alert
     state["last_patrol_ts"] = now_ts
-    sampling_alerts = checks.get("sampling_alerts") or []
+    sampling_alerts = _check_strings(checks, "sampling_alerts")
     other_issues = high_issues + [issue for issue in decision_issues if issue not in sampling_alerts]
     wechat_text = ""
     board_line = f"巡检发现异常：{', '.join(other_issues)}" if other_issues else ""
@@ -2507,7 +2520,8 @@ def _collect_briefing_snapshot(cfg: dict, slot: str) -> dict:
 
     usage_24h = collect_usage(cfg, hours=24.0)
     checks = _run_zero_token_checks(cfg)
-    _read_alert_details(cfg, checks)
+    if isinstance(checks, dict) and checks:
+        _read_alert_details(cfg, checks)
     recent_hist = _recent_history(cfg, limit=10)
     hpc_live = _probe_hpc_readonly(cfg)
 
@@ -2535,13 +2549,19 @@ def _collect_briefing_snapshot(cfg: dict, slot: str) -> dict:
     }
 
 
-def _include_morning_diff(cfg, data, diff):
+def _include_morning_diff(cfg, data, diff, *, notice=""):
+    max_bytes = int((cfg.get("patrol") or {}).get("max_wechat_bytes", 1500))
+    # Reserve the health notice before sharing the remaining bytes with the morning excerpt.
+    if notice:
+        notice = _clip_utf8(notice, max_bytes)
+        max_bytes -= len(notice.encode()) + 1
+    body = _clip_utf8(data["wechat_text"], max_bytes)
     if diff:
-        max_bytes = int((cfg.get("patrol") or {}).get("max_wechat_bytes", 1500))
         excerpt = _clip_utf8(_strip_markdown(diff), 2 * max_bytes // 3)
-        body = _clip_utf8(data["wechat_text"], max_bytes - len(excerpt.encode()) - 2)
-        data["wechat_text"] = "\n\n".join(filter(None, (body, excerpt)))
+        body = _clip_utf8(body, max_bytes - len(excerpt.encode()) - 2)
+        body = "\n\n".join(filter(None, (body, excerpt)))
         data["summary_md"] = data["summary_md"].rstrip() + "\n\n### 昨晚的变化\n" + diff + "\n"
+    data["wechat_text"] = "\n".join(filter(None, (notice, body)))
     return data
 
 
@@ -2551,7 +2571,9 @@ def _deterministic_briefing(cfg: dict, snap: dict) -> dict:
     slot_label = "午间简报" if slot < "16:00" else "睡前简报"
     name = xc.assistant_name(cfg)
     workers = snap["workers"]
-    checks = snap["checks"]
+    checks = snap.get("checks")
+    if not isinstance(checks, dict):
+        checks = {}
     usage = snap["usage_24h"]
     reviews = snap["pending_reviews"]
 
@@ -2561,15 +2583,21 @@ def _deterministic_briefing(cfg: dict, snap: dict) -> dict:
         w_summary.append(f"{w['name']}({st})")
     w_line = "、".join(w_summary) if w_summary else "当前无常驻重型 Worker"
 
-    issues = checks["high_issues"] + checks["decision_issues"]
+    sampling_alerts = _check_strings(checks, "sampling_alerts")
+    decision_issues = _check_strings(checks, "decision_issues") or sampling_alerts
+    issues = _check_strings(checks, "high_issues") + decision_issues
+
+    notice = ""
+    wechat_lines = [f"{_owner_callname(cfg)}，这是 {slot} 的{slot_label}（实况截至 {now_str}）：", ""]
     if issues:
         headline = f"{slot_label}（{now_str}）：发现 {len(issues)} 项需留意异常，请查看详情。"
-    else:
+        wechat_lines.append(f"总体情况：发现 {len(issues)} 项异常需要留意。")
+    elif checks.get("high_issues") == [] and checks.get("decision_issues") == []:
         headline = f"{slot_label}（{now_str}）：集群与后台服务整体平稳，无卡空浪费。"
-
-    # Plain-text WeChat briefing (no Markdown ** / # / tables)
-    wechat_lines = [f"{_owner_callname(cfg)}，这是 {slot} 的{slot_label}（实况截至 {now_str}）：", ""]
-    wechat_lines.append(f"总体情况：{'发现 ' + str(len(issues)) + ' 项异常需要留意' if issues else '整体平稳，暂无卡空烧钱或严重故障'}。")
+        wechat_lines.append("总体情况：整体平稳，暂无卡空烧钱或严重故障。")
+    else:
+        notice = "巡检数据不完整。" if checks else "未获取巡检数据。"
+        headline = f"{slot_label}（{now_str}）：{notice}"
     wechat_lines.append(f"生产线状态：{w_line}。")
 
     # GPU / infra snippet from LIVE-STATE.json if available
@@ -2591,7 +2619,7 @@ def _deterministic_briefing(cfg: dict, snap: dict) -> dict:
         f"近 24h 模型用量：Claude 报价 ${usage['claude_cost_usd']:.2f}，Gemini 后台/交互 {usage['gemini_runs']} 次。"
     )
 
-    other_issues = [issue for issue in issues if issue not in checks.get("sampling_alerts", [])]
+    other_issues = [issue for issue in issues if issue not in sampling_alerts]
     if other_issues:
         wechat_lines.append("巡检提醒：" + "；".join(other_issues[:4]) + "。")
     if checks.get("wechat_fail"):
@@ -2604,9 +2632,6 @@ def _deterministic_briefing(cfg: dict, snap: dict) -> dict:
         wechat_lines.append("夜深了，不急的事明天再定，早点休息。")
     else:
         wechat_lines.append("中午记得按时吃饭，有事随时喊我。")
-
-    max_b = int((cfg.get("patrol") or {}).get("max_wechat_bytes", 1500))
-    wechat_text = _clip_utf8("\n".join(wechat_lines), max_b)
 
     # Full Markdown SUMMARY.md
     md = [
@@ -2637,10 +2662,24 @@ def _deterministic_briefing(cfg: dict, snap: dict) -> dict:
         usage["markdown"],
         "",
         "## 5. 巡检健康项（0-token）",
-        f"- 死锁：{len(checks['deadlocks'])} | 断档任务：{len(checks['stalled_oneshots'])} | 积压信箱：{len(checks['stale_inbox'])} | 备份异常：{len(checks.get('backup_alerts') or [])} | 服务异常：{len(checks['service_alerts'])} | 磁盘告警：{len(checks['disk_alerts'])}",
-        f"- 记忆冲突：{len((checks['mem_sync'] or {}).get('conflicts') or [])} | 微信主动推送：{'异常' if checks['wechat_fail'] else '正常'}",
-        "",
-        *(f"- {issue}" for issue in checks["decision_issues"]),
+    ])
+    if checks:
+        counts = (("死锁", "deadlocks"), ("断档任务", "stalled_oneshots"), ("积压信箱", "stale_inbox"),
+                  ("备份异常", "backup_alerts"), ("服务异常", "service_alerts"), ("磁盘告警", "disk_alerts"))
+        md.append("- " + " | ".join(
+            f"{label}：{len(checks[key]) if isinstance(checks.get(key), list) else '未知'}" for label, key in counts
+        ))
+        mem_sync = checks.get("mem_sync")
+        conflicts = mem_sync.get("conflicts") if isinstance(mem_sync, dict) else None
+        delivery = "异常" if checks.get("wechat_fail") else "正常" if "wechat_fail" in checks else "未知"
+        md.extend([
+            f"- 记忆冲突：{len(conflicts) if isinstance(conflicts, list) else '未知'} | 微信主动推送：{delivery}",
+            "",
+            *(f"- {issue}" for issue in decision_issues),
+        ])
+    else:
+        md.extend(["- 未获取巡检数据", ""])
+    md.extend([
         "## 6. 待决记录",
         # The fallback cannot match free-form decisions to later chat. Don't reissue old requests.
         (f"OPEN-DECISIONS.md [看板更新于 {snap.get('open_decisions_mtime', '未知')}]。"
@@ -2653,10 +2692,10 @@ def _deterministic_briefing(cfg: dict, snap: dict) -> dict:
         md.append(f"- {h.get('ts', '')} [{h.get('kind', '')}/{h.get('level', '')}] {h.get('title', '')}：{h.get('summary', '')[:120]}")
     return _include_morning_diff(cfg, {
         "headline": headline,
-        "wechat_text": wechat_text,
+        "wechat_text": "\n".join(wechat_lines),
         "summary_md": "\n".join(md).strip() + "\n",
         "board_line": f"{slot} {slot_label}完成：{headline}",
-    }, snap.get("morning_diff"))
+    }, snap.get("morning_diff"), notice=notice)
 
 
 def _match_due_slot(cfg: dict, state: dict, now_dt: datetime.datetime) -> str | None:
@@ -2732,7 +2771,9 @@ def _briefing_prompt(snap: dict, persona: str, rules: list[str], profile: str, m
     add("待拍板复核", compact(reviews), 600)
     add("24h 用量", snap["usage_24h"]["markdown"], 400)
 
-    checks = _model_check_fields(snap["checks"])
+    checks = _model_check_fields(snap.get("checks"))
+    if not checks:
+        add("巡检", "未获取巡检数据", 100)
     for key, limit in (("high", 450), ("decision", 450), ("evolve_alerts_detail", 1400),
                        ("error_details", 300), ("info", 160)):
         if checks.get(key):
@@ -2765,6 +2806,7 @@ def run_briefing(cfg: dict, *, dry: bool = False, if_due: bool = False, force: b
         slot = slot or (times[0] if times else now_dt.strftime("%H:%M"))
 
     snap = _collect_briefing_snapshot(cfg, slot)
+    checks = snap.get("checks")
     if slot < "16:00":
         try:
             snap["morning_diff"] = evolve_client.format_morning_diff(xc.xiaor_home())
@@ -2816,7 +2858,7 @@ def run_briefing(cfg: dict, *, dry: bool = False, if_due: bool = False, force: b
         if llm_res and (llm_res.get("wechat_text") or "").strip():
             data = _include_morning_diff(cfg, {
                 "headline": (llm_res.get("headline") or "").strip(),
-                "wechat_text": _clip_utf8(_strip_markdown(llm_res["wechat_text"]), max_b),
+                "wechat_text": _strip_markdown(llm_res["wechat_text"]),
                 "summary_md": (llm_res.get("summary_md") or "").strip() + "\n",
                 "board_line": (llm_res.get("board_line") or "").strip(),
             }, snap.get("morning_diff"))
@@ -2825,8 +2867,8 @@ def run_briefing(cfg: dict, *, dry: bool = False, if_due: bool = False, force: b
     if data is None:
         data = _deterministic_briefing(cfg, snap)
 
-    data["wechat_text"] = _with_error_details(data["wechat_text"], snap["checks"], max_b)
-    if alerts := snap["checks"].get("sampling_alerts"):
+    data["wechat_text"] = _with_error_details(data["wechat_text"], checks, max_b)
+    if alerts := _check_strings(checks, "sampling_alerts"):
         data["wechat_text"] = _clip_utf8(casebook.with_sampling_alerts(data["wechat_text"], alerts), max_b)
 
     if dry:
