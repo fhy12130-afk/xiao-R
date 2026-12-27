@@ -45,6 +45,7 @@ from pathlib import Path
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import casebook
 import evolve_client
 import xiaor_config as xc
 
@@ -1390,8 +1391,8 @@ def guard_status_reply(text, history, question):
 def _with_error_details(text, checks, limit=None):
     from worker_history import strip_report_deferrals
 
-    details = checks.get("error_details") if isinstance(checks, dict) else None
-    if not isinstance(details, dict) or not details or not text:
+    details = checks.get("error_details")
+    if not details or not text:
         return text
     if limit is not None:
         text = _clip_utf8(text, limit)
@@ -1452,6 +1453,18 @@ def _checks_for_model(checks: dict, *, high=None, healed=None) -> str:
     return json.dumps(snapshot, ensure_ascii=False)
 
 
+def _sampling_incidents(cfg):
+    path = xc.resolve_state_dir(cfg, CORE_DIR) / "router.sqlite"
+    now, tz = time.time(), xc.get_tz(cfg)
+    if path.is_file():
+        try:
+            with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as c:
+                return casebook.sampling_incidents(c, now, tz)
+        except (OSError, sqlite3.Error) as exc:
+            print(f"[patrol] 采样回执读取失败：{exc}", file=sys.stderr)
+    return casebook.sampling_incidents(None, now, tz)
+
+
 def _run_zero_token_checks(cfg: dict) -> dict:
     import alwayson
 
@@ -1506,6 +1519,8 @@ def _run_zero_token_checks(cfg: dict) -> dict:
     if unread_alerts and unread_alerts > len(alert_details):
         decision_issues.append(f"另有 {unread_alerts - len(alert_details)} 条更早的未读演进告警")
     decision_issues.extend(_check_public_sync_queue(xc.xiaor_home()))
+    sampling = _sampling_incidents(cfg)
+    decision_issues.extend(sampling.values())
     info_notes = []
 
     if agy_lock_jam:
@@ -1573,6 +1588,8 @@ def _run_zero_token_checks(cfg: dict) -> dict:
         "heartbeat_stuck": hb_stuck,
         "high_issues": high_issues,
         "decision_issues": decision_issues,
+        "sampling_alerts": list(sampling.values()),
+        "sampling_keys": list(sampling),
         "info_notes": info_notes,
         "push_findings": push_findings,
     }
@@ -1616,6 +1633,15 @@ def _alert_signature(high_issues: list[str], decision_issues: list[str]) -> str:
         return s
     norm = sorted(_norm(s) for s in (high_issues + decision_issues))
     return hashlib.sha256("|".join(norm).encode("utf-8")).hexdigest()[:16]
+
+
+def _patrol_signature(high_issues, checks):
+    # Midnight and window expiry change the displayed trail without a new round.
+    decision = checks["decision_issues"]
+    if checks.get("sampling_keys"):
+        decision = [issue for issue in decision if issue not in checks["sampling_alerts"]]
+        decision.extend(checks["sampling_keys"])
+    return _alert_signature(high_issues, decision)
 
 
 def _call_agy(cfg: dict, name: str, tier: str, prompt: str, schema: dict, *,
@@ -2142,7 +2168,7 @@ def run_patrol(cfg: dict, *, dry: bool = False, if_due: bool = False, force: boo
             _append_board(cfg, "patrol-selfheal", board_line)
 
             # Do not let already-deduped unrelated decision items swallow a clean remediation outcome.
-            rem_sig = _alert_signature(high_issues, decision_issues) if (high_issues or decision_issues) else ""
+            rem_sig = _patrol_signature(high_issues, checks) if (high_issues or decision_issues) else ""
             last_alerts_now = state.get("last_alerts") or {}
             remaining_decision_deduped = (
                 bool(decision_issues)
@@ -2164,7 +2190,7 @@ def run_patrol(cfg: dict, *, dry: bool = False, if_due: bool = False, force: boo
                 return 0
 
     # Tier 3: High-severity or Owner-Decision issues
-    sig = _alert_signature(high_issues, decision_issues)
+    sig = _patrol_signature(high_issues, checks)
     last_alerts = state.get("last_alerts") or {}
     deduped = (not force) and (now_ts - float(last_alerts.get(sig) or 0) < ALERT_DEDUPE_SECONDS)
     notify_tier = "high" if high_issues else "decision"
@@ -2201,8 +2227,10 @@ def run_patrol(cfg: dict, *, dry: bool = False, if_due: bool = False, force: boo
 
     # Real run for high/decision alert
     state["last_patrol_ts"] = now_ts
+    sampling_alerts = checks.get("sampling_alerts") or []
+    other_issues = high_issues + [issue for issue in decision_issues if issue not in sampling_alerts]
     wechat_text = ""
-    board_line = f"巡检发现异常：{', '.join(high_issues + decision_issues)}"
+    board_line = f"巡检发现异常：{', '.join(other_issues)}" if other_issues else ""
     urgent = bool(high_issues)
     notify_confirmed = wants_wechat
 
@@ -2236,7 +2264,7 @@ def run_patrol(cfg: dict, *, dry: bool = False, if_due: bool = False, force: boo
             )
         llm_res = _call_agy(cfg, "xiaor-patrol", tier_name, prompt, PATROL_SCHEMA, lane="interactive", lock_wait=30)
         if llm_res:
-            notify_confirmed = wants_wechat and bool(llm_res.get("notify"))
+            notify_confirmed = wants_wechat and bool(sampling_alerts or llm_res.get("notify"))
             urgent = bool(llm_res.get("urgent"))
             # A reviewer can mistake a brief SSH start for recovery. Keep the
             # measured state in the board and notification while it is pending.
@@ -2244,14 +2272,17 @@ def run_patrol(cfg: dict, *, dry: bool = False, if_due: bool = False, force: boo
                 wechat_text = _strip_markdown(llm_res.get("wechat_text") or "")
                 board_line = (llm_res.get("board_line") or board_line).strip()
 
-    if notify_confirmed and not wechat_text:
+    if notify_confirmed and not wechat_text and other_issues:
         lines = [f"{_owner_callname(cfg)}，刚才后台巡检发现这些情况需要留意："]
-        for it in (high_issues + decision_issues)[:5]:
+        for it in other_issues[:5]:
             lines.append(f"- {it}")
         wechat_text = _clip_utf8("\n".join(lines), min(max_b, 1200))
 
     wechat_text = _with_error_details(wechat_text, checks, min(max_b, 1200))
     board_line = _with_error_details(board_line, checks, 1200)
+    if sampling_alerts:
+        wechat_text = _clip_utf8(casebook.with_sampling_alerts(wechat_text, sampling_alerts), min(max_b, 1200))
+        board_line = _clip_utf8(casebook.with_sampling_alerts(board_line, sampling_alerts), 1200)
     pushed = ""
     if notify_confirmed and wechat_text:
         try:
@@ -2513,9 +2544,7 @@ def _deterministic_briefing(cfg: dict, snap: dict) -> dict:
     slot_label = "午间简报" if slot < "16:00" else "睡前简报"
     name = xc.assistant_name(cfg)
     workers = snap["workers"]
-    checks = snap.get("checks")
-    if not isinstance(checks, dict):
-        checks = {}
+    checks = snap["checks"]
     usage = snap["usage_24h"]
     reviews = snap["pending_reviews"]
 
@@ -2525,20 +2554,15 @@ def _deterministic_briefing(cfg: dict, snap: dict) -> dict:
         w_summary.append(f"{w['name']}({st})")
     w_line = "、".join(w_summary) if w_summary else "当前无常驻重型 Worker"
 
-    issues = checks["high_issues"] + checks["decision_issues"] if checks else []
-    if not checks:
-        headline = f"{slot_label}（{now_str}）：未获取巡检数据。"
-        overall = "未获取巡检数据"
-    elif issues:
+    issues = checks["high_issues"] + checks["decision_issues"]
+    if issues:
         headline = f"{slot_label}（{now_str}）：发现 {len(issues)} 项需留意异常，请查看详情。"
-        overall = f"发现 {len(issues)} 项异常需要留意"
     else:
         headline = f"{slot_label}（{now_str}）：集群与后台服务整体平稳，无卡空浪费。"
-        overall = "整体平稳，暂无卡空烧钱或严重故障"
 
     # Plain-text WeChat briefing (no Markdown ** / # / tables)
     wechat_lines = [f"{_owner_callname(cfg)}，这是 {slot} 的{slot_label}（实况截至 {now_str}）：", ""]
-    wechat_lines.append(f"总体情况：{overall}。")
+    wechat_lines.append(f"总体情况：{'发现 ' + str(len(issues)) + ' 项异常需要留意' if issues else '整体平稳，暂无卡空烧钱或严重故障'}。")
     wechat_lines.append(f"生产线状态：{w_line}。")
 
     # GPU / infra snippet from LIVE-STATE.json if available
@@ -2560,8 +2584,9 @@ def _deterministic_briefing(cfg: dict, snap: dict) -> dict:
         f"近 24h 模型用量：Claude 报价 ${usage['claude_cost_usd']:.2f}，Gemini 后台/交互 {usage['gemini_runs']} 次。"
     )
 
-    if issues:
-        wechat_lines.append("巡检提醒：" + "；".join(issues[:4]) + "。")
+    other_issues = [issue for issue in issues if issue not in checks.get("sampling_alerts", [])]
+    if other_issues:
+        wechat_lines.append("巡检提醒：" + "；".join(other_issues[:4]) + "。")
     if checks.get("wechat_fail"):
         wechat_lines.append("另：此前微信主动推送记录有失败，回复任意一句即可刷新会话窗。")
     if snap["timers"]:
@@ -2605,17 +2630,10 @@ def _deterministic_briefing(cfg: dict, snap: dict) -> dict:
         usage["markdown"],
         "",
         "## 5. 巡检健康项（0-token）",
-    ])
-    if checks:
-        md.extend([
-            f"- 死锁：{len(checks['deadlocks'])} | 断档任务：{len(checks['stalled_oneshots'])} | 积压信箱：{len(checks['stale_inbox'])} | 备份异常：{len(checks.get('backup_alerts') or [])} | 服务异常：{len(checks['service_alerts'])} | 磁盘告警：{len(checks['disk_alerts'])}",
-            f"- 记忆冲突：{len((checks['mem_sync'] or {}).get('conflicts') or [])} | 微信主动推送：{'异常' if checks['wechat_fail'] else '正常'}",
-            "",
-            *(f"- {issue}" for issue in checks["decision_issues"]),
-        ])
-    else:
-        md.extend(["- 未获取巡检数据", ""])
-    md.extend([
+        f"- 死锁：{len(checks['deadlocks'])} | 断档任务：{len(checks['stalled_oneshots'])} | 积压信箱：{len(checks['stale_inbox'])} | 备份异常：{len(checks.get('backup_alerts') or [])} | 服务异常：{len(checks['service_alerts'])} | 磁盘告警：{len(checks['disk_alerts'])}",
+        f"- 记忆冲突：{len((checks['mem_sync'] or {}).get('conflicts') or [])} | 微信主动推送：{'异常' if checks['wechat_fail'] else '正常'}",
+        "",
+        *(f"- {issue}" for issue in checks["decision_issues"]),
         "## 6. 待决记录",
         # The fallback cannot match free-form decisions to later chat. Don't reissue old requests.
         (f"OPEN-DECISIONS.md [看板更新于 {snap.get('open_decisions_mtime', '未知')}]。"
@@ -2675,7 +2693,6 @@ def run_briefing(cfg: dict, *, dry: bool = False, if_due: bool = False, force: b
         slot = slot or (times[0] if times else now_dt.strftime("%H:%M"))
 
     snap = _collect_briefing_snapshot(cfg, slot)
-    checks = snap.get("checks")
     if slot < "16:00":
         try:
             snap["morning_diff"] = evolve_client.format_morning_diff(xc.xiaor_home())
@@ -2731,7 +2748,6 @@ def run_briefing(cfg: dict, *, dry: bool = False, if_due: bool = False, force: b
             f"=== 超算实时只读队列实况（刚刚只读实测，优先级高于旧看板与旧 OPEN-DECISIONS 中的排队记录） ===\n{hpc_live.get('summary') or '(未连通)'}"
             if hpc_live.get("enabled") else ""
         )
-        checks_text = _checks_for_model(checks) if isinstance(checks, dict) and checks else "（未获取巡检数据）"
         snap_parts = [
             f"当前时间：{snap['now_str']}（简报时段：{slot} · {slot_label}）",
         ]
@@ -2754,7 +2770,7 @@ def run_briefing(cfg: dict, *, dry: bool = False, if_due: bool = False, force: b
             f"=== 待拍板复核 ===\n{json.dumps(snap['pending_reviews'], ensure_ascii=False)[:1500]}",
             f"=== 近期微信对话与主动汇报（按时间顺序） ===\n{snap.get('recent_wechat') or '(未读取到对话，勿据旧记录催问)'}",
             f"=== 近 24h 用量 ===\n{snap['usage_24h']['markdown'][:2000]}",
-            f"=== 0-token 巡检健康 ===\n{checks_text}",
+            f"=== 0-token 巡检健康 ===\n{_checks_for_model(snap['checks'])}",
             f"=== 近期巡检记录 ===\n{json.dumps(snap['recent_patrol'][-5:], ensure_ascii=False)}",
         ])
         snap_text = "\n\n".join(snap_parts)
@@ -2786,7 +2802,9 @@ def run_briefing(cfg: dict, *, dry: bool = False, if_due: bool = False, force: b
     if data is None:
         data = _deterministic_briefing(cfg, snap)
 
-    data["wechat_text"] = _with_error_details(data["wechat_text"], checks, max_b)
+    data["wechat_text"] = _with_error_details(data["wechat_text"], snap["checks"], max_b)
+    if alerts := snap["checks"].get("sampling_alerts"):
+        data["wechat_text"] = _clip_utf8(casebook.with_sampling_alerts(data["wechat_text"], alerts), max_b)
 
     if dry:
         out_obj = {

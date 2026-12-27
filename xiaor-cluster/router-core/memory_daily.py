@@ -327,6 +327,35 @@ def backfill(*, days: int = 45, home: Path | None = None, state: Path | None = N
 
 # ---------------------------------------------------------------- receipts
 
+def worker_summary(worker, body):
+    first = next((ln for ln in str(body or "").splitlines() if ln.strip()), "")
+    return _clean(f"{worker}：{first[:180]}") if first else ""
+
+
+def recent_patrol_notes(now, tz, home=None):
+    """Read timestamped machine notes without the chat digest's size/priority limits."""
+    since = now - 86400
+    day = dt.datetime.fromtimestamp(since, tz).date()
+    while day <= dt.datetime.fromtimestamp(now, tz).date():
+        path = daily_path(day.isoformat(), home)
+        try:
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            lines = []
+        for line in lines:
+            match = LINE_RE.match(line)
+            if not match or not match[1] or match[2] not in {"worker", "巡检", "patrol"}:
+                continue
+            try:
+                clock = dt.time.fromisoformat(match[1])
+            except ValueError:
+                continue
+            stamp = dt.datetime.combine(day, clock, tz).timestamp()
+            if since <= stamp <= now:
+                yield stamp, match[2], REF_RE.sub("", match[3])
+        day += dt.timedelta(days=1)
+
+
 def receipts(*, home: Path | None = None, state: Path | None = None) -> dict:
     state = mi.state_dir(state, home=home)
     home = Path(home or xc.xiaor_home())
@@ -343,9 +372,9 @@ def receipts(*, home: Path | None = None, state: Path | None = None) -> dict:
                     "select id,source,worker,body from events where id>? and (source like 'job:%' or "
                     "source like 'worker:%') order by id", (int(cursor),)).fetchall()
             for _id, source, worker, body in rows:
-                first = next((ln for ln in str(body or "").splitlines() if ln.strip()), "")
-                if first:
-                    out["events"] += append([f"{worker}：{first[:180]}"], tag="worker", home=home)
+                summary = worker_summary(worker, body)
+                if summary:
+                    out["events"] += append([summary], tag="worker", home=home)
             with conn:
                 conn.execute("insert or replace into meta values('receipt_event_id',?)",
                              (str(rows[-1][0] if rows else max(int(cursor), 0)),))

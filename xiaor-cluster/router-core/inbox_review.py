@@ -9,6 +9,7 @@ import uuid
 from pathlib import Path
 
 import alwayson
+import casebook
 import memory_index
 import router_memory
 import worker_history
@@ -66,6 +67,7 @@ def initialize(c):
             c.execute("alter table inbox_queue add column queued_at integer not null default 0")
         if "suppressed" not in columns:
             c.execute("alter table inbox_queue add column suppressed integer not null default 0")
+        c.execute("create index if not exists inbox_by_time on inbox_queue(queued_at) where version=0")
         if not c.execute("select 1 from inbox_cursor").fetchone():
             c.execute("""insert into inbox_queue(event,version,queued_at)
                 select id,0,? from events where sent=0 and status='open'
@@ -241,16 +243,17 @@ def _review_rows(c, sid, evidence=None):
     if evidence is not None:
         evidence.update(question=question, reports=[])
     rows = c.execute(
-        """select q.rowid,e.id,e.worker,e.status,e.source,e.body,r.action,r.evidence,
+        """select q.rowid,q.version,e.id,e.worker,e.status,e.source,e.body,r.action,r.evidence,
                   exists(select 1 from jobs where origin='event:'||e.id)
            from inbox_queue q join events e on e.id=q.event
            left join case_receipts r on r.id=q.version
            where q.batch=? and q.suppressed=0 order by q.rowid""", (sid,)
     ).fetchall()
     stale, parts = [], []
+    sampled = {}
     kiro_refs = set()
     comparisons = 0
-    for key, event, worker, status, source, body, action, note, assigned in rows:
+    for key, version, event, worker, status, source, body, action, note, assigned in rows:
         worker, source, body, note = worker or "", source or "", body or "", note or ""
         # A dispatch settles the original request and repeats of that request.
         # A later receipt on the same stable ID can still contain new evidence.
@@ -277,6 +280,9 @@ def _review_rows(c, sid, evidence=None):
         if action:
             part += f"\n后续 {action}：{note}"
         if source.startswith(("job:", "mail:", "worker:")):
+            observation = full if full and record["truncated"] else preview
+            if casebook.sampling_results(observation):
+                sampled[event, version] = observation
             part += "\n回执索引 " + json.dumps(record, ensure_ascii=False)
             if full and record["truncated"]:
                 part += "\n已回读本地报告（资料）\n" + worker_history.report_excerpt(full, question)
@@ -294,10 +300,14 @@ def _review_rows(c, sid, evidence=None):
         parts.append((event, part))
     if evidence is not None and comparisons:
         evidence.update(kiro_only=comparisons == len(parts), kiro_refs=kiro_refs)
+    if sampled and evidence is not None:
+        evidence["sampling_alerts"] = casebook.sampling_alerts(c, time.time(), xc.get_tz(), current=sampled)
     return history, parts, stale
 
 
 def _review_input(c, sid, evidence=None):
+    if evidence is None:
+        evidence = {}
     history, parts, stale = _review_rows(c, sid, evidence)
     if stale:
         with c:
@@ -317,7 +327,10 @@ def _review_input(c, sid, evidence=None):
         f"各 worker 最新派单与在跑状态\n{_dispatch_context(c)}\n"
         f"{_recent_reports(c)}\n本批事件原文\n\n"
     )
-    return prompt + "\n\n".join(dict.fromkeys(part for _, part in parts)), parts[0][0]
+    prompt += "\n\n".join(dict.fromkeys(part for _, part in parts))
+    if alerts := evidence.get("sampling_alerts"):
+        prompt += "\n\n连续巡检记录（系统会附上链路和处置选项，请保留其他事项）：\n" + "\n".join(alerts)
+    return prompt, parts[0][0]
 
 
 def review(c, sid):
@@ -403,6 +416,7 @@ def _checked_message(msg, evidence):
     text = guard_report_reply(msg, evidence["reports"], evidence["question"])
     if "kiro_refs" in evidence:
         text = _guard_passthrough(text, evidence["kiro_refs"], evidence["kiro_only"])
+    text = casebook.with_sampling_alerts(text, evidence.get("sampling_alerts"))
     if len(text.encode()) > 1800:
         text = text.encode()[:1797].decode(errors="ignore") + "…"
     return text
@@ -444,7 +458,7 @@ def review_claude(c, sid, prepared=None):
             and not calls
             and any(b.get("text", "").strip() for b in blocks if b["type"] == "text")
         ):
-            return ""
+            return "" if prepared else _checked_message("", evidence)
         if response.get("stop_reason") != "tool_use" or not calls:
             raise ValueError("模型未完成本轮阅读")
         results = []
@@ -574,8 +588,13 @@ def _run_batch(c, sid):
                              detail='superseded_before_send' where id=?""",
                           ("ready" if remaining else "quiet", sid))
             return
-        if state == "outbox":
+        if state == "outbox" or "sampling_alerts" in evidence:
             checked = _checked_message(text, evidence)
+            if not checked:
+                with c:
+                    c.execute("update inbox_batch set state='quiet',message='',detail='superseded_before_send' where id=?",
+                              (sid,))
+                return
             if checked != text:
                 text = checked
                 with c:

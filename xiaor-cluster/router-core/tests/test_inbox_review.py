@@ -16,6 +16,7 @@ from unittest.mock import patch
 import alwayson
 import casebook
 import inbox_review as inbox
+import memory_daily
 import memory_index
 import router_core
 import router_memory
@@ -78,6 +79,190 @@ class InboxFixture(unittest.TestCase):
 
     def model_config(self):
         (self.root / "model.json").write_text(json.dumps({"model": "test", "token": self.root.name}))
+
+
+class SamplingReviewTests(InboxFixture):
+    def setUp(self):
+        super().setUp()
+        self.replace("xiaor_config.xiaor_home", return_value=self.root)
+
+    def at(self, hour, minute):
+        self.clock.return_value = datetime(2026, 12, 25, hour, minute, tzinfo=timezone.utc).timestamp()
+
+    def test_only_sampling_ratios_affect_streaks(self):
+        for line in ("渠道 #32 12/25 开通", "巡检 #32 额度 1/2", "ccmax 分组 #32 账号 2/2 正常",
+                     "巡检 #32 模型 3/3", "渠道 #32 12/25 采样计划待确认"):
+            with self.subTest(line=line):
+                self.assertEqual(casebook.sampling_results(line), {})
+        for line in ("#32 12/25 采样正常", "#32 12/25 采样 2/2 正常",
+                     "#32 12/25 采样已恢复，无超时", "#32 额度 1/2，完成了 2/2 次采样"):
+            with self.subTest(line=line):
+                self.assertEqual(casebook.sampling_results(line), {"32": ""})
+        self.assertEqual(casebook.sampling_results("#32 12/25 采样 0/2 超时"), {"32": "0/2超时"})
+        self.assertEqual(casebook.sampling_results("#32 12/25 完成 1/2 次采样"), {"32": "1/2少采样"})
+        self.assertEqual(casebook.sampling_results("分组 #32 1/2 采样"), {"32": "1/2少采样"})
+        self.assertEqual(casebook.sampling_results("渠道 #32 超时"), {"32": "超时"})
+        self.assertEqual(casebook.sampling_results("#32 已恢复正常"), {"32": ""})
+
+    def test_month_day_does_not_supply_sample_counts(self):
+        for status, expected in (
+            ("采样", {}), ("采样，无超时", {}), ("采样正常", {"32": ""}),
+            ("采样失败", {"32": "采样失败"}), ("超时", {"32": "超时"}),
+            ("采样超时", {"32": "超时"}), ("1/2 采样完成", {"32": "1/2少采样"}),
+        ):
+            for date in ("12/25", "01/02", "11／30"):
+                with self.subTest(date=date, status=status):
+                    self.assertEqual(casebook.sampling_results(f"#32 {date} {status}"), expected)
+        for reading in ("采样 12/25", "12/25 次采样"):
+            self.assertEqual(casebook.sampling_results("#32 " + reading), {"32": "12/25少采样"})
+
+    def test_incomplete_counts_override_positive_sampling_labels(self):
+        self.gemini.return_value = ("", "low", "quiet")
+        readings = ("12/25 超时", "1/2 采样完成", "1/2 采样成功", "0/2 采样正常", "2/2 采样完成")
+        for n, reading in enumerate(readings, 1):
+            self.at(7 + n, 0)
+            self.event(f"worker:shop-ops:counts-{n}", "#32 " + reading, "shop-ops")
+            inbox.run(self.c)
+            if 2 <= n <= 4:
+                self.assertEqual(self.send.call_count, n - 1)
+                self.assertIn(f"#32 当日已连续 {n} 轮采样异常", self.send.call_args.args[0])
+        self.assertEqual(self.send.call_count, 3)
+        self.assertIn("08:00 超时 → 09:00 1/2少采样 → 10:00 1/2少采样 → 11:00 0/2少采样",
+                      self.send.call_args.args[0])
+        self.assertEqual(casebook.sampling_alerts(self.c, self.clock.return_value, timezone.utc), [])
+
+    def test_fast_sender_uses_receipt_minute_and_keeps_same_round_on_rescan(self):
+        self.at(14, 28)
+        self.event("worker:shop-ops:morning", "08:30 #32 0/3 超时", "shop-ops")
+        self.event("worker:shop-ops:fast", "14:30 #32 1/2 采样成功", "shop-ops")
+        self.gemini.return_value = ("", "low", "quiet")
+        inbox.run(self.c)
+        self.send.assert_called_once()
+        message = self.send.call_args.args[0]
+        self.assertIn("#32 当日已连续 2 轮采样异常", message)
+        self.assertIn("08:30 0/3超时 → 14:28 1/2少采样", message)
+        self.at(14, 35)
+        self.assertEqual(casebook.sampling_alerts(self.c, self.clock.return_value, timezone.utc), [message])
+
+    def test_claude_fallback_preserves_delayed_round_across_midnight(self):
+        self.at(0, 5)
+        self.event("worker:shop-ops:late", "23:50 #32 0/3 超时", "shop-ops")
+        self.event("worker:shop-ops:next", "00:04 #32 1/2 少采样", "shop-ops")
+        self.model_config()
+        self.gemini.side_effect = RuntimeError("offline")
+        self.claude.return_value = {"stop_reason": "tool_use", "content": [
+            {"type": "tool_use", "name": "send_to_owner",
+             "input": {"text": "#32 可能是偶尔波动，先不用管。订单已核对。"}}]}
+        inbox.run(self.c)
+        self.claude.assert_called_once()
+        self.send.assert_called_once()
+        message = self.send.call_args.args[0]
+        for text in (self.claude.call_args.kwargs["prompt"], message):
+            self.assertIn("#32 近24小时已连续 2 轮采样异常", text)
+            self.assertIn("12-24 23:50 0/3超时 → 12-25 00:04 1/2少采样", text)
+            self.assertIn("排查上游或暂缓调度", text)
+        self.assertEqual(message.count("轮采样异常"), 1)
+        self.assertNotIn("偶尔波动", message)
+        self.assertNotIn("先不用管", message)
+        self.assertIn("订单已核对", message)
+
+    def test_repeated_sampling_on_one_worker_case_escalates_from_second_round(self):
+        rounds = [
+            (8, 30, "采样 0/3 全超时"),
+            (14, 28, "0/2 满 45s 无首字超时"),
+            (18, 15, "完成了 1/2 次采样，首选仍是 claude-opus-5.5"),
+        ]
+        drafts = ["首次采样超时。", "目前还不确定 #32 是偶尔波动还是真有故障。",
+                  "订单已核对。另一条只是小提醒，#32 先不用管。"]
+        chain = ["08:30 0/3超时", "14:28 0/2超时", "18:15 1/2少采样"]
+        for n, (hour, minute, reading) in enumerate(rounds, 1):
+            self.at(hour, minute)
+            body = "「ccmax反代pro」(#10) 的「考拉1.05自营无兜底」(#32) " + reading
+            casebook.typed(self.c, "shop-ops", "ccmax", "notice", body)
+            self.gemini.return_value = (drafts[n - 1], "normal", "review")
+            inbox.run(self.c)
+            self.assertEqual(self.send.call_count, n)
+            message = self.send.call_args.args[0]
+            if n == 1:
+                self.assertEqual(message, drafts[0])
+                continue
+            for text in (self.gemini.call_args.args[0], message):
+                self.assertIn(f"渠道 #32 当日已连续 {n} 轮采样异常", text)
+                self.assertIn(" → ".join(chain[:n]), text)
+                self.assertIn("排查", text)
+                self.assertIn("暂缓调度", text)
+                self.assertNotIn("渠道 #10 当日", text)
+            self.assertNotIn("偶尔波动", message)
+            self.assertNotIn("先不用管", message)
+            self.assertEqual(message.count("轮采样异常"), 1)
+        self.assertIn("订单已核对", message)
+        self.assertEqual(self.c.execute("select count(*) from jobs").fetchone()[0], 0)
+
+    def test_daily_history_and_queue_only_round_survive_quiet_review_and_recheck(self):
+        self.at(14, 28)
+        path = memory_daily.daily_path("2026-12-25")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("- 08:30 〔worker〕shop-ops：#32 3/3 全超时\n"
+                        "- 09:00 〔对话〕#32 0/3 超时\n"
+                        "- 10:30 〔巡检〕#320 采样失败\n"
+                        "- 19:00 〔巡检〕#32 采样正常\n", encoding="utf-8")
+        self.event("mail:ccmax.msg", "#32 完成 1/2 次采样", "shop-ops")
+        self.gemini.return_value = ("", "low", "quiet")
+        self.blocked.return_value = True
+        inbox.run(self.c)
+        self.send.assert_not_called()
+        self.blocked.return_value = False
+        inbox.run(self.c)
+        self.send.assert_called_once()
+        message = self.send.call_args.args[0]
+        self.assertEqual(message.count("当日已连续 2 轮采样异常"), 1)
+        self.assertIn("08:30 3/3超时 → 14:28 1/2少采样", message)
+        self.event("job:other", "#320 采样 2/2 成功", "shop-ops")
+        inbox.run(self.c)
+        self.send.assert_called_once()
+
+    def test_recovery_resets_only_its_own_channel(self):
+        self.gemini.return_value = ("", "low", "quiet")
+        for hour, body in [(8, "#32 采样失败；#33 采样失败"),
+                           (9, "#32 12/25 采样 2/2 正常，无超时；巡检 #33 模型 2/2 正常"),
+                           (10, "#32 0/2 超时；#33 采样不全")]:
+            self.at(hour, 0)
+            self.event(f"worker:shop-ops:round-{hour}", body, "shop-ops")
+            inbox.run(self.c)
+        self.send.assert_called_once()
+        message = self.send.call_args.args[0]
+        self.assertIn("#33 当日已连续 2 轮采样异常", message)
+        self.assertNotIn("#32", message)
+
+    def test_expired_receipt_is_not_retimed_when_queue_catches_up(self):
+        self.at(8, 30)
+        self.clock.return_value -= 86400
+        casebook.typed(self.c, "shop-ops", "expired", "notice", "#32 0/3 全超时")
+        self.at(14, 28)
+        inbox.collect(self.c)
+        self.at(18, 15)
+        self.event("worker:shop-ops:today", "#32 1/2 少采样", "shop-ops")
+        self.gemini.return_value = ("", "low", "quiet")
+        inbox.run(self.c)
+        self.gemini.assert_called_once()
+        self.send.assert_not_called()
+        self.assertNotIn("轮采样异常", self.gemini.call_args.args[0])
+
+    def test_delayed_batch_orders_round_clocks_and_drops_recovered_chain_before_send(self):
+        self.at(18, 20)
+        for i, reading in enumerate(("18:15 #32 1/2 少采样", "08:30 #32 0/3 超时", "14:28 #32 0/2 超时")):
+            self.event(f"worker:shop-ops:delayed-{i}", reading, "shop-ops")
+        self.blocked.return_value = True
+        self.gemini.return_value = ("#32 先不用管。#42 的订单已核对。", "normal", "review")
+        inbox.run(self.c)
+        draft = self.c.execute("select message from inbox_batch").fetchone()[0]
+        self.assertIn("当日已连续 3 轮采样异常", draft)
+        self.assertIn("08:30 0/3超时 → 14:28 0/2超时 → 18:15 1/2少采样", draft)
+        self.at(19, 0)
+        self.event("worker:shop-ops:recovered", "#32 2/2 采样正常", "shop-ops")
+        self.blocked.return_value = False
+        inbox.run(self.c)
+        self.send.assert_called_once_with("#42 的订单已核对。")
 
 
 class KiroBillingTests(InboxFixture):

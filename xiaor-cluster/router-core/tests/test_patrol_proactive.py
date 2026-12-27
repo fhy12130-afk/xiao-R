@@ -11,7 +11,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 import alwayson
+import casebook
+import memory_daily
 import patrol
+import router_core
 import session_history
 
 
@@ -89,6 +92,136 @@ class ProactivePatrolTests(unittest.TestCase):
 
     def rows(self):
         return [json.loads(line) for line in self.failures.read_text(encoding="utf-8").splitlines()]
+
+    def test_sampling_decision_follows_each_new_round_even_within_push_cooldown(self):
+        self.model.return_value = {"notify": False, "wechat_text": "#32 可能只是偶尔波动，先不用管。",
+                                   "board_line": "#32 先不用管。#32 14:28 采样 0/2 超时，建议排查上游。"}
+        times = [(8, 30), (14, 28), (18, 15)]
+        results = ["0/3 超时", "0/2 超时", "1/2 少采样"]
+        trail = ["08:30 0/3超时", "14:28 0/2超时", "18:15 1/2少采样"]
+        with patch.object(router_core, "STATE", self.state), closing(router_core.db()) as c:
+            for n, (hour, minute) in enumerate(times, 1):
+                now = datetime(2026, 12, 25, hour, minute, tzinfo=timezone.utc).timestamp()
+                with patch("time.time", return_value=now):
+                    body = f"ccmax 分组 #32 {results[n - 1]}"
+                    casebook.typed(c, "shop-ops", f"round-{n}", "notice", body)
+                    result = self.report()
+                    if n == 1:
+                        self.assertEqual(result["tier"], "clean")
+                        self.push.assert_not_called()
+                        self.model.assert_not_called()
+                        continue
+                    self.assertEqual(result["tier"], "decision")
+                    self.assertEqual(self.push.call_count, n - 1)
+                    for text in (self.model.call_args.args[3], result["board_line"], self.push.call_args.args[1]):
+                        self.assertIn(f"#32 当日已连续 {n} 轮采样异常", text)
+                        self.assertIn(" → ".join(trail[:n]), text)
+                        self.assertIn("排查", text)
+                        self.assertIn("暂缓调度", text)
+                        self.assertNotIn("偶尔波动", text)
+                        self.assertNotIn("先不用管", text)
+                    if n == 2:
+                        self.assertIn("#32 14:28 采样 0/2 超时", result["board_line"])
+                        day = memory_daily.daily_path("2026-12-25")
+                        day.parent.mkdir(parents=True, exist_ok=True)
+                        day.write_text("".join(
+                            f"- 14:{minute} 〔{tag}〕{result['board_line']}\n"
+                            for minute, tag in ((30, "巡检"), (31, "patrol"), (32, "worker"))
+                        ), encoding="utf-8")
+                    with patch("time.time", return_value=now + 600):
+                        repeated = self.report()
+                    self.assertIn(f"#32 当日已连续 {n} 轮采样异常", repeated["board_line"])
+                    self.assertEqual(self.model.call_count, n - 1)
+                    self.assertEqual(self.push.call_count, n - 1)
+        self.remediate.assert_not_called()
+
+    def test_sampling_midnight_and_expiring_first_round_do_not_restart_cooldown(self):
+        day = memory_daily.daily_path("2026-12-20")
+        day.parent.mkdir(parents=True, exist_ok=True)
+        day.write_text("- 00:10 〔巡检〕#32 0/3 超时\n"
+                       "- 22:00 〔巡检〕#32 0/2 超时\n"
+                       "- 23:50 〔巡检〕#32 1/2 少采样\n", encoding="utf-8")
+        midnight = datetime(2026, 12, 21, tzinfo=timezone.utc).timestamp()
+        for offset, label in [(-5, "当日已连续 3"), (5, "近24小时已连续 3"), (11, "近24小时已连续 2")]:
+            with self.subTest(offset=offset), patch("time.time", return_value=midnight + offset * 60):
+                result = self.report()
+                self.assertIn(f"#32 {label} 轮采样异常", result["board_line"])
+                self.model.assert_called_once()
+                self.push.assert_called_once()
+        memory_daily.daily_path("2026-12-21").write_text("- 00:20 〔巡检〕#32 1/2 少采样\n", encoding="utf-8")
+        with patch("time.time", return_value=midnight + 1200):
+            self.report()
+        self.assertEqual(self.model.call_count, 2)
+        self.assertEqual(self.push.call_count, 2)
+        self.assertIn("12-21 00:20 1/2少采样", self.push.call_args.args[1])
+
+    def test_earlier_identical_daily_round_is_not_a_delayed_receipt_copy(self):
+        day = memory_daily.daily_path("2026-12-20")
+        day.parent.mkdir(parents=True, exist_ok=True)
+        day.write_text("- 08:30 〔worker〕shop-ops：#32 0/2 超时\n"
+                       "- 11:15 〔worker〕shop-ops：#32 0/2 超时\n", encoding="utf-8")
+        with patch.object(router_core, "STATE", self.state), closing(router_core.db()) as c, \
+                patch("time.time", return_value=self.now - 3600):
+            casebook.typed(c, "shop-ops", "sample", "notice", "#32 0/2 超时\n其它详情")
+        self.report(no_llm=True)
+        self.push.assert_called_once()
+        text = self.push.call_args.args[1]
+        self.assertIn("#32 当日已连续 2 轮采样异常", text)
+        self.assertIn("08:30 0/2超时 → 11:00 0/2超时", text)
+        self.assertNotIn("11:15", text)
+
+    def test_later_identical_worker_round_survives_each_receipts_copy_window(self):
+        day = memory_daily.daily_path("2026-12-20")
+        day.parent.mkdir(parents=True, exist_ok=True)
+        day.write_text("- 08:45 〔worker〕shop-ops：#32 0/2 超时\n"
+                       "- 10:15 〔worker〕shop-ops：#32 0/2 超时\n"
+                       "- 11:30 〔worker〕shop-ops：#32 0/2 超时\n", encoding="utf-8")
+        with patch.object(router_core, "STATE", self.state), closing(router_core.db()) as c:
+            for minutes_ago in (210, 120):
+                with patch("time.time", return_value=self.now - minutes_ago * 60):
+                    casebook.typed(c, "shop-ops", f"round-{minutes_ago}", "notice", "#32 0/2 超时")
+        result = self.report(no_llm=True)
+        self.assertEqual(result["tier"], "decision")
+        self.push.assert_called_once()
+        text = self.push.call_args.args[1]
+        self.assertIn("#32 当日已连续 3 轮采样异常", text)
+        self.assertIn("08:30 0/2超时 → 10:00 0/2超时 → 11:30 0/2超时", text)
+
+    def test_fast_daily_clock_crossing_midnight_stays_on_receipt_day(self):
+        day = memory_daily.daily_path("2026-12-20")
+        day.parent.mkdir(parents=True, exist_ok=True)
+        day.write_text("- 22:00 〔巡检〕#32 0/3 超时\n"
+                       "- 23:59 〔worker〕shop-ops：00:01 #32 1/2 采样正常\n", encoding="utf-8")
+        with patch("time.time", return_value=self.now + 12 * 3600 - 60):
+            text = self.report(no_llm=True)["board_line"]
+        self.assertIn("#32 当日已连续 2 轮采样异常", text)
+        self.assertIn("22:00 0/3超时 → 23:59 1/2少采样", text)
+
+    def test_sampling_uses_rolling_day_and_skips_delayed_daily_copy(self):
+        previous = memory_daily.daily_path("2026-12-19")
+        previous.parent.mkdir(parents=True, exist_ok=True)
+        previous.write_text("- 11:59 〔worker〕shop-ops：#32 0/3 超时\n"
+                            "- 23:00 〔worker〕shop-ops：#32 2/2 满 45s 无首字超时\n", encoding="utf-8")
+        memory_daily.daily_path("2026-12-20").write_text(
+            "- 11:15 〔worker〕shop-ops：#32 1/2 少采样\n", encoding="utf-8")
+        with patch.object(router_core, "STATE", self.state), closing(router_core.db()) as c, \
+                patch("time.time", return_value=self.now - 3600):
+            casebook.typed(c, "shop-ops", "sample", "notice", "#32 1/2 少采样")
+        self.assertEqual(self.report(dry=True)["tier"], "decision")
+        self.push.assert_not_called()
+        self.report(no_llm=True)
+        self.push.assert_called_once()
+        text = self.push.call_args.args[1]
+        self.assertIn("#32 近24小时已连续 2 轮采样异常", text)
+        self.assertIn("12-19 23:00 2/2超时 → 12-20 11:00 1/2少采样", text)
+        self.assertNotIn("当日", text)
+        with patch.object(session_history, "recent_wechat", return_value=[]), \
+                patch.object(alwayson, "list_pending_reviews", return_value=[]), redirect_stdout(io.StringIO()) as preview:
+            self.assertEqual(patrol.run_briefing(self.cfg, dry=True, no_llm=True, as_json=True, slot="23:00"), 0)
+        briefing = json.loads(preview.getvalue())["wechat_text"]
+        self.assertEqual(briefing.count(text), 1)
+        self.assertNotIn("巡检提醒：。", briefing)
+        self.model.assert_not_called()
 
     def test_missing_cause_read_by_alert_id_before_review_and_delivery(self):
         patrol.evolve_client.emit_alert(self.home, "error", "probe", "接口探测失败", "未附报错",

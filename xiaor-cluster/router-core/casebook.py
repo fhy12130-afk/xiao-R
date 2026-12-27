@@ -1,8 +1,10 @@
 """Correlate worker receipts with the existing event and phone-choice IDs."""
+from datetime import datetime, timedelta
 import json
 import re
 import time
 
+import memory_daily
 import memory_index
 
 
@@ -13,6 +15,7 @@ def initialize(c):
         action text not null, actor text not null, evidence text not null, at integer not null,
         until_at integer not null default 0, unique(event,choice,action,actor,evidence,until_at));
     create index if not exists case_receipts_by_event on case_receipts(event,choice,action);
+    create index if not exists case_receipts_by_time on case_receipts(at);
     create table if not exists case_handoffs(
         id integer primary key, event integer not null, worker text not null, task text not null,
         actor text not null, authorization text not null, state text not null default 'waiting', detail text not null default '',unique(event,worker,task));
@@ -45,6 +48,201 @@ def receipt(c, event, choice, action, actor, evidence, until=0):
     c.execute("""insert or ignore into case_receipts(event,choice,action,actor,evidence,at,until_at)
               values(?,?,?,?,?,?,?)""",
               (event, choice, action, actor, evidence, int(time.time()), until))
+
+
+_CHANNEL = re.compile(r"[#＃](\d{1,10})(?!\d)")
+_SAMPLES = re.compile(r"(?<![\d./])(\d{1,5})\s*[/／]\s*(\d{1,5})(?![\d./])")
+_MONTH_DAY = re.compile(r"(?:0[1-9]|1[0-2])[/／](?:0[1-9]|[12]\d|3[01])(?!\d)")
+_COUNT_PREFIX = re.compile(r"采样(?:次数|数|结果)?\s*[:：=]?\s*(?:完成了?|成功)?\s*$")
+_SAMPLE_FAILURE = r"采样\s*(?:不全|不完整|不足|未完成|失败|异常)"
+_SAMPLE_RECOVERY = r"采样\s*(?:已恢复|正常|成功|完成|齐全)"
+_COUNT_SUFFIX = re.compile(
+    rf"(?:次\s*采样|少采样|采样\s*(?:$|[，,]|超时)|{_SAMPLE_FAILURE}|{_SAMPLE_RECOVERY}|"
+    r"(?:次\s*)?(?:全部?|均|满\s*\d+\s*(?:s|秒))?\s*(?:无首字节?)?(?:超时|timed?\s*out))", re.I
+)
+_TIMEOUT = re.compile(r"超时|timed?\s*out", re.I)
+_INCOMPLETE = re.compile(rf"少采样|{_SAMPLE_FAILURE}|未采满|漏采")
+_RECOVERED = re.compile(rf"{_SAMPLE_RECOVERY}|已恢复正常")
+_ROUND_TIME = re.compile(r"^\s*(?:[\w.-]+：\s*)?[【\[]?([01]?\d|2[0-3]):([0-5]\d)(?!\d)")
+_CLOCK_SKEW = timedelta(minutes=5)
+_WORKER_COPY_MINUTES = 15
+
+
+def _sample_count(detail):
+    # Prefer an explicitly labelled measurement over a date or another metric.
+    candidate = None
+    for match in _SAMPLES.finditer(detail):
+        if _COUNT_PREFIX.search(detail[:match.start()]):
+            return match
+        suffix = detail[match.end():].lstrip()
+        # A bare MM/DD before a status is a date. Explicit counts such as
+        # "采样 12/25" and "12/25 次采样" still carry measurement evidence.
+        if _MONTH_DAY.fullmatch(match[0]) and not suffix.startswith("次"):
+            continue
+        if _COUNT_SUFFIX.match(suffix):
+            candidate = match
+    return candidate
+
+
+def sampling_results(report):
+    """One result per channel per report. Empty result means a verified recovery."""
+    # A copied notification includes the model's own summary after the trail.
+    # Neither part is a new observation, even if it spans several sentences.
+    if re.search(r"连续\s*\d+\s*轮采样异常", report):
+        return {}
+    results = {}
+    for line in re.split(r"[。\n；;]", report):
+        # A parent (e.g. #10) and a sampled group (#32) can share a line.
+        fields = _CHANNEL.split(line)
+        for channel, detail in zip(fields[1::2], fields[2::2]):
+            detail = re.sub(r"(?:没有|未发生|无|未|零|(?<!\d)0\s*次)\s*超时|超时\s*[:：=]?\s*0\s*次", "", detail)
+            timeout = _TIMEOUT.search(detail)
+            counts = _sample_count(detail)
+            sampled = re.search(r"采样|首字|漏采|未采满", detail)
+            # Keep direct status reports, but a generic channel label cannot
+            # turn a date, quota or account ratio into a measurement.
+            status = detail.strip(" )）:：")
+            date = _MONTH_DAY.match(status)
+            if date:
+                status = status[date.end():].lstrip(" :：")
+            direct_timeout = _TIMEOUT.match(status) and (date or re.search(r"巡检|分组|渠道|ccmax", line, re.I))
+            if not (sampled or counts or status == "已恢复正常" or direct_timeout):
+                continue
+            ratio = ""
+            short = False
+            if counts:
+                done, total = map(int, counts.groups())
+                if not total or done > total:
+                    continue
+                ratio = f"{done}/{total}"
+                short = done < total
+            if timeout:
+                results[channel] = ratio + "超时"
+            elif short or _INCOMPLETE.search(detail):
+                results[channel] = ratio + ("采样失败" if "失败" in detail else "少采样")
+            elif ratio or _RECOVERED.search(detail):
+                results[channel] = ""
+    return results
+
+
+def _sampling_reports(c, since, now):
+    """Use the worker's receipt clock, or the queue clock for unversioned reports."""
+    if c is None:
+        return
+    tables = {r[0] for r in c.execute("select name from sqlite_master where type='table'")}
+    if not {"events", "case_receipts"} <= tables:
+        return
+    for event, version, stamp, worker, body, mirror in c.execute("""
+            select e.id,r.id,r.at,e.worker,r.evidence,
+                e.source like 'worker:%' and r.evidence=e.body and
+                r.id=(select min(id) from case_receipts where event=e.id)
+            from case_receipts r join events e on e.id=r.event
+            where r.at between ? and ? and r.actor=e.worker order by r.at,r.id""", (since, now)):
+        yield (event, 0 if mirror else version), stamp, worker, body
+    if "inbox_queue" in tables:
+        # Even an expired first receipt must not reappear under a later queue time.
+        for event, stamp, worker, body in c.execute("""
+                select e.id,q.queued_at,e.worker,e.body from inbox_queue q join events e on e.id=q.event
+                where q.version=0 and q.queued_at between ? and ?
+                and (e.source like 'worker:%' or e.source like 'job:%' or e.source like 'mail:%')
+                and not (e.source like 'worker:%' and exists (
+                    select 1 from case_receipts r where r.id=(select min(id) from case_receipts where event=e.id)
+                    and r.actor=e.worker and r.evidence=e.body))
+                order by q.queued_at,q.rowid""", (since, now)):
+            yield (event, 0), stamp, worker, body or ""
+
+
+def sampling_incidents(c, now, tz, *, current=None):
+    """Map each channel's latest failing round to its rolling 24h alert."""
+    since = now - 86400
+    rounds = {}
+    receipt_minutes = {}
+
+    def record(stamp, body, key=None):
+        # Queue collection can catch up on several explicitly timed rounds at once.
+        if match := _ROUND_TIME.match(body):
+            # Infer the day allowing a slightly fast sender, even across midnight.
+            # Anchor future readings to receipt time so later scans keep the same key.
+            latest = datetime.fromtimestamp(stamp, tz) + _CLOCK_SKEW
+            measured = latest.replace(hour=int(match[1]), minute=int(match[2]), second=0, microsecond=0)
+            if measured > latest:
+                measured -= timedelta(days=1)
+            stamp = min(stamp, measured.timestamp())
+            if not since <= stamp <= now:
+                return
+        for channel, result in sampling_results(body).items():
+            # Daily notes have minute precision. Mirrors and retries aren't new rounds.
+            minute = int(stamp // 60)
+            observations = rounds.setdefault(channel, {})
+            if minute not in observations or (key is not None and stamp >= observations[minute][0]):
+                observations[minute] = (stamp, result, key)
+
+    for key, stamp, worker, body in _sampling_reports(c, since, now):
+        if not key[1] and _CHANNEL.search(body):
+            summary = memory_daily.worker_summary(worker, body)
+            receipt_minutes.setdefault(summary, []).append(int(stamp // 60))
+        record(stamp, current.get(key, body) if current else body, key)
+    for stamp, tag, body in memory_daily.recent_patrol_notes(now, tz):
+        if tag == "worker" and any(0 <= stamp // 60 - minute <= _WORKER_COPY_MINUTES
+                                   for minute in receipt_minutes.get(body, ())):
+            continue  # A delayed copy must be close to a matching receipt.
+        record(stamp, body)
+
+    incidents = {}
+    for channel, observations in rounds.items():
+        ordered = sorted(observations.values(), reverse=True)
+        if current is not None and ordered[0][2] not in current:
+            continue
+        chain = []
+        for stamp, result, _ in ordered:
+            if not result:
+                break
+            chain.append((datetime.fromtimestamp(stamp, tz), result))
+        if len(chain) < 2:
+            continue
+        today = chain[-1][0].date() == datetime.fromtimestamp(now, tz).date()
+        period, fmt = ("当日", "%H:%M") if today else ("近24小时", "%m-%d %H:%M")
+        trail = " → ".join(f"{at.strftime(fmt)} {result}" for at, result in reversed(chain))
+        key = f"sampling:{channel}:{max(observations)}"
+        incidents[key] = f"渠道 #{channel} {period}已连续 {len(chain)} 轮采样异常，建议排查上游或暂缓调度。{trail}。"
+    return incidents
+
+
+def sampling_alerts(c, now, tz, *, current=None):
+    """Inbox reviews only surface their own latest round."""
+    return list(sampling_incidents(c, now, tz, current=current).values())
+
+
+_SAMPLING_PREFIX = re.compile(
+    r"^(?:渠道 #\d+ (?:当日|近24小时)已连续 \d+ 轮采样异常，建议排查上游或暂缓调度。[^\n]*(?:\n|$))+"
+)
+
+
+def with_sampling_alerts(text, alerts):
+    """Keep independent results, including when a reviewer downplays a repeated failure."""
+    if alerts is None:
+        return text
+    # An earlier outbox draft may be overtaken by a recovery before delivery.
+    text = _SAMPLING_PREFIX.sub("", text or "")
+    if not alerts:
+        return text
+    affected = set()
+    for alert in alerts:
+        text = text.replace(alert, "")
+        affected.update(_CHANNEL.findall(alert))
+    parts = re.split(r"(?<=[。！？!?；;\n])", text)
+    kept = []
+    in_scope = True
+    for part in parts:
+        channels = set(_CHANNEL.findall(part))
+        if channels:
+            in_scope = bool(channels & affected)
+        elif "采样" in part:
+            in_scope = True
+        if in_scope and re.search(r"偶尔波动|偶发波动|先不用管|只是小提醒", part):
+            continue
+        kept.append(part)
+    return "\n".join([*alerts, "".join(kept).strip()]).strip()
 
 
 def choices(c, owner=None):
