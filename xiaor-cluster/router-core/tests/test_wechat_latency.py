@@ -12,6 +12,113 @@ import router_core as router
 from tests.test_confirmed_dispatch import plan
 
 
+class ChatContextTests(unittest.TestCase):
+    def test_session_budget_keeps_complete_latest_ids_for_multiple_workers(self):
+        def sessions(root, worker, session, cursor):
+            return {"sessions": [
+                {"session": f"{worker}/{i}/" + "会" * 160, "opening": "标题" * 50}
+                for i in range(3)
+            ]}
+
+        with patch("alwayson.xc.load_config", return_value={"heavy_workers": {"a": {}, "b": {}, "c": {}}}), \
+                patch("alwayson.xc.xiaor_home", return_value=Path("/offline")), \
+                patch("worker_history.history", side_effect=sessions) as history:
+            hints = alwayson._recent_worker_sessions_hint(["a", "b", "c", "skip"])
+        self.assertEqual(history.call_count, 3)
+        self.assertLessEqual(len(json.dumps(hints, ensure_ascii=False, separators=(",", ":"))), 1100)
+        for worker in ("a", "b", "c"):
+            self.assertEqual(hints[worker][0]["session"], worker + "/0/" + "会" * 160)
+
+    def test_shortcuts_only_advertise_available_queries(self):
+        guide = alwayson._chat_query_guide({"report", "read_file"})
+        self.assertIn("report(name)", guide)
+        self.assertIn("read_file(path, start)", guide)
+        for name in ("live_state", "worker_sessions", "worker_conversation", "find_text"):
+            self.assertNotIn(name, guide)
+
+    def test_long_receipts_share_budget_without_changing_source_data(self):
+        content = '开头' + '"\n\\' * 1000 + '结论'
+        rows = [
+            {"tool": "report", "ok": True, "result": content},
+            {"tool": "read_file", "ok": True, "result": {"path": "笔记", "text": "行" * 4000}},
+            {"tool": "assign", "ok": False, "job_id": "demo", "result": "未完成"},
+        ]
+        packed = alwayson._chat_results_json(rows, 1200)
+        self.assertLessEqual(len(packed), 1200)
+        first, second, last = json.loads(packed)
+        self.assertTrue(first["result"].startswith("开头"))
+        self.assertTrue(first["result"].endswith("结论"))
+        self.assertIn("笔记", second["result"])
+        for row in (first, second):
+            self.assertIn("已截断", row["result"])
+        self.assertEqual(last, rows[2])
+        self.assertEqual(rows[0]["result"], content)
+        self.assertEqual(json.loads(alwayson._chat_results_json(rows, 18000)), rows)
+
+    def test_oversized_error_only_receipts_keep_cause_and_later_results(self):
+        error = "参数无效" + '"\n\\' * 1000 + "缺少路径"
+        rows = [
+            {"tool": "read_file", "ok": False, "error": error},
+            {"tool": "report", "error": {"reason": "看板不可用", "detail": "长" * 3000}},
+            {"tool": "list_timers", "ok": True, "result": []},
+        ]
+        packed = alwayson._chat_results_json(rows, 500)
+        self.assertLessEqual(len(packed), 500)
+        invalid, failed, last = json.loads(packed)
+        self.assertEqual(invalid["tool"], "read_file")
+        self.assertIs(invalid["ok"], False)
+        self.assertTrue(invalid["error"].startswith("参数无效"))
+        self.assertTrue(invalid["error"].endswith("缺少路径"))
+        self.assertEqual(failed["tool"], "report")
+        self.assertIn("看板不可用", failed["error"])
+        self.assertNotIn("ok", failed)
+        for row in (invalid, failed):
+            self.assertNotIn("result", row)
+            self.assertIn("已截断", row["error"])
+        self.assertEqual(last, rows[2])
+        self.assertEqual(rows[0]["error"], error)
+
+    def test_oversized_metadata_keeps_tool_and_error_without_requiring_status(self):
+        metadata = "详情" * 2000
+        for receipt in (
+            {"tool": "assign", "error": "拒绝派工", "result": None},
+            {"tool": "read_file", "ok": False, "error": "读取失败"},
+            {"tool": "report", "result": "查无数据"},
+            {"tool": "find_text"},
+        ):
+            with self.subTest(tool=receipt["tool"]):
+                row = {**receipt, "metadata": metadata}
+                packed = alwayson._chat_results_json([row], 100)
+                self.assertLessEqual(len(packed), 100)
+                self.assertEqual(json.loads(packed), [receipt])
+                self.assertEqual(row["metadata"], metadata)
+
+    def test_long_tool_name_and_error_share_space_with_result(self):
+        row = {"tool": "查询" + "名" * 1000 + "工具", "ok": False,
+               "error": "拒绝" + "原因" * 1000 + "只读", "result": "未执行"}
+        packed = alwayson._chat_results_json([row], 200)
+        self.assertLessEqual(len(packed), 200)
+        receipt, = json.loads(packed)
+        self.assertTrue(receipt["tool"].startswith("查询"))
+        self.assertTrue(receipt["tool"].endswith("工具"))
+        self.assertTrue(receipt["error"].startswith("拒绝"))
+        self.assertTrue(receipt["error"].endswith("只读"))
+        self.assertIs(receipt["ok"], False)
+        self.assertEqual(receipt["result"], "未执行")
+
+    def test_tight_budget_prioritizes_tool_and_failure_over_large_result(self):
+        row = {"tool": "sql", "ok": False, "error": "失败" + "行" * 100, "result": "项" * 500}
+        for limit in (32, 42, 64, 128):
+            with self.subTest(limit=limit):
+                packed = alwayson._chat_results_json([row], limit)
+                self.assertLessEqual(len(packed), limit)
+                receipt, = json.loads(packed)
+                self.assertEqual(receipt["tool"], "sql")
+                self.assertTrue(receipt["error"].startswith("失败"))
+                if limit >= 42:
+                    self.assertIs(receipt["ok"], False)
+
+
 class WechatFixture(unittest.TestCase):
     def replace(self, change):
         self.addCleanup(change.stop)
@@ -111,6 +218,64 @@ class WechatChatTests(WechatFixture):
         self.assertEqual(self.flag("--lock-wait"), "1800")
         self.assertEqual(self.flag("--lane"), "selftask")
         self.assertIn("快照", self.prompts[0])
+
+    def test_interactive_shortcuts_cover_terminal_and_read_only_wechat(self):
+        self.ask(plan("收到"), origin="terminal")
+        terminal, = self.prompts
+        self.assertIn("独立只读检查合成一条命令", terminal)
+        self.assertIn("agentctl progress", terminal)
+        self.assertIn("派工前必须先自行核实", terminal)
+        self.ask(plan("收到"), text="仅讨论方案与只读查询，查一下现状")
+        readonly, = self.prompts
+        self.assertIn("--no-tools", self.commands[0])
+        self.assertIn("现状查询先调 live_state", readonly)
+        self.assertNotIn("agentctl progress", readonly)
+        self.assertNotIn("- assign(", readonly)
+        for prompt in (terminal, readonly):
+            for part in ("一次 actions（最多 6 项）", "不重复读取同一文件", "等回执再做",
+                         "report(name)", "worker_conversation(worker, session)", "find_text(dir, text)",
+                         "先读原文", "memory_search", "memory_get"):
+                self.assertIn(part, prompt)
+        self.live.assert_called_once_with("all", fresh=False)
+        self.sessions.assert_called_once_with(["demo"])
+
+    def test_one_batch_reads_each_file_range_and_search_only_once(self):
+        first = ("read_file", {"path": "notes", "start": 1})
+        same = ("read_file", {"start": 1, "path": "notes"})
+        next_page = ("read_file", {"path": "notes", "start": 301})
+        search = ("find_text", {"dir": "docs", "text": "进展"})
+        actions = [first, same, next_page, search, search, first]
+        with patch("router_core.tool", side_effect=["第一页结果", "第二页结果", "命中结果"]) as tool:
+            reply = self.ask(plan("", actions), plan("查完了"), origin="terminal")
+        self.assertEqual(reply, "查完了")
+        self.assertEqual([c.args[1:3] for c in tool.call_args_list], [first, next_page, search])
+        for result in ("第一页结果", "第二页结果", "命中结果"):
+            self.assertEqual(self.prompts[1].count(result), 1)
+        self.live.assert_called_once_with("all", fresh=False)
+        self.sessions.assert_called_once_with(["demo"])
+
+    def test_failed_reads_writes_and_new_hops_require_new_results(self):
+        read = ("read_file", {"path": "notes"})
+        write = ("mute_monitor", {"host": "demo"})
+        first = plan("", [read, read, write, read])
+        results = [{"ok": False}, "修改前", "已静音", "修改后", "重新核实"]
+        with patch("router_core.tool", side_effect=results) as tool:
+            self.ask(first, plan("", [read]), {"ok": True, "text": "完成"})
+        self.assertEqual([c.args[1:3] for c in tool.call_args_list], [read, read, write, read, read])
+        for text in results[1:]:
+            self.assertIn(text, self.prompts[2])
+
+    def test_large_read_does_not_hide_later_errors_or_final_receipts(self):
+        first = plan("", [("read_file", {"path": "notes"}), ("report", {"name": "demo"})])
+        second = plan("", [("list_timers", {})])
+        results = [{"text": "内容\n" * 7000}, {"ok": False, "error": "看板不可用"}, "暂无提醒"]
+        with patch("router_core.tool", side_effect=results):
+            self.ask(first, second, {"ok": True, "text": "看板不可用"})
+        for prompt in self.prompts[1:]:
+            self.assertIn("结果已截断", prompt)
+            self.assertIn("看板不可用", prompt)
+        self.assertIn("暂无提醒", self.prompts[2])
+        self.assertIn("--no-tools", self.commands[2])
 
     def test_explicit_model_lock_and_followup_overrides(self):
         with patch.dict(os.environ, ROUTER_GEMINI_MODEL="primary", ROUTER_GEMINI_LOCK_WAIT="31",

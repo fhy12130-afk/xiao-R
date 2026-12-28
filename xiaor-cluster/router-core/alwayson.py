@@ -1885,8 +1885,82 @@ def _live_worker_pause_line(workers_list):
     return "；".join(parts) if parts else "无已注册 worker"
 
 
+def _compact_json(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+_CHAT_TRUNCATION = "…[结果已截断]…"
+
+
+def _chat_excerpt(raw, allowance):
+    """按 JSON 转义后的长度保留开头的来源和末尾的结论。"""
+    marker = _CHAT_TRUNCATION if allowance >= len(_CHAT_TRUNCATION) + 5 else "…"
+    size = min(allowance - len(marker) - 2, len(raw))
+    while True:
+        head = size - size // 3
+        excerpt = raw[:head] + marker + raw[len(raw) - size // 3:]
+        used = len(_compact_json(excerpt))
+        if used <= allowance:
+            return excerpt, used
+        size -= min((size + 1) // 2, used - allowance)
+
+
+def _chat_receipt_json(row, budget):
+    """超长回执优先保留工具名、状态和错误原因，缺失的字段不补造。"""
+    if not isinstance(row, dict):
+        row = {"result": row}
+    fields = [key for key in ("error", "result") if key in row]
+    summary = {**row, **dict.fromkeys(fields, "")}
+    if len(_compact_json(summary)) + len(_CHAT_TRUNCATION) * len(fields) > budget:
+        # 元数据过长时只留核心字段，工具名也参与分配，避免挤掉错误信息。
+        if "tool" in row:
+            fields.insert(0, "tool")
+        summary = dict.fromkeys(fields, "")
+        if "ok" in row:
+            summary["ok"] = row["ok"]
+        if "error" in fields and "result" in fields and len(_compact_json(summary)) + len(fields) > budget:
+            del summary["result"]
+            fields.remove("result")
+        if len(_compact_json(summary)) + len(fields) > budget:
+            summary.pop("ok", None)
+
+    # 归还空字符串占用的引号，每个字段至少能放下 "…"。
+    remaining = budget - len(_compact_json(summary)) + 2 * len(fields)
+    if remaining < 3 * len(fields):
+        return "{}"
+    # 先放短字段，长字段均分余量。超长字符串无需再全文转义。
+    raw = {k: row[k] if isinstance(row[k], str) else _compact_json(row[k]) for k in fields}
+    for rank, key in enumerate(sorted(fields, key=lambda k: len(raw[k]))):
+        allowance = remaining // (len(fields) - rank)
+        used = len(raw[key])
+        if used <= allowance and isinstance(row[key], str):
+            used = len(_compact_json(row[key]))
+        if used <= allowance:
+            summary[key] = row[key]
+        else:
+            summary[key], used = _chat_excerpt(raw[key], allowance)
+        remaining -= used
+    return _compact_json(summary)
+
+
+def _chat_results_json(results, limit):
+    """只压缩提示中的已脱敏回执，避免大文件挤掉同批后续结果。"""
+    parts = [_compact_json(row) for row in results]
+    # 先给短回执留足空间，长回执平分余量，输出仍按执行顺序。
+    remaining = limit - len(parts) - 1  # 方括号和逗号
+    for rank, index in enumerate(sorted(range(len(parts)), key=lambda i: len(parts[i]))):
+        budget = remaining // (len(parts) - rank)
+        if len(parts[index]) > budget:
+            parts[index] = _chat_receipt_json(results[index], budget)
+        remaining -= len(parts[index])
+    return "[" + ",".join(parts) + "]"
+
+
+_SESSION_HINT_CHARS = 1100
+
+
 def _recent_worker_sessions_hint(workers_list):
-    """零耗时预取主要活跃 worker 最新 3 个会话标识，省掉一轮 worker_sessions 往返。"""
+    """优先给每个 worker 一个完整的最新会话 ID，再用剩余空间放较早会话。"""
     from worker_history import history as worker_history
 
     out = {}
@@ -1906,10 +1980,20 @@ def _recent_worker_sessions_hint(workers_list):
                         "title": str(it.get("opening") or it.get("title") or it.get("preview") or "")[:60],
                     }
                     for it in items
+                    if it.get("session") or it.get("id")
                 ]
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             continue
-    return out
+    hints = {}
+    for index in range(3):
+        for worker, sessions in out.items():
+            selected = hints.get(worker, [])
+            if len(selected) != index or index >= len(sessions):
+                continue
+            candidate = {**hints, worker: selected + [sessions[index]]}
+            if len(_compact_json(candidate)) <= _SESSION_HINT_CHARS:
+                hints = candidate
+    return hints
 
 
 def _compact_context_pack(c, workers_list, tz=None, *, wechat=False):
@@ -1921,13 +2005,13 @@ def _compact_context_pack(c, workers_list, tz=None, *, wechat=False):
     ]
     if wechat:
         # 现状查询本来就要求调用 live_state，避免每条微信额外启动一次探针和扫描全部会话。
-        sections.append("查现状先调 live_state，查 worker 会话 ID 用 worker_sessions。")
+        sections.append("微信现状查询先调 live_state；本轮未预取会话 ID。")
     else:
         try:
             live_snap = live_state("all", fresh=False)[:1500]
         except Exception as e:  # noqa: BLE001 - 实况服务失败不应阻断聊天
             live_snap = f"(live_state 暂不可用: {e})"
-        sections.append(f"=== 实况摘要（完整明细调 live_state(scope, fresh=True) 或 agentctl progress） ===\n{live_snap}")
+        sections.append(f"=== 实况摘要（节选，缺项不代表不存在） ===\n{live_snap}")
     open_choices = []
     with contextlib.suppress(Exception):
         open_choices = casebook.choices(c)[:12]
@@ -1961,10 +2045,11 @@ def _compact_context_pack(c, workers_list, tz=None, *, wechat=False):
 
     def add_json(title, value, budget):
         if value:
-            sections.append(f"=== {title} ===\n" + json.dumps(value, ensure_ascii=False, separators=(",", ":"))[:budget])
+            sections.append(f"=== {title} ===\n" + _compact_json(value)[:budget])
 
     if not wechat:
-        add_json("活跃 worker 最新会话 ID（可直接用于 worker_conversation）", _recent_worker_sessions_hint(workers_list), 1100)
+        add_json("活跃 worker 最新会话 ID（可直接用于 worker_conversation）",
+                 _recent_worker_sessions_hint(workers_list), _SESSION_HINT_CHARS)
     add_json("旧版待办清单（phone_choices，仅这些有 P 编号）", open_choices, 1600)
     add_json("最近微信批报（inbox_batch，无 P 编号）", recent_batches, 1400)
     if not revs and not timers:
@@ -2488,6 +2573,29 @@ _CHECK_LOCAL_FIRST = (
 )
 
 
+_CHAT_ACTION_LIMIT = 6
+
+
+def _chat_query_guide(allowed_names):
+    """只提示本轮可用的查询捷径，普通聊天和只读复核共用。"""
+    shortcuts = {
+        "live_state": "实况用 live_state(scope)，跨领域一次查 all，需强制刷新才传 fresh=true",
+        "report": "看板用 report(name)，总览传 SUMMARY",
+        "worker_conversation": "已有完整会话 ID 直接用 worker_conversation(worker, session)",
+        "worker_sessions": "缺 ID 才查 worker_sessions(worker)",
+        "read_file": "已知路径直接 read_file(path, start)，按缺失行补读",
+        "find_text": "未知位置用 find_text(dir, text) 定位",
+    }
+    routes = "；".join(hint for tool, hint in shortcuts.items() if tool in allowed_names)
+    return (
+        "快捷查询：先核对已附资料和本轮真实回执，满足核验要求就直接答复。"
+        "不重复读取同一文件的已核实区段；资料过期、变更、截断或须核实原文时按需补查。"
+        f"相互独立的只读查询首跳合在一次 actions（最多 {_CHAT_ACTION_LIMIT} 项），"
+        "依赖前项结果的操作等回执再做。\n"
+        + (routes + "。\n" if routes else "")
+    )
+
+
 def stalled_prompt(snapshot):
     if not snapshot:
         return ""
@@ -2611,7 +2719,8 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
     background = is_selfrun(sid, origin)
     wechat_chat = origin == "wechat" and not long
     resuming = isinstance(turn_state, dict) and turn_state.get("resuming_confirmation")
-    interactive_wechat = wechat_chat and not (background or resuming)
+    interactive_chat = not (background or long or resuming)
+    interactive_wechat = wechat_chat and interactive_chat
     default_model = "gemini-helium-medium" if interactive_wechat else "gemini-helium-high"
     tier_aliases = {
         "fast": os.environ.get("ROUTER_GEMINI_MODEL", default_model),
@@ -2715,7 +2824,7 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
         rules_block = (
             "=== 运行模式说明（当前为只读/讨论模式） ===\n"
             "1. 当前处于严格只读模式：禁止修改任何文件、禁止运行变更命令、禁止派工或写入状态。\n"
-            "2. 需要查证看板、会话原文、实时实况或历史决定时，通过 `actions` 调用可用的只读 Router 工具（`worker_conversation` / `report` / `read_file` / `find_text` / `live_state` / `case_history` / `memory_search` / `memory_get`）。\n"
+            "2. 需要查证看板、会话原文、实时实况或历史决定时，只通过 `actions` 调用下列可用的只读 Router 工具。\n"
             "3. 已有信息足以回答时，设 `mode=\"reply\"`、`actions=[]`、`need_followup=false`，在 `reply` 写出最终中文答复（纯文本自然分段，不要 Markdown）。\n"
             "4. 需要先查工具再答时，设 `mode=\"act\"`、`need_followup=true`、`reply=\"\"`，并在 `actions` 中填入 `{tool, args_json}`。\n"
         )
@@ -2743,7 +2852,7 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
             "   - 查 worker 进度先看下方实况摘要，未附摘要时调 live_state；若需实时明细，**一次运行** `" + f"{_BIN_DIR}/agentctl progress`" + " 拿全（支持传 worker 名或 job_id），严禁分 5–10 轮 `ls`/猜路径/反复写脚本试探。\n"
             "   - 上下文顶部「Worker PAUSE 状态（实时直读）」已列出各 worker（含 `shop-ops`）的实时状态；若某 worker 已明确核验为未暂停且红绿灯边界已知，不必重复 `read_file SKILL.md` 或 `ls PAUSE`；若标为「无法核验」则派工前必须先自行核实。\n"
             "   - **小活直办不下沉重 Worker**：单条命令 20 秒内可完成并验收的常规小操作（如开关单个小店账号调度、查余额/配置、单点探测），在遵守红绿灯前提下直接执行验收回复，不要拉起重型 worker 空转数分钟；只有批量测试、长程仿真、多轮训练或复杂排障才派给专业 worker。\n"
-            "   - 多项只读查询尽量合并为单条命令或并行调用工具，减少模型往返次数。\n"
+            "   - 需用终端时，将同一目标的独立只读检查合成一条命令，分段标明结果，勿逐轮 pwd、ls、cat 试探。\n"
             "6. 分清职责边界、复合请求拆开办：专业 worker 只管各自生产线；跨线运维、Mac/ECS 配置、功能开发与杂活由你自己端到端完成（慢活交 `self_task`）。\n"
             "7. 避免死循环：最近推送的微信批报（`inbox_batch`）里的事项没有 P 编号，直接 `assign` 给对应 worker（必要时加 `record_fact`），不要把 E 编号塞进 `phone_decisions` 或 `resolve_case`。\n"
             "8. 已经能直接答复时：`mode=\"reply\"`、`actions=[]`、`need_followup=false`，`reply` 写最终微信答复（纯文本自然分段，不要 Markdown，不要把 JSON 放进 reply）。\n"
@@ -2770,11 +2879,8 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
             "修改或删除偏好须由用户在同步对话中明确提出。\n"
         )
     rules_block += _CHECK_LOCAL_FIRST
-    if interactive_wechat:
-        rules_block += (
-            "微信：把相互独立的查询合在一次 actions（最多 6 项）。已有回执足以回答就直接答复，"
-            "不要重复查询。还有问题要回答或需核验结果时不要省略后续步骤。\n"
-        )
+    if interactive_chat:
+        rules_block += _chat_query_guide(allowed_names)
 
     trace_id = str(uuid.uuid4())
     title = "Router AI (Gemini) · " + text[:36]
@@ -2989,11 +3095,6 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
                 raise
             return {"ok": False, "status": "续查返回异常", "error": type(exc).__name__}
 
-    def _results_json(limit):
-        if interactive_wechat:
-            return json.dumps(all_results, ensure_ascii=False, separators=(",", ":"))[:limit]
-        return json.dumps(all_results, ensure_ascii=False, indent=2)[:limit]
-
     # Up to 2 structured planning/action hops per steering cycle,
     # followed by 1 fast plain-text synthesis if read results still need summarizing,
     # with optional safe mid-turn WeChat interjection steering (preempt / pre-action / pre-send).
@@ -3022,7 +3123,7 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
             if all_results:
                 prior_sections.append(
                     "\n=== 前一轮工具真实返回结果（请基于这些结果决定是否还需补充工具，或直接 mode=reply 答复用户；工具失败时必须诚实说明失败项与原因） ===\n"
-                    + _results_json(18000)
+                    + _chat_results_json(all_results, 18000)
                     + "\n"
                 )
             if executed_native_ops:
@@ -3176,7 +3277,7 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
             actions_req = plan.get("actions") or []
             if recovery:
                 if (not isinstance(plan.get("reply", ""), str) or not isinstance(actions_req, list)
-                        or len(actions_req) > 6 or any(
+                        or len(actions_req) > _CHAT_ACTION_LIMIT or any(
                             not isinstance(a, dict) or not isinstance(a.get("tool"), str) for a in actions_req)):
                     reply = _blocked("返回格式异常，未执行")
                     break
@@ -3212,7 +3313,7 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
             if _can_interject() and interject_ctx["peek"]():
                 added = _drain_interjection("pre_action")
                 if added:
-                    skipped = [str(it.get("tool") or "").strip() for it in actions_req[:6] if it.get("tool")]
+                    skipped = [str(it.get("tool") or "").strip() for it in actions_req[:_CHAT_ACTION_LIMIT] if it.get("tool")]
                     note = f"（计划调用 {', '.join(skipped)}，因主人刚插话暂缓未执行）" if skipped else ""
                     if reply or note:
                         prior_draft_reply = _redact_preserve_format(((reply + "\n" + note) if reply and note else (reply or note)).strip())
@@ -3223,7 +3324,9 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
             step_results = []
             has_read_tool = False
             any_error = False
-            for item in actions_req[:6]:
+            # 只合并同批连续文件查询中已成功的相同请求。跨跳或经过其他工具必须重新核实。
+            file_reads = set()
+            for item in actions_req[:_CHAT_ACTION_LIMIT]:
                 if _force_triggered():
                     break
                 tname = (item.get("tool") or "").strip()
@@ -3267,6 +3370,13 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
                     break
 
                 try:
+                    read_key = None
+                    if interactive_chat and not recovery and tname in ("read_file", "find_text"):
+                        read_key = (tname, json.dumps(targs, sort_keys=True, ensure_ascii=False))
+                        if read_key in file_reads:
+                            continue
+                    else:
+                        file_reads.clear()
                     if recovery and tname == "record_fact":
                         quote = (targs.get("quote") or "").strip()
                         if not quote or quote not in current_user_turn:
@@ -3290,6 +3400,8 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
                         continue
                     if write_key:
                         _record_write(write_key, worker)
+                    if read_key:
+                        file_reads.add(read_key)
                     step_results.append({"tool": tname, "ok": True, "result": ans})
                 except Exception as e:  # noqa: BLE001 - 写工具可能已生效，所有异常都要防重
                     any_error = True
@@ -3415,7 +3527,7 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
                 "- 口语自然、简短利落，纯中文分段，不要使用 Markdown 符号（不要 **、#、代码块）；气氛合适时可在结尾另起一行附最多 1 个 `[STICKER:编号]`（严肃故障或长技术报告不发）。\n\n"
                 f"=== 用户本次消息 ===\n{synth_user_block}\n"
                 f"{fin_draft}\n"
-                f"=== 全部工具真实返回结果 ===\n{_results_json(20000)}\n"
+                f"=== 全部工具真实返回结果 ===\n{_chat_results_json(all_results, 20000)}\n"
             )
             if recovery:
                 prompt_fin += (
