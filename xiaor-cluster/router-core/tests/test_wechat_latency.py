@@ -132,7 +132,8 @@ class WechatFixture(unittest.TestCase):
         self.replace(patch.dict(os.environ, XIAOR_HOME=str(self.root), XIAOR_CONFIG=str(self.config),
                                 ROUTER_BACKEND="gemini", ROUTER_DEFERRED="1"))
         for key in ("ROUTER_GEMINI_MODEL", "ROUTER_GEMINI_FOLLOWUP_MODEL", "ROUTER_GEMINI_LOCK_WAIT",
-                    "ROUTER_SELFTASK_MODEL", "ROUTER_SELFTASK_LOCK_WAIT", "ROUTER_WECHAT_NO_DEBOUNCE"):
+                    "ROUTER_SELFTASK_MODEL", "ROUTER_SELFTASK_FOLLOWUP_MODEL", "ROUTER_SELFTASK_LOCK_WAIT",
+                    "ROUTER_WECHAT_NO_DEBOUNCE"):
             os.environ.pop(key, None)
         self.replace(patch.multiple(router, STATE=self.root, ROOT=self.root, CONF=self.root,
                                     WECHAT_QUEUE=self.root / "queue"))
@@ -268,13 +269,45 @@ class WechatChatTests(WechatFixture):
     def test_large_read_does_not_hide_later_errors_or_final_receipts(self):
         first = plan("", [("read_file", {"path": "notes"}), ("report", {"name": "demo"})])
         second = plan("", [("list_timers", {})])
-        results = [{"text": "内容\n" * 7000}, {"ok": False, "error": "看板不可用"}, "暂无提醒"]
-        with patch("router_core.tool", side_effect=results):
-            self.ask(first, second, {"ok": True, "text": "看板不可用"})
-        for prompt in self.prompts[1:]:
-            self.assertIn("结果已截断", prompt)
-            self.assertIn("看板不可用", prompt)
-        self.assertIn("暂无提醒", self.prompts[2])
+        content = "开头" + "内容\n" * 7000 + "结论"
+        results = [{"text": content}, {"ok": False, "error": "看板不可用"}, "暂无提醒"]
+        for origin in ("wechat", "terminal"):
+            with self.subTest(origin=origin), patch("router_core.tool", side_effect=results), \
+                    patch("wechat_episodes.record_turn_tool_receipts") as save:
+                reply = self.ask(first, second, {"ok": True, "text": "看板不可用"}, origin=origin)
+                self.assertEqual(reply, "看板不可用")
+                for index, limit in ((1, 8000), (2, 10000)):
+                    self.assertEqual(self.flag("--model", index), "gemini-helium-medium")
+                    packed = self.prompts[index].rstrip().split("\n")[-1]
+                    self.assertLessEqual(len(packed), limit)
+                    rows = json.loads(packed)
+                    for part in ("开头", "结果已截断", "结论"):
+                        self.assertIn(part, rows[0]["result"])
+                    self.assertEqual(rows[1], {"tool": "report", "ok": False, "result": results[1]})
+                self.assertIn("暂无提醒", self.prompts[2])
+                self.assertIn("--no-tools", self.commands[2])
+                if origin == "wechat":
+                    self.assertEqual(save.call_args.args[-1][0]["result"]["text"], content)
+
+    def test_selftask_keeps_full_receipts_and_separate_followup_model(self):
+        first = plan("", [("read_file", {"path": "notes"})])
+        second = plan("", [("list_timers", {})])
+        content = "原文" * 7000
+        with patch.dict(os.environ, ROUTER_GEMINI_FOLLOWUP_MODEL="chat"), \
+                patch("router_core.tool", side_effect=[content, []]):
+            self.ask(first, second, {"ok": True, "text": "已核实"}, long=True)
+        for index in (1, 2):
+            self.assertEqual(self.flag("--model", index), "gemini-4-neon-xhigh")
+            self.assertIn(content, self.prompts[index])
+
+    def test_recovery_reuses_full_evidence_after_compact_followup(self):
+        first = plan("", [("read_file", {"path": "notes"})])
+        content = "原文" * 7000
+        with patch("router_core.tool", return_value=content) as tool:
+            self.ask(first, {"status": "timeout"}, plan("已核查"))
+        tool.assert_called_once()
+        self.assertIn("结果已截断", self.prompts[1])
+        self.assertIn(content, self.prompts[2])
         self.assertIn("--no-tools", self.commands[2])
 
     def test_explicit_model_lock_and_followup_overrides(self):
@@ -287,6 +320,7 @@ class WechatChatTests(WechatFixture):
             self.assertEqual([self.flag("--lock-wait", i) for i in range(3)], ["31"] * 3)
             self.assertEqual(self.flag("--model"), "primary")
             self.assertEqual(self.flag("--model", 1), "followup")
+            self.assertEqual(self.flag("--model", 2), "followup")
             self.assertEqual(self.flag("--name", 1), "router-chat-hop2")
             self.assertIn('"result":[]', self.prompts[1])
 
@@ -390,10 +424,13 @@ class WechatChatTests(WechatFixture):
                "drain": Mock(return_value="还有别的任务吗")}
         token = router._WECHAT_INTERJECT_CTX.set(ctx)
         try:
-            reply = self.ask(plan("", [("mute_monitor", {"host": "demo"})]), plan("已静音，没有别的任务"))
+            reply = self.ask(plan("", [("mute_monitor", {"host": "demo"})]), plan("已静音，没有别的任务"),
+                             model_override="gemini-helium-high")
         finally:
             router._WECHAT_INTERJECT_CTX.reset(token)
         ctx["drain"].assert_called_once_with("pre_send")
+        self.assertEqual(self.flag("--model"), "gemini-helium-high")
+        self.assertEqual(self.flag("--model", 1), "gemini-helium-medium")
         self.assertEqual(self.flag("--lock-wait", 1), "90")
         self.assertIn("还有别的任务吗", self.prompts[1])
         self.assertIn("已静音主机 demo", self.prompts[1])

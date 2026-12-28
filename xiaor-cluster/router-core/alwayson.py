@@ -2920,6 +2920,14 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
     blocked = False
     max_total_hops = 2 + interject_max * 2
 
+    def _prompt_results(*, synthesis=False):
+        # 汇总要容纳两批回执。后台、确认恢复和中止核查保留原有证据预算。
+        if interactive_chat and not (previous or recovery):
+            limit = 10000 if synthesis else 8000
+        else:
+            limit = 20000 if synthesis else 18000
+        return _chat_results_json(all_results, limit)
+
     def _has_side_effect():
         return native_mutated or bool(router_writes_done or router_writes_uncertain) or (recovery is not None and not read_only)
 
@@ -3109,7 +3117,9 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
             elapsed = time.time() - t_start
             if normal_hops > 0 and total_budget and (total_budget - elapsed) < 40:
                 break
-            hop_model = primary_model if normal_hops == 0 else followup_model
+            # 插话可重置规划次数，但交互轮只有首次调用使用主模型。
+            use_primary = hop_idx == 0 if interactive_chat else normal_hops == 0
+            hop_model = primary_model if use_primary else followup_model
             step_to = hop_timeout[min(normal_hops, 1)] if (long or not total_budget) else (
                 hop_timeout[0] if normal_hops == 0 else min(hop_timeout[1], max(35, int(total_budget - elapsed - 15)))
             )
@@ -3123,7 +3133,7 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
             if all_results:
                 prior_sections.append(
                     "\n=== 前一轮工具真实返回结果（请基于这些结果决定是否还需补充工具，或直接 mode=reply 答复用户；工具失败时必须诚实说明失败项与原因） ===\n"
-                    + _chat_results_json(all_results, 18000)
+                    + _prompt_results()
                     + "\n"
                 )
             if executed_native_ops:
@@ -3527,7 +3537,7 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
                 "- 口语自然、简短利落，纯中文分段，不要使用 Markdown 符号（不要 **、#、代码块）；气氛合适时可在结尾另起一行附最多 1 个 `[STICKER:编号]`（严肃故障或长技术报告不发）。\n\n"
                 f"=== 用户本次消息 ===\n{synth_user_block}\n"
                 f"{fin_draft}\n"
-                f"=== 全部工具真实返回结果 ===\n{_chat_results_json(all_results, 20000)}\n"
+                f"=== 全部工具真实返回结果 ===\n{_prompt_results(synthesis=True)}\n"
             )
             if recovery:
                 prompt_fin += (
