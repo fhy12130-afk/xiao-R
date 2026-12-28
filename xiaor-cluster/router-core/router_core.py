@@ -5,6 +5,7 @@ import datetime
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import sqlite3
@@ -32,6 +33,14 @@ import xiaor_config as xc
 from worker_history import history as worker_history
 from worker_history import receipt as worker_receipt, report_excerpt, strip_report_deferrals
 
+# 在 Router 进程首次读取队列配置前注册默认值。由统一加载器合并用户配置，
+# 即使用户显式填写了旧版默认值，也按原值执行。
+xc.DEFAULT_CONFIG["channels"].update(
+    wechat_debounce_seconds=1.5,
+    wechat_media_debounce_seconds=6.0,
+    wechat_debounce_max_wait_seconds=10.0,
+    wechat_interject_debounce_seconds=1.0,
+)
 CFG = xc.load_config()
 ROOT = xc.xiaor_home()
 HOME = Path.home()
@@ -1179,22 +1188,23 @@ def ask(c, sid, text, origin, *, review=None, long=False, model_override=None):
         sysmsg += "\n核心称谓与红线\n" + "\n".join(core_rules)
     report_prompt = memory.development_report_prompt(c, ROOT)
     sysmsg += report_prompt
-    rows = alwayson.fetch_turns(c, sid, limit=20)
     messages = []
-    wechat_log = False
-    for role, body, ts_val in rows:
-        item = {"role": role, "content": body[:7000]}
-        if ts_val is not None:
-            item["_ts"] = ts_val
-        messages.append(item)
     if origin == "wechat":
         from session_history import recent_wechat
-        wx_messages = recent_wechat()
+        messages = recent_wechat()
+    wechat_log = bool(messages)
+    if not wechat_log:
+        # SQLite is only a fallback for WeChat. Decide before stripping the current delivery.
+        messages = []
+        for role, body, ts_val in alwayson.fetch_turns(c, sid, limit=20):
+            item = {"role": role, "content": body[:7000]}
+            if ts_val is not None:
+                item["_ts"] = ts_val
+            messages.append(item)
+    if origin == "wechat":
         batch_parts = _WECHAT_BATCH_PARTS.get()
         batch_times = _WECHAT_BATCH_TIMES.get()
-        if wx_messages:
-            wechat_log = True
-            messages = wx_messages
+        if wechat_log:
             strip_parts = batch_parts
             if not strip_parts:
                 raw_in = _WECHAT_RAW_INPUT.get()
@@ -2954,26 +2964,41 @@ def _append_wechat_interjection(proc_path, item, files, items, *, consumed_map=N
     return _merge_wechat_texts(new_texts)
 
 
+def _wechat_queue_config():
+    try:
+        return xc.load_config()
+    except Exception:  # 配置热更新期间读取或解析失败，沿用启动配置，下次领取时重试。
+        return CFG
+
+
+def _wechat_channels():
+    channels = _wechat_queue_config().get("channels")
+    return channels if isinstance(channels, dict) else {}
+
+
 def wechat_coalesce_config():
     """读取微信分片防抖聚合与插话配置。可通过 xiaor.yaml channels.* 调整或关闭。"""
-    ch = (xc.load_config().get("channels") or {})
+    ch = _wechat_channels()
     enabled = bool(ch.get("wechat_coalesce", True))
 
-    def _nonneg_float(key, default):
+    def _nonneg_float(key, default=None):
+        if default is None:
+            default = xc.DEFAULT_CONFIG["channels"][key]
         try:
-            return max(0.0, float(ch.get(key, default)))
-        except (TypeError, ValueError):
+            value = float(ch.get(key, default))
+            return max(0.0, value) if math.isfinite(value) else default
+        except (TypeError, ValueError, OverflowError):
             return default
 
-    debounce = _nonneg_float("wechat_debounce_seconds", 8.0)
-    media_debounce = max(debounce, _nonneg_float("wechat_media_debounce_seconds", 15.0))
-    max_wait = max(media_debounce, _nonneg_float("wechat_debounce_max_wait_seconds", 40.0))
+    debounce = _nonneg_float("wechat_debounce_seconds")
+    media_debounce = max(debounce, _nonneg_float("wechat_media_debounce_seconds"))
+    max_wait = max(media_debounce, _nonneg_float("wechat_debounce_max_wait_seconds"))
     poll = max(0.02, min(_nonneg_float("wechat_debounce_poll_seconds", 0.25), 1.0))
     interject_enabled = bool(ch.get("wechat_interject_enabled", True))
-    interject_debounce = _nonneg_float("wechat_interject_debounce_seconds", 4.0)
+    interject_debounce = _nonneg_float("wechat_interject_debounce_seconds")
     try:
         interject_max_rounds = max(0, int(ch.get("wechat_interject_max_rounds", 3)))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         interject_max_rounds = 3
     if os.environ.get("ROUTER_WECHAT_NO_DEBOUNCE") == "1":
         debounce = 0.0
@@ -3123,7 +3148,7 @@ def _collect_wechat_batch(c, *, now_fn=time.time, sleep_fn=time.sleep,
             batch_items.append(it)
 
         now = now_fn()
-        if hit_boundary:
+        if hit_boundary or len(batch_files) >= WECHAT_MAX_BATCH_ITEMS:
             return batch_files, batch_items, max(0.0, now - wait_start)
 
         all_texts = [*prior_texts, *(it["text"] for it in batch_items)]
@@ -3139,7 +3164,10 @@ def _collect_wechat_batch(c, *, now_fn=time.time, sleep_fn=time.sleep,
             return batch_files, batch_items, max(0.0, now - wait_start)
 
         eff_max_wait = max(eff_media, cfg["max_wait"]) if debounce_override is None else max(eff_media, min(cfg["max_wait"], 20.0))
-        deadline = min(last_received + quiet_window, wait_start + eff_max_wait)
+        # 已在前一轮模型/重投后面排队的时间计入总等待上限，不能每到一条新分片就重新等满。
+        first_received = first_item["_received"]
+        start = min(wait_start, first_received) if first_received > 0 else wait_start
+        deadline = min(last_received + quiet_window, start + eff_max_wait)
         remaining = deadline - now
         if remaining <= 0.0:
             return batch_files, batch_items, max(0.0, now - wait_start)
@@ -3213,7 +3241,7 @@ def _claim_wechat_batch(files, items, *, consumed_map=None, min_seq=0):
 def wechat_log(event, **kw):
     """微信后台每条消息的处理日志（JSON 行）。"""
     with contextlib.suppress(OSError, TypeError, ValueError):
-        path = xc.resolve_path(xc.load_config(), "router_logs_dir", "router/logs") / "wechat.log"
+        path = xc.resolve_path(_wechat_queue_config(), "router_logs_dir", "router/logs") / "wechat.log"
         path.parent.mkdir(parents=True, exist_ok=True)
         now_ts = time.time()
         rec = {"ts": round(now_ts, 3), "time": datetime.datetime.fromtimestamp(now_ts, xc.get_tz(CFG)).strftime("%F %T"), "event": event, **kw}
@@ -3224,7 +3252,7 @@ def wechat_log(event, **kw):
 def wechat_deferred_enabled():
     if os.environ.get("ROUTER_DEFERRED") == "1":
         return False
-    return bool((xc.load_config().get("channels") or {}).get("wechat_deferred", True))
+    return bool(_wechat_channels().get("wechat_deferred", True))
 
 
 def enqueue_wechat(text):

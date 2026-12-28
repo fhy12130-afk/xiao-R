@@ -1,0 +1,349 @@
+"""Offline checks for work done before a WeChat reply and while the queue is locked."""
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, call, patch
+
+import alwayson
+import router_core as router
+from tests.test_confirmed_dispatch import plan
+
+
+class WechatFixture(unittest.TestCase):
+    def replace(self, change):
+        self.addCleanup(change.stop)
+        return change.start()
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.config = self.root / "xiaor.yaml"
+        self.replace(patch.dict(os.environ, XIAOR_HOME=str(self.root), XIAOR_CONFIG=str(self.config),
+                                ROUTER_BACKEND="gemini", ROUTER_DEFERRED="1"))
+        for key in ("ROUTER_GEMINI_MODEL", "ROUTER_GEMINI_FOLLOWUP_MODEL", "ROUTER_GEMINI_LOCK_WAIT",
+                    "ROUTER_SELFTASK_MODEL", "ROUTER_SELFTASK_LOCK_WAIT", "ROUTER_WECHAT_NO_DEBOUNCE"):
+            os.environ.pop(key, None)
+        self.replace(patch.multiple(router, STATE=self.root, ROOT=self.root, CONF=self.root,
+                                    WECHAT_QUEUE=self.root / "queue"))
+        self.replace(patch("alwayson.AGY_LOGS", []))
+        self.db = router.db()
+        self.addCleanup(self.db.close)
+
+
+class WechatChatTests(WechatFixture):
+    def setUp(self):
+        super().setUp()
+        identity = self.root / "identity.md"
+        identity.write_text("测试", encoding="utf-8")
+        self.replace(patch.multiple(router, PERSONA=identity, INSTRUCTIONS=identity))
+        self.history = self.replace(patch("session_history.recent_wechat", return_value=[]))
+        self.live = self.replace(patch("alwayson.live_state", return_value="快照" * 750))
+        self.sessions = self.replace(patch("alwayson._recent_worker_sessions_hint", return_value={"w": "会话"}))
+        self.daily = self.replace(patch("memory_daily.read_recent", return_value="通用笔记" * 300))
+        self.recall = self.replace(patch("memory_index.auto_recall", return_value="相关线索"))
+        for change in (
+            patch("router_core.workers", return_value=["demo"]),
+            patch("router_core.xc.list_mounted_skills", return_value=[]),
+            patch("router_core.stickers.prompt_block", return_value=""),
+            patch("alwayson._live_worker_pause_line", return_value="已暂停：demo"),
+            patch("alwayson.list_pending_reviews", return_value=[]),
+            patch("alwayson.person_store.read_profile_for_prompt", return_value="称谓偏好"),
+            patch("memory_index.memory_dir", return_value=self.root),
+            patch("session_history.append"), patch("session_history.label_auto"),
+            patch("alwayson._workspace_auto_commit"),
+            patch("alwayson._workspace_changes", return_value=""),
+        ):
+            self.replace(change)
+        self.backend = self.replace(patch("alwayson.subprocess.run"))
+
+    def ask(self, *responses, origin="wechat", text="帮我看一下", **kwargs):
+        self.backend.reset_mock()
+        self.backend.side_effect = [subprocess.CompletedProcess([], 0, stdout=json.dumps(r)) for r in responses]
+        reply = router.ask(self.db, "owner", text, origin, **kwargs)
+        self.assertEqual(self.backend.call_count, len(responses))
+        self.commands = [c.args[0] for c in self.backend.call_args_list]
+        self.prompts = [c.kwargs["input"] for c in self.backend.call_args_list]
+        return reply
+
+    def flag(self, name, index=0):
+        cmd = self.commands[index]
+        return cmd[cmd.index(name) + 1]
+
+    def test_lean_prompt_keeps_recent_turns_receipts_and_query(self):
+        question = "本次原文" + "甲" * 6000 + "末尾限定"
+        self.history.return_value = [
+            {"role": "assistant", "content": "较早内容" * 300},
+            {"role": "user", "content": "上个问题" + "乙" * 2700},
+            {"role": "assistant", "content": "上个答复" + "丙" * 2700},
+            {"role": "user", "content": question},
+        ]
+        with patch("alwayson.fetch_turns") as fallback, \
+                patch("wechat_episodes.load_active_tool_receipts", return_value="刚查过的回执"):
+            self.ask(plan("答复"), text=question)
+        fallback.assert_not_called()
+        self.live.assert_not_called()
+        self.sessions.assert_not_called()
+        self.daily.assert_not_called()
+        self.assertIn("上个问题", self.recall.call_args.kwargs["context_hint"])
+        prompt, = self.prompts
+        self.assertEqual(prompt.count("本次原文"), 1)
+        self.assertNotIn("较早内容", prompt)
+        for part in (question, "上个问题", "上个答复", "刚查过的回执", "称谓偏好", "已暂停：demo",
+                     "相关线索", "- live_state(", "- worker_sessions("):
+            self.assertIn(part, prompt)
+        self.assertEqual(self.flag("--model"), "gemini-helium-medium")
+        self.assertEqual(self.flag("--lock-wait"), "15")
+
+    def test_empty_log_uses_sqlite_and_other_modes_keep_full_context(self):
+        alwayson.persist_turns_safe(self.db, "owner", [("assistant", "旧答复")])
+        self.ask(plan("好的"))
+        self.assertIn("旧答复", self.prompts[0])
+        self.ask(plan("收到"), origin="terminal")
+        self.assertEqual(self.flag("--model"), "gemini-helium-high")
+        for part in ("快照", "通用笔记", "活跃 worker 最新会话"):
+            self.assertIn(part, self.prompts[0])
+        self.ask(plan("完成"), long=True)
+        self.assertEqual(self.flag("--model"), "gemini-4-neon-xhigh")
+        self.assertEqual(self.flag("--lock-wait"), "1800")
+        self.assertEqual(self.flag("--lane"), "selftask")
+        self.assertIn("快照", self.prompts[0])
+
+    def test_explicit_model_lock_and_followup_overrides(self):
+        with patch.dict(os.environ, ROUTER_GEMINI_MODEL="primary", ROUTER_GEMINI_LOCK_WAIT="31",
+                        ROUTER_GEMINI_FOLLOWUP_MODEL="followup"):
+            self.ask(plan("收到"), model_override="custom")
+            self.assertEqual(self.flag("--model"), "custom")
+            read = plan("未核实", [("list_timers", {})])
+            self.ask(read, read, {"ok": True, "text": "没有提醒"})
+            self.assertEqual([self.flag("--lock-wait", i) for i in range(3)], ["31"] * 3)
+            self.assertEqual(self.flag("--model"), "primary")
+            self.assertEqual(self.flag("--model", 1), "followup")
+            self.assertEqual(self.flag("--name", 1), "router-chat-hop2")
+            self.assertIn('"result":[]', self.prompts[1])
+
+    def test_wechat_selfrun_and_resumed_confirmation_keep_full_context(self):
+        self.backend.return_value = subprocess.CompletedProcess([], 0, stdout=json.dumps(plan("完成")))
+        router.ask(self.db, "self-check", "检查", "wechat")
+        payload = {"origin": "wechat", "sid": "owner", "turn_id": 0,
+                   "choice": "A", "offer": "选哪项？A：继续 B：暂缓"}
+        router._resume_confirmation(self.db, 1, payload)
+        self.commands = [c.args[0] for c in self.backend.call_args_list]
+        self.assertEqual(len(self.commands), 2)
+        for i, request in enumerate(self.backend.call_args_list):
+            self.assertEqual(self.flag("--model", i), "gemini-helium-high")
+            self.assertEqual(self.flag("--lock-wait", i), "1800")
+            prompt = request.kwargs["input"]
+            self.assertIn("快照", prompt)
+            self.assertIn("通用笔记", prompt)
+            self.assertIn("活跃 worker 最新会话", prompt)
+        self.assertIn("--no-tools", self.commands[1])
+
+    def test_initial_lock_contention_falls_back_before_execution(self):
+        config = {"model": "offline", "token": "offline-" + self.root.name}
+        (self.root / "model.json").write_text(json.dumps(config), encoding="utf-8")
+        answer = {"content": [{"type": "text", "text": "备用答复"}]}
+        for status in ("busy", "timeout"):
+            with self.subTest(status=status), patch("session_history.model_request", return_value=answer) as fallback, \
+                    patch("router_core.tool") as tool, patch("sys.stderr"):
+                failure = {"ok": False, "preflight": True, "status": status, "error": "lock wait expired"}
+                self.assertEqual(self.ask(failure, text="问候"), "备用答复")
+                self.assertEqual(self.flag("--lock-wait"), "15")
+                fallback.assert_called_once()
+                self.assertEqual(fallback.call_args.kwargs["prompt"], "问候")
+                tool.assert_not_called()
+                self.live.assert_not_called()
+                self.assertEqual(alwayson.fetch_turns(self.db, "owner")[-1][:2], ("assistant", "备用答复"))
+
+    def test_execution_evidence_prevents_fallback_even_on_first_timeout(self):
+        failure = {"ok": False, "status": "timeout", "preflight": True, "active_tool_detail": "写入中"}
+        with patch("session_history.model_request") as fallback:
+            reply = self.ask(failure, plan("正在核对"))
+        fallback.assert_not_called()
+        self.assertEqual(reply, "正在核对")
+        self.assertIn("--no-tools", self.commands[1])
+        self.assertEqual(self.flag("--lock-wait", 1), "90")
+
+    def test_lock_timeout_after_write_uses_read_only_recovery_without_replay(self):
+        first = plan("", [("set_timer", {"when": "+1h", "note": "读书"})])
+        first["data"]["need_followup"] = True
+        failure = {"ok": False, "preflight": True, "status": "timeout", "error": "lock wait expired"}
+        with patch("session_history.model_request") as fallback:
+            reply = self.ask(first, failure, plan("已核对提醒"), text="一小时后提醒我读书")
+        fallback.assert_not_called()
+        self.assertEqual(reply, "已核对提醒")
+        self.assertEqual(len(alwayson.list_timers(self.db)), 1)
+        self.assertEqual([self.flag("--lock-wait", i) for i in range(3)], ["15", "90", "90"])
+        self.assertIn("--no-tools", self.commands[2])
+        self.assertIn("自动续查", self.prompts[2])
+
+    def test_timer_receipt_finishes_in_one_call_and_is_saved(self):
+        reply = self.ask(plan("", [("set_timer", {"when": "+1h", "note": "读书"})]), text="一小时后提醒我读书")
+        timer, = alwayson.list_timers(self.db)
+        self.assertIn(f"T{timer['id']}", reply)
+        self.assertIn(timer["due_at"], reply)
+        self.assertNotIn("{", reply)
+        self.assertEqual(alwayson.fetch_turns(self.db, "owner")[-1][:2], ("assistant", reply))
+
+    def test_dispatch_receipts_require_all_actions_to_be_acknowledged(self):
+        job = "20261226-123456-demo"
+        actions = [("assign", {"worker": "demo", "task": "检查报告"}),
+                   ("self_task", {"task": "整理记录"})]
+        with patch("router_core._running_jobs", return_value=[]), \
+                patch("router_core.ctl", return_value={"job": job}) as launch, \
+                patch("alwayson.owner_callname", return_value="主人"):
+            reply = self.ask(plan("", actions), text="请检查报告并整理记录")
+        launch.assert_called_once()
+        self.assertIn(job, reply)
+        timer, = alwayson.list_timers(self.db)
+        self.assertIn(f"T{timer['id']}", reply)
+        with patch("router_core.tool", side_effect=["已静音主机 demo 的上下线提醒。", {"ok": False}]):
+            partial = plan("", [("mute_monitor", {"host": "demo"}), ("self_task", {"task": "检查"})])
+            self.assertEqual(self.ask(partial, plan("静音成功，检查失败")), "静音成功，检查失败")
+
+    def test_final_write_receipts_can_skip_synthesis_but_reads_cannot(self):
+        first = plan("", [("mute_monitor", {"host": "demo"})])
+        first["data"]["need_followup"] = True
+        second = plan("", [("mute_monitor", {"host": "other"})])
+        reply = self.ask(first, second)
+        self.assertIn("已静音主机 demo", reply)
+        self.assertIn("已静音主机 other", reply)
+        self.assertEqual(self.flag("--name", 1), "router-chat-hop2")
+        read = plan("", [("list_timers", {})])
+        reply = self.ask(read, read, {"ok": True, "text": "没有提醒"})
+        self.assertEqual(reply, "没有提醒")
+        self.assertEqual(self.flag("--name", 2), "router-chat-synth")
+        self.assertEqual([self.flag("--lock-wait", i) for i in range(3)], ["15", "90", "90"])
+        self.assertIn("--no-tools", self.commands[2])
+
+    def test_error_and_interjection_do_not_send_a_premature_receipt(self):
+        self.assertEqual(self.ask(plan("", [("set_timer", {})]), plan("缺少时间")), "缺少时间")
+        ctx = {"peek": Mock(side_effect=[False, False, True, False, False]),
+               "drain": Mock(return_value="还有别的任务吗")}
+        token = router._WECHAT_INTERJECT_CTX.set(ctx)
+        try:
+            reply = self.ask(plan("", [("mute_monitor", {"host": "demo"})]), plan("已静音，没有别的任务"))
+        finally:
+            router._WECHAT_INTERJECT_CTX.reset(token)
+        ctx["drain"].assert_called_once_with("pre_send")
+        self.assertEqual(self.flag("--lock-wait", 1), "90")
+        self.assertIn("还有别的任务吗", self.prompts[1])
+        self.assertIn("已静音主机 demo", self.prompts[1])
+        self.assertEqual(reply, "已静音，没有别的任务")
+
+
+class WechatQueueTests(WechatFixture):
+    def setUp(self):
+        super().setUp()
+        self.pending = router.WECHAT_QUEUE / "pending"
+        self.pending.mkdir(parents=True)
+        self.now = 100.0
+        self.replace(patch("router_core.wechat_log"))
+
+    def enqueue(self, key, text, age=0):
+        data = {"id": key, "text": text, "received": self.now - age}
+        (self.pending / (key + ".json")).write_text(json.dumps(data), encoding="utf-8")
+
+    def collect(self, **kwargs):
+        def advance(delta):
+            self.now += delta
+        _, items, waited = router._collect_wechat_batch(
+            self.db, now_fn=lambda: self.now, sleep_fn=advance, **kwargs)
+        return [item["text"] for item in items], waited
+
+    def test_text_media_and_interjection_windows(self):
+        self.enqueue("1", "[微信收到图片] photo")
+        self.assertEqual(self.collect()[1], 6.0)
+        self.enqueue("2", "看一下")
+        self.assertEqual(self.collect(), (["[微信收到图片] photo", "看一下"], 1.5))
+        self.enqueue("3", "补充")
+        cfg = router.wechat_coalesce_config()
+        self.assertEqual(self.collect(debounce_override=cfg["interject_debounce"])[1], 1.0)
+
+    def test_shared_config_defaults_and_partial_override(self):
+        self.config.write_text("channels:\n  wechat_interject_enabled: false\n", encoding="utf-8")
+        channels = router.xc.load_config()["channels"]
+        cfg = router.wechat_coalesce_config()
+        self.assertFalse(cfg["interject_enabled"])
+        for field, key, value in (("debounce", "wechat_debounce_seconds", 1.5),
+                                  ("media_debounce", "wechat_media_debounce_seconds", 6.0),
+                                  ("max_wait", "wechat_debounce_max_wait_seconds", 10.0),
+                                  ("interject_debounce", "wechat_interject_debounce_seconds", 1.0)):
+            self.assertEqual(channels[key], value)
+            self.assertEqual(cfg[field], value)
+
+    def test_bad_yaml_and_read_failure_use_startup_config_then_reload(self):
+        self.enqueue("1", "正文")
+        self.config.write_text("channels:\n  wechat_debounce_seconds: 2\n", encoding="utf-8")
+        with patch.object(router, "CFG", router.xc.load_config()):
+            self.config.write_text('{"channels": [', encoding="utf-8")
+            self.assertEqual(self.collect(), (["正文"], 2.0))
+            self.enqueue("2", "补充")
+            with patch.object(router.xc, "load_config", side_effect=OSError("read failed")):
+                self.assertEqual(self.collect(), (["正文", "补充"], 2.0))
+            self.config.write_text("channels:\n  wechat_coalesce: false\n", encoding="utf-8")
+            self.assertEqual(self.collect(), (["正文"], 0.0))
+
+    def test_invalid_channel_values_cannot_stall_queue(self):
+        invalid = {"wechat_debounce_seconds": "inf", "wechat_media_debounce_seconds": "nan",
+                   "wechat_interject_max_rounds": float("inf")}
+        for channels in (["invalid"], invalid):
+            with self.subTest(channels=channels), patch.object(router.xc, "load_config", return_value={"channels": channels}):
+                cfg = router.wechat_coalesce_config()
+                self.assertEqual((cfg["debounce"], cfg["media_debounce"], cfg["interject_max_rounds"]), (1.5, 6, 3))
+                self.enqueue("1", "正文")
+                self.assertEqual(self.collect(), (["正文"], 1.5))
+
+    def test_backlog_and_full_batch_do_not_restart_wait(self):
+        self.enqueue("01", "之前", age=11)
+        self.enqueue("02", "刚到")
+        self.assertEqual(self.collect(), (["之前", "刚到"], 0.0))
+        for i in range(router.WECHAT_MAX_BATCH_ITEMS):
+            self.enqueue(f"{i + 1:02}", "新消息")
+        texts, waited = self.collect()
+        self.assertEqual(len(texts), router.WECHAT_MAX_BATCH_ITEMS)
+        self.assertEqual(waited, 0.0)
+
+    def test_new_fragment_extends_quiet_window_only_to_first_arrival_cap(self):
+        self.enqueue("1", "开头", age=8)
+        self.enqueue("2", "继续")
+
+        def advance(delta):
+            self.now += delta
+            if self.now == 101:
+                self.enqueue("3", "结尾")
+
+        _, items, waited = router._collect_wechat_batch(self.db, now_fn=lambda: self.now, sleep_fn=advance)
+        self.assertEqual([item["text"] for item in items], ["开头", "继续", "结尾"])
+        self.assertEqual(waited, 2.0)
+
+    def test_explicit_legacy_settings_and_disable_switches(self):
+        channels = {"wechat_debounce_seconds": 8, "wechat_media_debounce_seconds": 15,
+                    "wechat_debounce_max_wait_seconds": 40, "wechat_interject_debounce_seconds": 4}
+        self.config.write_text(json.dumps({"channels": channels}), encoding="utf-8")
+        cfg = router.wechat_coalesce_config()
+        self.assertEqual((cfg["debounce"], cfg["media_debounce"], cfg["max_wait"],
+                          cfg["interject_debounce"]), (8, 15, 40, 4))
+        self.enqueue("1", "第一条")
+        self.enqueue("2", "第二条")
+        with patch.dict(os.environ, ROUTER_WECHAT_NO_DEBOUNCE="1"):
+            self.assertEqual(self.collect(), (["第一条", "第二条"], 0.0))
+        self.config.write_text("channels:\n  wechat_coalesce: false\n", encoding="utf-8")
+        self.assertEqual(self.collect(), (["第一条"], 0.0))
+
+    def test_control_boundary_and_fifo_retry_without_replay(self):
+        self.enqueue("1", "第一条")
+        self.enqueue("2", "/ping")
+        self.assertEqual(self.collect(), (["第一条"], 0.0))
+        with patch("router_core._heartbeat"), \
+                patch("router_core.handle", side_effect=["答复", "在线"]) as handle, \
+                patch("alwayson._push_wechat", side_effect=[OSError("offline"), None, None]) as send:
+            router.run_wechat_queue(self.db)
+            send.assert_called_once_with("答复")
+            router.run_wechat_queue(self.db)
+        self.assertEqual([c.args[2] for c in handle.call_args_list], ["第一条", "/ping"])
+        self.assertEqual(send.call_args_list, [call("答复"), call("答复"), call("在线")])
+        self.assertEqual(len(list((router.WECHAT_QUEUE / "done").glob("*.json"))), 2)

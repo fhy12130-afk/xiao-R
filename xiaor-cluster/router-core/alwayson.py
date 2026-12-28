@@ -1683,6 +1683,26 @@ def _write_key(name, args):
     return name, json.dumps(canonical, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
 
 
+def _wechat_write_receipts(steps):
+    """Only complete, user-facing acknowledgements can replace a missing final draft."""
+    lines = []
+    for step in steps:
+        name, result = step["tool"], step["result"]
+        if not step["ok"]:
+            return ""
+        if name == "set_timer" and isinstance(result, dict) and result.get("id") and result.get("due_at"):
+            lines.append(f"已设好定时任务 T{result['id']}（{result['due_at']}）。")
+        elif isinstance(result, str) and (
+            (name == "assign" and result.startswith("已交给 ") and "任务号 " in result)
+            or (name == "self_task" and result.startswith("已交给后台的自己（T"))
+            or (name == "mute_monitor" and result.startswith("已静音主机 "))
+        ):
+            lines.append(result)
+        else:
+            return ""
+    return "\n".join(lines)
+
+
 def _extract_json_obj(raw_text):
     s = (raw_text or "").strip()
     if "{" not in s or "}" not in s:
@@ -1892,14 +1912,22 @@ def _recent_worker_sessions_hint(workers_list):
     return out
 
 
-def _compact_context_pack(c, workers_list, tz=None):
+def _compact_context_pack(c, workers_list, tz=None, *, wechat=False):
     import casebook
 
     cur_tz = _resolve_tz(tz)
-    try:
-        live_snap = live_state("all", fresh=False)[:1500]
-    except Exception as e:  # noqa: BLE001 - 实况服务失败不应阻断聊天
-        live_snap = f"(live_state 暂不可用: {e})"
+    sections = [
+        f"可用 worker：{', '.join(workers_list)}\nWorker PAUSE 状态（实时直读）：{_live_worker_pause_line(workers_list)}",
+    ]
+    if wechat:
+        # 现状查询本来就要求调用 live_state，避免每条微信额外启动一次探针和扫描全部会话。
+        sections.append("查现状先调 live_state，查 worker 会话 ID 用 worker_sessions。")
+    else:
+        try:
+            live_snap = live_state("all", fresh=False)[:1500]
+        except Exception as e:  # noqa: BLE001 - 实况服务失败不应阻断聊天
+            live_snap = f"(live_state 暂不可用: {e})"
+        sections.append(f"=== 实况摘要（完整明细调 live_state(scope, fresh=True) 或 agentctl progress） ===\n{live_snap}")
     open_choices = []
     with contextlib.suppress(Exception):
         open_choices = casebook.choices(c)[:12]
@@ -1930,17 +1958,13 @@ def _compact_context_pack(c, workers_list, tz=None):
     timers = []
     with contextlib.suppress(Exception):
         timers = list_timers(c, tz=cur_tz)[:8]
-    sess_hint = _recent_worker_sessions_hint(workers_list)
-    sections = [
-        f"可用 worker：{', '.join(workers_list)}\nWorker PAUSE 状态（实时直读）：{_live_worker_pause_line(workers_list)}",
-        f"=== 实况摘要（完整明细调 live_state(scope, fresh=True) 或 agentctl progress） ===\n{live_snap}",
-    ]
 
     def add_json(title, value, budget):
         if value:
             sections.append(f"=== {title} ===\n" + json.dumps(value, ensure_ascii=False, separators=(",", ":"))[:budget])
 
-    add_json("活跃 worker 最新会话 ID（可直接用于 worker_conversation）", sess_hint, 1100)
+    if not wechat:
+        add_json("活跃 worker 最新会话 ID（可直接用于 worker_conversation）", _recent_worker_sessions_hint(workers_list), 1100)
     add_json("旧版待办清单（phone_choices，仅这些有 P 编号）", open_choices, 1600)
     add_json("最近微信批报（inbox_batch，无 P 编号）", recent_batches, 1400)
     if not revs and not timers:
@@ -1952,6 +1976,9 @@ def _compact_context_pack(c, workers_list, tz=None):
     profile = person_store.read_profile_for_prompt(ROOT, max_chars=1200)
     if profile:
         sections.append(f"=== 主人稳定画像（person/profile.md） ===\n{profile}")
+    if wechat:
+        # 微信在下游按本次问题和当前话题召回记忆，省去每跳重复附带的通用笔记。
+        return "\n\n".join(sections) + "\n"
     with contextlib.suppress(Exception):
         import memory_daily
         import memory_index
@@ -1990,7 +2017,7 @@ def _format_history_messages(messages, max_chars=8400, tz=None):
 
 
 def _format_episode_history(messages, *, now_ts=None, tz=None, state=None, tool_ctx_text="",
-                            query_text="") -> tuple[str, str]:
+                            query_text="", active_chars=7500) -> tuple[str, str]:
     """Format prior deliveries only. The unlogged current query can refer back to a sealed topic."""
     import wechat_episodes as episodes
 
@@ -2026,7 +2053,7 @@ def _format_episode_history(messages, *, now_ts=None, tz=None, state=None, tool_
             hint = _brief_evidence(users[0], 160 if len(users) == 1 else 80)
             if len(users) > 1:
                 hint += " " + _brief_evidence(users[-1], 159 - len(hint))
-        lines, remaining = [], 7500
+        lines, remaining = [], active_chars
         raw = [_history_line(m, 2800, tz) for m in turns]
         overflow = sum(len(line) + 2 for line in raw) - 2 > remaining
         for i, line in enumerate(reversed(raw)):
@@ -2581,8 +2608,13 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
     from session_history import now as hist_now
 
     cur_tz = _resolve_tz(tz)
+    background = is_selfrun(sid, origin)
+    wechat_chat = origin == "wechat" and not long
+    resuming = isinstance(turn_state, dict) and turn_state.get("resuming_confirmation")
+    interactive_wechat = wechat_chat and not (background or resuming)
+    default_model = "gemini-helium-medium" if interactive_wechat else "gemini-helium-high"
     tier_aliases = {
-        "fast": os.environ.get("ROUTER_GEMINI_MODEL", "gemini-helium-high"),
+        "fast": os.environ.get("ROUTER_GEMINI_MODEL", default_model),
         "deep": os.environ.get("ROUTER_SELFTASK_MODEL", "gemini-4-neon-xhigh"),
         "hardest": os.environ.get("ROUTER_HARDEST_MODEL", "gemini-4-carbon-high"),
     }
@@ -2592,7 +2624,7 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
     elif long:
         primary_model = os.environ.get("ROUTER_SELFTASK_MODEL", "gemini-4-neon-xhigh")
     else:
-        primary_model = os.environ.get("ROUTER_GEMINI_MODEL", "gemini-helium-high")
+        primary_model = tier_aliases["fast"]
     if long:
         followup_model = os.environ.get("ROUTER_SELFTASK_FOLLOWUP_MODEL", primary_model)
     else:
@@ -2600,25 +2632,29 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
     read_only = (review is not None) or text.startswith("仅讨论方案与只读查询")
     lane = "selftask" if long else "interactive"
     deferred = (not long) and os.environ.get("ROUTER_DEFERRED") == "1"
-    lock_wait = (
-        int(os.environ.get("ROUTER_SELFTASK_LOCK_WAIT", "1800"))
-        if long
-        else (1800 if deferred else int(os.environ.get("ROUTER_GEMINI_LOCK_WAIT", "600")))
-    )
+    followup_lock_wait = 15
+    if long:
+        lock_wait = int(os.environ.get("ROUTER_SELFTASK_LOCK_WAIT", "1800"))
+    elif interactive_wechat:
+        # 首跳忙时可以安全回退。后续工具回执、插话和汇总可能涉及已生效的写入，
+        # 给它们更长的收尾窗口，同时限制串行队列的等待。
+        lock_wait = int(os.environ.get("ROUTER_GEMINI_LOCK_WAIT", "15"))
+        followup_lock_wait = int(os.environ.get("ROUTER_GEMINI_LOCK_WAIT", "90"))
+    else:
+        lock_wait = 1800 if deferred else int(os.environ.get("ROUTER_GEMINI_LOCK_WAIT", "600"))
     # 2026-12-09 全入口（微信 / Router.app / Web 工作台 / 终端 / self_task）统一放开长思考：
     # 不再按固定总时长或静默时长强杀正在思考的模型，只由 agy-task 防死循环（重复工具/重复文本）和工具卡死 1200s 守护。
     if long:
         total_budget, hop_timeout = 0, (-1, -1)
     else:
         total_budget, hop_timeout = 0, (3600, 3600)
-    background = is_selfrun(sid, origin)
     if background:
         available_tools = [t for t in available_tools if t["name"] not in _SELF_RUN_EXCLUDED]
     if read_only:
         available_tools = [t for t in available_tools if t["name"] in _READ_ONLY_TOOLS]
     allowed_names = {t["name"] for t in available_tools}
 
-    base_ctx_pack = _compact_context_pack(c, workers_list, cur_tz)
+    base_ctx_pack = _compact_context_pack(c, workers_list, cur_tz, wechat=interactive_wechat)
     user_turn = messages[-1]["content"] if messages else text
     # 分离干净用户原文（用于持久化/回退/插话拼接）与模型输入（可能附加 review 原清单）
     current_user_turn = (
@@ -2626,7 +2662,6 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
         if isinstance(turn_state, dict) and isinstance(turn_state.get("text"), str)
         else text
     )
-    resuming = isinstance(turn_state, dict) and turn_state.get("resuming_confirmation")
     choice = ""
     if not (read_only or background or long):
         choice = confirmed_option(messages[:-1], current_user_turn)
@@ -2641,7 +2676,6 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
                 allowed_names &= _READ_ONLY_TOOLS
                 available_tools = [t for t in available_tools if t["name"] in allowed_names]
     tools_doc = _format_tools_doc(available_tools)
-    wechat_chat = origin == "wechat" and not long
     context_hint = ""
     if wechat_chat:
         import wechat_episodes
@@ -2650,8 +2684,10 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
         received = parse_ts_epoch(received, tz=cur_tz) or time.time()
         receipts = (wechat_episodes.load_active_tool_receipts(c, origin, sid, now_ts=received)
                     if len(messages) > 1 else "")
+        # Keep room for the two latest 2800-character excerpts including timestamps.
         hist_str, context_hint = _format_episode_history(
-            messages[:-1], now_ts=received, tz=cur_tz, tool_ctx_text=receipts, query_text=current_user_turn)
+            messages[:-1], now_ts=received, tz=cur_tz, tool_ctx_text=receipts, query_text=current_user_turn,
+            active_chars=5800 if interactive_wechat else 7500)
     else:
         hist_str = _format_history_messages(messages[:-1], tz=cur_tz)
 
@@ -2704,7 +2740,7 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
             "   - 当主人本次消息明确表达了长期偏好、称谓要求、工作习惯、决策风格或底线时，顺手调用 `record_observation`（选准维度、用简短规范 subject）登记，让夜间蒸馏持续更新你的画像理解；禁止直接手改 `person/profile.md`。\n"
             "4. Router 记账类动作必须走 `actions`：派工 `assign`、登记事实 `record_fact`、记偏好 `remember`/`revise_memory`/`forget_memory`、记观察 `record_observation`、记每日笔记 `memory_write`（用户交代的事、决定、踩坑、配置路径当场记一笔；用户明确要求长期记住用 kind=long_term）、定闹钟 `set_timer`（`kind=remind` 提醒主人；`kind=self` 叫醒自己，间隔须 ≥10 分钟、总数 ≤5 个）、后台慢活 `self_task`（仅在主人对话中可用，同时 ≤3 个）、复核拍板 `decide_review`、静音主机 `mute_monitor`、旧待办 `phone_decisions`/`resolve_case`；读 worker 会话原文用 `worker_conversation`。\n"
             "5. 极速执行铁律（减少多轮空转）：\n"
-            "   - 查 worker 进度先看下方 LIVE-STATE 活任务摘要；若需实时明细，**一次运行** `" + f"{_BIN_DIR}/agentctl progress`" + " 拿全（支持传 worker 名或 job_id），严禁分 5–10 轮 `ls`/猜路径/反复写脚本试探。\n"
+            "   - 查 worker 进度先看下方实况摘要，未附摘要时调 live_state；若需实时明细，**一次运行** `" + f"{_BIN_DIR}/agentctl progress`" + " 拿全（支持传 worker 名或 job_id），严禁分 5–10 轮 `ls`/猜路径/反复写脚本试探。\n"
             "   - 上下文顶部「Worker PAUSE 状态（实时直读）」已列出各 worker（含 `shop-ops`）的实时状态；若某 worker 已明确核验为未暂停且红绿灯边界已知，不必重复 `read_file SKILL.md` 或 `ls PAUSE`；若标为「无法核验」则派工前必须先自行核实。\n"
             "   - **小活直办不下沉重 Worker**：单条命令 20 秒内可完成并验收的常规小操作（如开关单个小店账号调度、查余额/配置、单点探测），在遵守红绿灯前提下直接执行验收回复，不要拉起重型 worker 空转数分钟；只有批量测试、长程仿真、多轮训练或复杂排障才派给专业 worker。\n"
             "   - 多项只读查询尽量合并为单条命令或并行调用工具，减少模型往返次数。\n"
@@ -2734,6 +2770,11 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
             "修改或删除偏好须由用户在同步对话中明确提出。\n"
         )
     rules_block += _CHECK_LOCAL_FIRST
+    if interactive_wechat:
+        rules_block += (
+            "微信：把相互独立的查询合在一次 actions（最多 6 项）。已有回执足以回答就直接答复，"
+            "不要重复查询。还有问题要回答或需核验结果时不要省略后续步骤。\n"
+        )
 
     trace_id = str(uuid.uuid4())
     title = "Router AI (Gemini) · " + text[:36]
@@ -2948,7 +2989,12 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
                 raise
             return {"ok": False, "status": "续查返回异常", "error": type(exc).__name__}
 
-    # Up to 2 structured planning/action hops per steering cycle (step 0: neon-medium, step 1: neon-low),
+    def _results_json(limit):
+        if interactive_wechat:
+            return json.dumps(all_results, ensure_ascii=False, separators=(",", ":"))[:limit]
+        return json.dumps(all_results, ensure_ascii=False, indent=2)[:limit]
+
+    # Up to 2 structured planning/action hops per steering cycle,
     # followed by 1 fast plain-text synthesis if read results still need summarizing,
     # with optional safe mid-turn WeChat interjection steering (preempt / pre-action / pre-send).
     while hop_idx < max_total_hops:
@@ -2976,7 +3022,7 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
             if all_results:
                 prior_sections.append(
                     "\n=== 前一轮工具真实返回结果（请基于这些结果决定是否还需补充工具，或直接 mode=reply 答复用户；工具失败时必须诚实说明失败项与原因） ===\n"
-                    + json.dumps(all_results, ensure_ascii=False, indent=2)[:18000]
+                    + _results_json(18000)
                     + "\n"
                 )
             if executed_native_ops:
@@ -3024,12 +3070,15 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
                 sp = f"{td}/schema.json"
                 with open(sp, "w", encoding="utf-8") as schema:
                     json.dump(ROUTER_CHAT_SCHEMA, schema, ensure_ascii=False)
+                # 插话会重置 normal_hops，整个微信回合只有 hop_idx == 0 可以短等。
+                first_hop = hop_idx == 0 if interactive_wechat else normal_hops == 0
+                hop_wait = lock_wait if not recovery and (first_hop or long) else followup_lock_wait
                 cmd = [
                     AGY_TASK, "--name", ("router-selftask" if long else "router-chat") if hop_idx == 0 else "router-chat-hop2",
                     "--lane", lane,
                     "--model", hop_model,
                     "--schema", sp,
-                    "--lock-wait", str(lock_wait if not recovery and (normal_hops == 0 or long) else 15),
+                    "--lock-wait", str(hop_wait),
                     "--timeout", "300" if recovery else str(step_to),
                     "--tool-stall", "1200" if long else "300",
                 ]
@@ -3100,7 +3149,13 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
                 if st == "interrupted" and _can_interject():
                     _handle_preemption("preempt")
                     continue
-                if st in _AGY_ABORTS:
+                # 只有明确的执行前超时才与 busy 一样回退。执行中超时仍走只读续查。
+                preflight_timeout = (
+                    interactive_wechat and cur_hop_num == 0 and st == "timeout"
+                    and res.get("preflight") is True and not _has_side_effect() and not trace.steps
+                    and not any(res.get(k) for k in ("active_tool_detail", "completed_tools", "last_tool", "last_command"))
+                )
+                if st in _AGY_ABORTS and not preflight_timeout:
                     _start_recovery(res)
                     continue
                 if _has_side_effect() and not (isinstance(turn_state, dict) and turn_state.get("gemini_recovery_used")):
@@ -3288,6 +3343,15 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
                 break
 
             normal_hops += 1
+            # Only bypass hop2/synthesis if the complete turn can be acknowledged locally.
+            # The pre-send interruption checks and normal persistence still run below.
+            if (interactive_wechat and not reply and plan.get("need_followup") is False
+                    and not (previous or recovery or choice or interjections or native_mutated
+                             or prior_draft_reply or any_error or has_read_tool)
+                    and len(actions_req) == len(step_results)):
+                reply = _wechat_write_receipts(all_results)
+                if reply:
+                    break
             # Fast-path exit if all actions were pure write actions that succeeded and reply is ready
             if not need_followup and not has_read_tool and not any_error and reply:
                 extras = []
@@ -3351,7 +3415,7 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
                 "- 口语自然、简短利落，纯中文分段，不要使用 Markdown 符号（不要 **、#、代码块）；气氛合适时可在结尾另起一行附最多 1 个 `[STICKER:编号]`（严肃故障或长技术报告不发）。\n\n"
                 f"=== 用户本次消息 ===\n{synth_user_block}\n"
                 f"{fin_draft}\n"
-                f"=== 全部工具真实返回结果 ===\n{json.dumps(all_results, ensure_ascii=False, indent=2)[:20000]}\n"
+                f"=== 全部工具真实返回结果 ===\n{_results_json(20000)}\n"
             )
             if recovery:
                 prompt_fin += (
@@ -3370,7 +3434,7 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
             with tempfile.TemporaryDirectory(prefix="rchat-fin-") as tdf:
                 synth_cmd = [
                     AGY_TASK, "--name", "router-chat-synth", "--lane", lane, "--model", followup_model,
-                    "--no-tools", "--cwd", tdf, "--lock-wait", "15", "--timeout", str(synth_to),
+                    "--no-tools", "--cwd", tdf, "--lock-wait", str(followup_lock_wait), "--timeout", str(synth_to),
                 ]
                 if interject_ctx:
                     if interject_ctx.get("force_file"):
