@@ -2915,7 +2915,7 @@ def run_briefing(cfg: dict, *, dry: bool = False, if_due: bool = False, force: b
 
     sent = state.get("briefings_sent") or {}
     today = now_dt.strftime("%Y-%m-%d")
-    if pushed in ("queued", "sent", "disabled", "deferred_window", "partial_queued"):
+    if pushed in ("queued", "sent", "disabled", "deferred_window", "partial_queued", "deferred_retry"):
         sent[f"{today} {slot}"] = now_dt.isoformat(timespec="seconds")
     # Keep last 14 days
     cutoff_day = (now_dt - datetime.timedelta(days=14)).strftime("%Y-%m-%d")
@@ -2925,7 +2925,7 @@ def run_briefing(cfg: dict, *, dry: bool = False, if_due: bool = False, force: b
     ok = not pushed.startswith("error:")
     hist_level = (
         "info" if pushed in ("queued", "sent", "disabled")
-        else ("warn" if pushed in ("deferred_window", "partial_queued") else "error")
+        else ("warn" if pushed in ("deferred_window", "partial_queued", "deferred_retry") else "error")
     )
     _append_history(cfg, "briefing", hist_level, f"定时简报 · {slot}", f"{data['headline']} (push={pushed})")
     _append_board(cfg, f"briefing-{slot}", data.get("board_line") or data["headline"])

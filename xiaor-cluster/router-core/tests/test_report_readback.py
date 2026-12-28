@@ -443,3 +443,42 @@ class ReportReadbackTests(InboxFixture):
         inbox.run(self.c)
         self.assertNotIn("账单 327", self.gemini.call_args.args[0])
         self.send.assert_not_called()
+
+    def test_shop_ops_hash_ids_do_not_match_old_events_while_explicit_e_id_still_works(self):
+        self.path.write_text(json.dumps({"type": "result", "result": DETAIL}))
+        path103 = self.job("probe103", reported=1) / "events.jsonl"
+        path103.write_text(json.dumps({"type": "result", "result": DETAIL}))
+        with self.c:
+            # Force event IDs 10 and 103 to exist as historical closed events with distinct sources.
+            self.c.execute(
+                "insert or replace into events(id,source,worker,body,status) values(?,?,?,?,?)",
+                (10, "job:probe", "paper", "旧事件10摘要", "closed"),
+            )
+            self.c.execute(
+                "insert or replace into events(id,source,worker,body,status) values(?,?,?,?,?)",
+                (103, "job:probe103", "paper", "旧事件103摘要", "closed"),
+            )
+
+        shop_msg = (
+            "帮我让 shop-ops 查一下分组「ccmax反代pro」(#10, anthropic, 1.35x) "
+            "和账号「测试账号」(#103) 以及渠道 #108、#65 的计费和延迟。"
+        )
+        self.assertEqual(router_core._referenced_reports(self.c, shop_msg), [])
+        self.assertEqual(router_core._referenced_reports(self.c, "让 shop-ops 查 #103 的计费"), [])
+
+        # Follow-up question after an assistant reply citing shop-ops #10/#103 must not inject E10/E103.
+        alwayson.persist_turns_safe(
+            self.c,
+            "readback",
+            [("assistant", "已派 shop-ops 排查分组「ccmax反代pro」(#10) 下账号「foo」(#103) 的计费。")],
+        )
+        reply = self.ask_gemini("计费准不准？", plan("还在查，出结果我告诉你。"))
+        self.assertNotIn("E10", reply)
+        self.assertNotIn("E103", reply)
+        self.assertNotIn("账单 327", reply)
+
+        # Explicit E10 alongside shop-ops (#103) matches only E10.
+        mixed = "对照 E10 的数据，再看分组「ccmax反代pro」(#10) / 账号「foo」(#103) 计费。"
+        matched = router_core._referenced_reports(self.c, mixed)
+        labels = [label for label, _ in matched]
+        self.assertEqual(labels, ["E10 paper"])

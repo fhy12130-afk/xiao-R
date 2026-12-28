@@ -544,7 +544,10 @@ def _tree_entries(directory):
                 value = b"D"
                 visit(path)
             elif stat.S_ISREG(mode):
-                value = b"F" + bytes([mode & 0o111]) + _file_digest(path)
+                # Normalize executable bit to Git's POSIX semantics (owner +x vs non-exec)
+                # so sealed 0o500 releases match 0o755 exports from git ls-tree.
+                exec_bits = 0o111 if (mode & 0o100) else 0
+                value = b"F" + bytes([exec_bits]) + _file_digest(path)
             else:
                 raise ValueError(f"unsupported entry in release tree: {name}")
             entries[name] = value

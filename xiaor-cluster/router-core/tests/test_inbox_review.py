@@ -131,6 +131,46 @@ class SamplingReviewTests(InboxFixture):
                       self.send.call_args.args[0])
         self.assertEqual(casebook.sampling_alerts(self.c, self.clock.return_value, timezone.utc), [])
 
+    def test_channel_names_preserved_and_slashless_match_breaks_streak(self):
+        fail_report = (
+            "【4h Dubias 模型指纹巡检·🟡有提醒】\n"
+            "合并覆盖 6 渠道（已跳过停用分组：分组「特殊渠道ccmax」(#32, anthropic, 0.58x)）\n"
+            "- 分组「ccmax反代pro」(#10, anthropic, 1.35x) / "
+            "账号「ccmax 反代 pro 考拉1.05自营无兜底」(#32) [claude-opus-5-5]："
+            "Dubias 指纹检测未完成（2/2次采样失败：上游请求失败 [REDACTED]×2）"
+        )
+        ok_report = (
+            "【4h Dubias 模型指纹巡检·✅全项通过】\n"
+            "- 分组「ccmax反代pro」(#10, anthropic, 1.35x) / "
+            "账号「ccmax 反代 pro 考拉1.05自营无兜底」(#32) [claude-opus-5-5]："
+            "match → claude-opus-5.5(2次采样/未校准，第1名)"
+        )
+        self.assertEqual(casebook.sampling_results(ok_report), {"32": ""})
+        self.gemini.return_value = ("", "low", "quiet")
+        self.at(6, 15)
+        self.event("worker:shop-ops:dubias-1", fail_report, "shop-ops")
+        inbox.run(self.c)
+        self.send.assert_not_called()
+
+        self.at(10, 15)
+        self.event("worker:shop-ops:dubias-2", fail_report, "shop-ops")
+        inbox.run(self.c)
+        self.send.assert_called_once()
+        alert = self.send.call_args.args[0]
+        self.assertIn("渠道「ccmax 反代 pro 考拉1.05自营无兜底」(#32，分组「ccmax反代pro」)", alert)
+        self.assertNotIn("特殊渠道ccmax", alert)
+        self.assertIn("当日已连续 2 轮采样异常", alert)
+        # _SAMPLING_PREFIX must strip both named and legacy formats cleanly.
+        self.assertEqual(casebook.with_sampling_alerts(alert + "\n其它正常。", []), "其它正常。")
+        legacy = "渠道 #32 当日已连续 2 轮采样异常，建议排查上游或暂缓调度。06:15 2/2采样失败 → 10:15 2/2采样失败。\n其余正常。"
+        self.assertEqual(casebook.with_sampling_alerts(legacy, []), "其余正常。")
+
+        # A slashless match line breaks the failure streak so no alert remains.
+        self.at(14, 15)
+        self.event("worker:shop-ops:dubias-3", ok_report, "shop-ops")
+        inbox.run(self.c)
+        self.assertEqual(casebook.sampling_alerts(self.c, self.clock.return_value, timezone.utc), [])
+
     def test_fast_sender_uses_receipt_minute_and_keeps_same_round_on_rescan(self):
         self.at(14, 28)
         self.event("worker:shop-ops:morning", "08:30 #32 0/3 超时", "shop-ops")

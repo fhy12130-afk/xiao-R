@@ -1002,9 +1002,53 @@ def _event_reports(c, event, question):
     return records
 
 
+_SHOP_NUM_LOCAL_CTX = re.compile(
+    r"账号|渠道|分组|上游|卖价|倍率|兜底|调度|指纹|探活|映射|套餐|池子|模型|"
+    r"shopctl|shop-ops|ccmax|kiro|dubias|cctest|小店|sub2api|"
+    r"anthropic|openai|gemini|claude|gpt|反代|正价号|特价|考拉|葫芦|中转|"
+    r"进价|成本|单价|利润|计费规则",
+    re.I,
+)
+_SHOP_DOC_CTX = re.compile(
+    r"shop-ops|shopctl|dubias|cctest|ccmax|sub2api|小店|(?:账号|分组|渠道)「",
+    re.I,
+)
+_EXPLICIT_EVENT_HASH_PREFIX = re.compile(
+    r"(?:事件|待办|工单|回执|案例)\s*(?:编号\s*)?$",
+    re.I,
+)
+
+
+def _is_shop_entity_hash(text, match, *, doc_is_shop):
+    start, end = match.span()
+    prefix = text[max(0, start - 16):start]
+    # Explicit event noun immediately before `#N` (e.g. "事件 #12", "待办 #5") stays an event ref.
+    if _EXPLICIT_EVENT_HASH_PREFIX.search(prefix):
+        return False
+    # Parenthesized entity IDs such as `「...」(#10)` or `(#10, anthropic, 1.35x)` are channel/group IDs.
+    before_char = text[start - 1] if start > 0 else ""
+    after_char = text[end] if end < len(text) else ""
+    if before_char in "(（" and (after_char in ")）,，" or re.match(r"[\s,，]", text[end:end + 2])):
+        return True
+    line_start = text.rfind("\n", 0, start) + 1
+    line_end = text.find("\n", end)
+    if line_end < 0:
+        line_end = len(text)
+    local = text[max(line_start, start - 40):min(line_end, end + 40)]
+    if _SHOP_NUM_LOCAL_CTX.search(local):
+        return True
+    return doc_is_shop
+
+
 def _referenced_reports(c, text, *, question=None):
     """Only join explicit event/job references, never the worker's latest unrelated job."""
-    refs = re.findall(r"(?<![\w-])(?:E|#)([1-9][0-9]{0,12})\b", text, re.ASCII)
+    doc_is_shop = bool(_SHOP_DOC_CTX.search(text))
+    refs = []
+    for match in re.finditer(r"(?<![\w-])(E|#)([1-9][0-9]{0,12})\b", text, re.ASCII):
+        prefix, num = match.group(1), match.group(2)
+        if prefix == "#" and _is_shop_entity_hash(text, match, doc_is_shop=doc_is_shop):
+            continue
+        refs.append(num)
     jobs = re.findall(r"\b\d{8}-\d{6}-[a-zA-Z0-9]+\b", text, re.ASCII)
     reports = []
     for key in dict.fromkeys([*refs[:4], *jobs[:4]]):
@@ -2158,13 +2202,31 @@ def run_selfrun(c, tid):
     urgent = out.startswith("[URGENT]")
     if urgent:
         out = out[len("[URGENT]"):].strip()
-    if out and not out.startswith("[SILENT]"):
-        alwayson.queue_or_push(c, out, urgent=urgent)
+    # Commit terminal timer state before network delivery so transient WeChat push errors
+    # (e.g. HTTP 500 prepare failed) never strand a completed timer in `running`.
     with c:
         c.execute("update router_timers set status=? where id=?", (status, tid))
         # 顺延重试时需保留来源，只有进入终态才移除额外的原话副本。
         c.execute("delete from settings where k=?", (f"selftask_source_quote:{tid}",))
-    print(datetime.datetime.now(xc.get_tz(CFG)).strftime("%F %T"), f"selfrun T{tid} {kind} {status}:", out[:160], flush=True)
+    delivery = "silent"
+    if out and not out.startswith("[SILENT]"):
+        try:
+            delivery = alwayson.queue_or_push(c, out, urgent=urgent)
+        except Exception as push_exc:  # noqa: BLE001 - timer already finalized; never crash or revert status on push failure
+            delivery = f"error:{type(push_exc).__name__}"
+            print(
+                datetime.datetime.now(xc.get_tz(CFG)).strftime("%F %T"),
+                f"selfrun T{tid} {kind} push failed ({type(push_exc).__name__}):",
+                str(push_exc)[:160],
+                file=sys.stderr,
+                flush=True,
+            )
+    print(
+        datetime.datetime.now(xc.get_tz(CFG)).strftime("%F %T"),
+        f"selfrun T{tid} {kind} {status} ({delivery}):",
+        out[:160],
+        flush=True,
+    )
     return status
 
 

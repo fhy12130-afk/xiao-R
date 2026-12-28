@@ -600,3 +600,32 @@ class ProactivePatrolTests(unittest.TestCase):
         self.assertIn("disk full", errors.getvalue())
         self.assertEqual(result["push"], "sent")
         self.push.assert_called_once()
+
+    def test_sampling_patrol_shows_channel_name_and_clears_on_slashless_recovery(self):
+        fail_body = (
+            "- 分组「kiro 正价号」(#22, anthropic, 0.45x) / "
+            "账号「猪头肉0.35」(#65) [claude-opus-5-5]："
+            "Dubias 指纹检测未完成（2/2次采样失败：HTTP 403 [REDACTED]）"
+        )
+        ok_body = (
+            "- 分组「kiro 正价号」(#22, anthropic, 0.45x) / "
+            "账号「猪头肉0.35」(#65) [claude-opus-5-5]："
+            "match → claude-opus-5.5(2次采样/未校准，第1名)"
+        )
+        with patch.object(router_core, "STATE", self.state), closing(router_core.db()) as c:
+            for idx, (hour, minute) in enumerate([(2, 15), (6, 15)], 1):
+                now = datetime(2026, 12, 28, hour, minute, tzinfo=timezone.utc).timestamp()
+                with patch("time.time", return_value=now):
+                    casebook.typed(c, "shop-ops", f"named-{idx}", "notice", fail_body)
+            now = datetime(2026, 12, 28, 6, 20, tzinfo=timezone.utc).timestamp()
+            with patch("time.time", return_value=now):
+                result = self.report(no_llm=True)
+            self.assertEqual(result["tier"], "decision")
+            pushed_text = self.push.call_args.args[1]
+            self.assertIn("渠道「猪头肉0.35」(#65，分组「kiro 正价号」) 当日已连续 2 轮采样异常", pushed_text)
+
+            now_ok = datetime(2026, 12, 28, 10, 15, tzinfo=timezone.utc).timestamp()
+            with patch("time.time", return_value=now_ok):
+                casebook.typed(c, "shop-ops", "named-3", "notice", ok_body)
+                recovered = self.report(no_llm=True)
+            self.assertEqual(recovered["tier"], "clean")

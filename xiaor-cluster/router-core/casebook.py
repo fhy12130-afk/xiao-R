@@ -63,6 +63,16 @@ _COUNT_SUFFIX = re.compile(
 _TIMEOUT = re.compile(r"超时|timed?\s*out", re.I)
 _INCOMPLETE = re.compile(rf"少采样|{_SAMPLE_FAILURE}|未采满|漏采")
 _RECOVERED = re.compile(rf"{_SAMPLE_RECOVERY}|已恢复正常")
+_MATCH_SAMPLED = re.compile(r"\bmatch\s*(?:→|->)\s*[^\n()（）]{1,80}[(（]\s*[1-9]\d*\s*次采样", re.I)
+_GROUP_ACCOUNT_META = re.compile(
+    r"分组「([^」\n]{1,80})」(?:\s*[(（][^()（）\n]{0,80}[)）])?\s*[/／]\s*"
+    r"(?:账号|渠道)「([^」\n]{1,80})」\s*[(（]\s*[#＃](\d{1,10})(?!\d)"
+)
+_ACCOUNT_ONLY_META = re.compile(
+    r"(?:账号|渠道)「([^」\n]{1,80})」\s*[(（]\s*[#＃](\d{1,10})(?!\d)"
+    r"(?:[^()（）\n]*?分组「([^」\n]{1,80})」)?"
+)
+_GROUP_ONLY_META = re.compile(r"分组「([^」\n]{1,80})」\s*[(（]\s*[#＃](\d{1,10})(?!\d)")
 _ROUND_TIME = re.compile(r"^\s*(?:[\w.-]+：\s*)?[【\[]?([01]?\d|2[0-3]):([0-5]\d)(?!\d)")
 _CLOCK_SKEW = timedelta(minutes=5)
 _WORKER_COPY_MINUTES = 15
@@ -84,21 +94,41 @@ def _sample_count(detail):
     return candidate
 
 
-def sampling_results(report):
-    """One result per channel per report. Empty result means a verified recovery."""
+def _line_channel_meta(line, channels):
+    """Extract account/group names only for channels that produced a sampling result on this line."""
+    meta = {}
+    if not channels:
+        return meta
+    for group, account, cid in _GROUP_ACCOUNT_META.findall(line):
+        if cid in channels:
+            meta[cid] = (account.strip(), group.strip())
+    for account, cid, group in _ACCOUNT_ONLY_META.findall(line):
+        if cid in channels and cid not in meta:
+            meta[cid] = (account.strip(), (group or "").strip())
+    for group, cid in _GROUP_ONLY_META.findall(line):
+        if cid in channels and cid not in meta:
+            meta[cid] = ("", group.strip())
+    return meta
+
+
+def _sampling_results_and_meta(report):
+    """Return (results_by_channel, meta_by_channel). Empty result means verified recovery."""
     # A copied notification includes the model's own summary after the trail.
     # Neither part is a new observation, even if it spans several sentences.
     if re.search(r"连续\s*\d+\s*轮采样异常", report):
-        return {}
+        return {}, {}
     results = {}
+    meta = {}
     for line in re.split(r"[。\n；;]", report):
         # A parent (e.g. #10) and a sampled group (#32) can share a line.
         fields = _CHANNEL.split(line)
+        line_channels = set()
         for channel, detail in zip(fields[1::2], fields[2::2]):
             detail = re.sub(r"(?:没有|未发生|无|未|零|(?<!\d)0\s*次)\s*超时|超时\s*[:：=]?\s*0\s*次", "", detail)
             timeout = _TIMEOUT.search(detail)
             counts = _sample_count(detail)
             sampled = re.search(r"采样|首字|漏采|未采满", detail)
+            matched_sampled = _MATCH_SAMPLED.search(detail)
             # Keep direct status reports, but a generic channel label cannot
             # turn a date, quota or account ratio into a measurement.
             status = detail.strip(" )）:：")
@@ -106,7 +136,7 @@ def sampling_results(report):
             if date:
                 status = status[date.end():].lstrip(" :：")
             direct_timeout = _TIMEOUT.match(status) and (date or re.search(r"巡检|分组|渠道|ccmax", line, re.I))
-            if not (sampled or counts or status == "已恢复正常" or direct_timeout):
+            if not (sampled or counts or status == "已恢复正常" or direct_timeout or matched_sampled):
                 continue
             ratio = ""
             short = False
@@ -118,11 +148,33 @@ def sampling_results(report):
                 short = done < total
             if timeout:
                 results[channel] = ratio + "超时"
+                line_channels.add(channel)
             elif short or _INCOMPLETE.search(detail):
                 results[channel] = ratio + ("采样失败" if "失败" in detail else "少采样")
-            elif ratio or _RECOVERED.search(detail):
+                line_channels.add(channel)
+            elif ratio or _RECOVERED.search(detail) or matched_sampled:
                 results[channel] = ""
+                line_channels.add(channel)
+        if line_channels:
+            meta.update(_line_channel_meta(line, line_channels))
+    return results, meta
+
+
+def sampling_results(report):
+    """One result per channel per report. Empty result means a verified recovery."""
+    results, _ = _sampling_results_and_meta(report)
     return results
+
+
+def _format_channel_label(channel, meta):
+    account, group = meta if meta else ("", "")
+    if account and group:
+        return f"渠道「{account}」(#{channel}，分组「{group}」)"
+    if account:
+        return f"渠道「{account}」(#{channel})"
+    if group:
+        return f"分组「{group}」(#{channel})"
+    return f"渠道 #{channel}"
 
 
 def _sampling_reports(c, since, now):
@@ -156,6 +208,7 @@ def sampling_incidents(c, now, tz, *, current=None):
     """Map each channel's latest failing round to its rolling 24h alert."""
     since = now - 86400
     rounds = {}
+    channel_meta = {}
     receipt_minutes = {}
 
     def record(stamp, body, key=None):
@@ -170,12 +223,18 @@ def sampling_incidents(c, now, tz, *, current=None):
             stamp = min(stamp, measured.timestamp())
             if not since <= stamp <= now:
                 return
-        for channel, result in sampling_results(body).items():
+        results, meta = _sampling_results_and_meta(body)
+        for channel, result in results.items():
             # Daily notes have minute precision. Mirrors and retries aren't new rounds.
             minute = int(stamp // 60)
             observations = rounds.setdefault(channel, {})
             if minute not in observations or (key is not None and stamp >= observations[minute][0]):
                 observations[minute] = (stamp, result, key)
+            info = meta.get(channel)
+            if info:
+                prev = channel_meta.get(channel)
+                if prev is None or stamp >= prev[0] or (not prev[1][0] and info[0]):
+                    channel_meta[channel] = (stamp, info)
 
     for key, stamp, worker, body in _sampling_reports(c, since, now):
         if not key[1] and _CHANNEL.search(body):
@@ -204,7 +263,8 @@ def sampling_incidents(c, now, tz, *, current=None):
         period, fmt = ("当日", "%H:%M") if today else ("近24小时", "%m-%d %H:%M")
         trail = " → ".join(f"{at.strftime(fmt)} {result}" for at, result in reversed(chain))
         key = f"sampling:{channel}:{max(observations)}"
-        incidents[key] = f"渠道 #{channel} {period}已连续 {len(chain)} 轮采样异常，建议排查上游或暂缓调度。{trail}。"
+        label = _format_channel_label(channel, channel_meta.get(channel, (0, ("", "")))[1])
+        incidents[key] = f"{label} {period}已连续 {len(chain)} 轮采样异常，建议排查上游或暂缓调度。{trail}。"
     return incidents
 
 
@@ -214,7 +274,8 @@ def sampling_alerts(c, now, tz, *, current=None):
 
 
 _SAMPLING_PREFIX = re.compile(
-    r"^(?:渠道 #\d+ (?:当日|近24小时)已连续 \d+ 轮采样异常，建议排查上游或暂缓调度。[^\n]*(?:\n|$))+"
+    r"^(?:(?:渠道|分组)(?:「[^」\n]+」\(#\d+(?:，分组「[^」\n]+」)?\)| #\d+) "
+    r"(?:当日|近24小时)已连续 \d+ 轮采样异常，建议排查上游或暂缓调度。[^\n]*(?:\n|$))+"
 )
 
 

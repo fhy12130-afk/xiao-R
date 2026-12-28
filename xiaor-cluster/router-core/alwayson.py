@@ -853,8 +853,21 @@ def _send_wechat_window_reminder(c, cfg, cur_mtime, kind, text):
     return f"sent:{kind}"
 
 
+def _is_wechat_transient_delivery_error(exc):
+    """Return True when a WeChat delivery failure is transient and safe to queue for retry."""
+    if isinstance(exc, WeChatDeliveryError):
+        if exc.window_expired:
+            return False
+        if _wechat_payload_rejection(exc) and exc.status_code != 500:
+            return False
+        return True
+    if isinstance(exc, (TimeoutError, OSError)):
+        return True
+    return isinstance(exc, RuntimeError) and "not acknowledged" in str(exc).lower()
+
+
 def queue_or_push(c, text, urgent=False):
-    """小r 主动想说的话：深夜不紧急就先攒着，9 点后再发；微信 24h 窗口过期时自动暂存并经独立告警提示。"""
+    """小r 主动想说的话：深夜不紧急就先攒着，9 点后再发；微信 24h 窗口过期或临时 500 时自动暂存待补发。"""
     if _quiet_now() and not urgent:
         _enqueue_pending_message(c, text, dedupe=False)
         return "queued"
@@ -886,6 +899,16 @@ def queue_or_push(c, text, urgent=False):
             # Chunk 1 already delivered; persist remaining tail so callers do not replay chunk 1.
             _enqueue_pending_message(c, exc.remaining_text, dedupe=True)
             return "partial_queued"
+        if _is_wechat_transient_delivery_error(exc):
+            _enqueue_pending_message(c, text, dedupe=True)
+            print("queue_or_push deferred transient wechat error", exc.status_code, str(exc)[:120], flush=True)
+            return "deferred_retry"
+        raise
+    except Exception as exc:
+        if _is_wechat_transient_delivery_error(exc):
+            _enqueue_pending_message(c, text, dedupe=True)
+            print("queue_or_push deferred transient wechat error", type(exc).__name__, str(exc)[:120], flush=True)
+            return "deferred_retry"
         raise
     _clear_wechat_window_block(c, ack_alert=True, expected_mtime=pre_mtime)
     return "sent"

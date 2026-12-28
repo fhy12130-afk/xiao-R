@@ -218,6 +218,28 @@ class TestReleaseManagement(ReleaseFixture):
         with self.assertRaisesRegex(review_gate.StaticBlock, "differs from git evidence"):
             review_gate._verify_patch_tree(self.home, target, patch)
 
+    def test_private_exec_mode_sealed_release_matches_git_export_baseline(self):
+        self.init_baseline()
+        script = self.candidate / "patrol.py"
+        script.write_text("#!/usr/bin/env python3\nprint('ok')\n")
+        script.chmod(0o700)
+        self.deploy_drill("private-exec")
+        release_mgr.promote(self.home)
+        lkg = (self.router / "lkg").resolve()
+        # Sealed snapshot strips write bits -> 0o500 while git export yields 0o755.
+        self.assertEqual((lkg / "patrol.py").stat().st_mode & 0o777, 0o500)
+        target = self.home / "exported-base"
+        runner.export_tree(self.router / "core-repo", "HEAD", target)
+        self.assertEqual((target / "patrol.py").stat().st_mode & 0o777, 0o755)
+        self.assertTrue(runner.matches_release(target, lkg))
+        self.assertEqual(
+            release_mgr.compute_tree_sha256(target),
+            release_mgr.compute_tree_sha256(lkg),
+        )
+        # Non-executable vs executable must still hash differently.
+        (target / "patrol.py").chmod(0o644)
+        self.assertFalse(runner.matches_release(target, lkg))
+
     def test_quota_type_errors_block_new_deployments_but_not_status(self):
         self.init_baseline()
         policy = release_mgr.load_policy(self.home)

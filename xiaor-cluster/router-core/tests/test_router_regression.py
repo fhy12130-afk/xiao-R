@@ -107,6 +107,140 @@ class RouterCoreRegressionTests(unittest.TestCase):
             if not had_state:
                 self.assertFalse((CORE_DIR / "state").exists())
 
+    def test_selfrun_marks_done_and_queues_on_wechat_http_500_prepare_failed(self):
+        import io
+        import json
+        import urllib.error
+        import urllib.request
+        from unittest.mock import patch
+
+        import alwayson
+        import router_core
+
+        with tempfile.TemporaryDirectory(prefix="router-t163-") as tmp:
+            root = Path(tmp)
+            weclaw = root / "weclaw"
+            weclaw.mkdir()
+            (weclaw / "router-owner.json").write_text('{"User":"owner"}', encoding="utf-8")
+            (weclaw / "context-tokens.json").write_text("{}", encoding="utf-8")
+            cfg = {
+                "identity": {"timezone": "UTC"},
+                "paths": {"weclaw_dir": str(weclaw)},
+                "channels": {"wechat_enabled": True, "wechat_api": "http://127.0.0.1:18012/api/send"},
+            }
+            state_dir = root / "state"
+            state_dir.mkdir()
+            with patch.object(router_core, "STATE", state_dir), \
+                    patch.object(router_core, "ROOT", root):
+                conn = router_core.db()
+                try:
+                    with conn:
+                        conn.execute(
+                            "insert into router_timers(id,due_at,kind,note,status,created_at) "
+                            "values(163,0,'self','查超算','running',0)"
+                        )
+                        conn.execute("insert into settings(k,v) values('selftask_source_quote:163','查一下')")
+
+                    attempts = []
+                    state = {"fail": True}
+
+                    def fake_urlopen(req, timeout=20):
+                        body = json.loads(req.data.decode("utf-8"))
+                        attempts.append(body["text"])
+                        if state["fail"]:
+                            raise urllib.error.HTTPError(
+                                req.full_url,
+                                500,
+                                "Internal Server Error",
+                                {},
+                                io.BytesIO(b'{"error":"send failed: prepare failed"}'),
+                            )
+                        return io.BytesIO(b'{"status":"ok"}')
+
+                    with patch.object(alwayson.xc, "load_config", return_value=cfg), \
+                            patch.object(alwayson, "_quiet_now", return_value=False), \
+                            patch.object(router_core, "CFG", cfg), \
+                            patch.object(router_core, "ask", return_value="超算进度正常，T166 已排好。"), \
+                            patch.object(urllib.request, "urlopen", side_effect=fake_urlopen), \
+                            patch("builtins.print"):
+                        result = router_core.run_selfrun(conn, 163)
+                        self.assertEqual(result, "done")
+                        timer_status = conn.execute("select status from router_timers where id=163").fetchone()[0]
+                        self.assertEqual(timer_status, "done")
+                        self.assertIsNone(
+                            conn.execute("select v from settings where k='selftask_source_quote:163'").fetchone()
+                        )
+                        queued = [
+                            tuple(r)
+                            for r in conn.execute(
+                                "select text, status from pending_messages where status='pending'"
+                            ).fetchall()
+                        ]
+                        self.assertEqual(queued, [("超算进度正常，T166 已排好。", "pending")])
+
+                        # Once WeChat recovers (200), flush_pending delivers the queued message without loss.
+                        state["fail"] = False
+                        alwayson.flush_pending(conn)
+                        self.assertEqual(
+                            [tuple(r) for r in conn.execute("select status from pending_messages").fetchall()],
+                            [("sent",)],
+                        )
+                        self.assertEqual(attempts, ["超算进度正常，T166 已排好。", "超算进度正常，T166 已排好。"])
+                finally:
+                    conn.close()
+
+    def test_queue_or_push_partial_http_500_only_retries_remaining_chunk(self):
+        import io
+        import json
+        import urllib.error
+        import urllib.request
+        from unittest.mock import patch
+
+        import alwayson
+
+        with tempfile.TemporaryDirectory(prefix="router-500-chunk-") as tmp:
+            root = Path(tmp)
+            weclaw = root / "weclaw"
+            weclaw.mkdir()
+            (weclaw / "router-owner.json").write_text('{"User":"owner"}', encoding="utf-8")
+            (weclaw / "context-tokens.json").write_text("{}", encoding="utf-8")
+            cfg = {
+                "paths": {"weclaw_dir": str(weclaw)},
+                "channels": {"wechat_api": "http://127.0.0.1:18012/api/send"},
+            }
+            conn = sqlite3.connect(":memory:")
+            try:
+                alwayson.initialize(conn)
+                chunk1 = "甲" * 400
+                chunk2 = "乙" * 400
+                sent = []
+                fail_second = {"active": True}
+
+                def fake_urlopen(req, timeout=20):
+                    txt = json.loads(req.data.decode("utf-8"))["text"]
+                    if txt.startswith("乙") and fail_second["active"]:
+                        fail_second["active"] = False
+                        raise urllib.error.HTTPError(
+                            req.full_url,
+                            500,
+                            "Internal Server Error",
+                            {},
+                            io.BytesIO(b'{"error":"send failed: prepare failed"}'),
+                        )
+                    sent.append(txt)
+                    return io.BytesIO(b'{"status":"ok"}')
+
+                with patch.object(alwayson.xc, "load_config", return_value=cfg), \
+                        patch.object(alwayson, "_quiet_now", return_value=False), \
+                        patch.object(urllib.request, "urlopen", side_effect=fake_urlopen):
+                    res = alwayson.queue_or_push(conn, chunk1 + "\n\n" + chunk2, urgent=True)
+                    self.assertEqual(res, "partial_queued")
+                    self.assertEqual(sent, [chunk1])
+                    alwayson.flush_pending(conn)
+                    self.assertEqual(sent, [chunk1, chunk2])
+            finally:
+                conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()
