@@ -571,6 +571,79 @@ def recent_wechat(max_items=32, max_chars=32000, cfg=None, *, redact=None):
     return recent[::-1]
 
 
+def wechat_turn_updates(previous, deliveries, inbound):
+    """Refresh assistant receipts. Only claimed queue records can supply user text."""
+    from alwayson import _wechat_text_parts, parse_ts_epoch
+
+    seen = {(m.get("_ts"), m["content"]) for m in previous
+            if m["role"] == "assistant" and "_seq" not in m}
+    fresh = []
+    for m in reversed(recent_wechat()):
+        if m["role"] == "assistant" and (m.get("_ts"), m["content"]) in seen:
+            break
+        fresh.append(m)
+    fresh.reverse()
+
+    # Match backwards so repeated approvals use distinct, recent log entries.
+    # Log entries locate the claimed messages, never supply new user text.
+    def locate(role, matches, end, received=None):
+        for i in range(end - 1, -1, -1):
+            if fresh[i]["role"] == role and fresh[i]["content"].strip() in matches:
+                return i
+        if received:
+            # Intake can precede the matching inbound log line.
+            for i in range(end):
+                if "_ts" in fresh[i] and (parse_ts_epoch(fresh[i]["_ts"]) or 0) > received:
+                    return i
+        return end
+
+    # A local push may appear in multiple chunks or only on a later hop.
+    def copies(body):
+        return {body.strip()} | {part.strip() for _, part in _wechat_text_parts(body)}
+
+    logged_parts = set()
+    for m in previous:
+        if "_seq" in m:
+            logged_parts.update(copies(m["content"]))
+    reports = []
+    end = len(fresh)
+    for seq, _, body in sorted(deliveries, key=lambda row: row[0], reverse=True):
+        parts = copies(body)
+        logged_parts.update(parts)
+        end = locate("assistant", parts, end)
+        reports.append((seq, end, {"role": "assistant", "content": body, "_proactive": True, "_seq": seq}))
+
+    # For an unindexed queue file, use log order to find the next report.
+    # Keep it before the next claimed user message even if both logs are late.
+    users = []
+    end = len(fresh)
+    next_seq = float("inf")
+    for seq, text, *received in reversed(inbound):
+        end = locate("user", {text[:9000].strip()}, end, received[0] if received else None)
+        if seq is None:
+            seq = min((s for s, pos, _ in reports if end < pos < len(fresh) and s < next_seq),
+                      default=next_seq)
+        next_seq = seq
+        users.append((seq, end, {"role": "user", "content": text}))
+
+    # Sequence order wins over gateway latency. Insert each local message at
+    # its log position or immediately before the next local event, whichever
+    # comes first. Stable sorting preserves queued users on equal fallback keys.
+    slots = [[] for _ in range(len(fresh) + 1)]
+    limit = len(fresh)
+    for _, position, message in sorted(reports + users, key=lambda row: row[0], reverse=True):
+        limit = min(limit, position)
+        slots[limit].append(message)
+
+    result = []
+    for i, m in enumerate(fresh):
+        result.extend(reversed(slots[i]))
+        if m["role"] == "assistant" and m["content"].strip() not in logged_parts:
+            result.append(m)
+    result.extend(reversed(slots[-1]))
+    return result
+
+
 def sync_wechat(c):
     from router_core import lock
 

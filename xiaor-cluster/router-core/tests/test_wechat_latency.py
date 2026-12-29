@@ -1,6 +1,7 @@
 """Offline checks for work done before a WeChat reply and while the queue is locked."""
 import json
 import os
+import sqlite3
 import subprocess
 import tempfile
 import unittest
@@ -9,6 +10,7 @@ from unittest.mock import Mock, call, patch
 
 import alwayson
 import router_core as router
+import session_history
 from tests.test_confirmed_dispatch import plan
 
 
@@ -435,6 +437,299 @@ class WechatChatTests(WechatFixture):
         self.assertIn("还有别的任务吗", self.prompts[1])
         self.assertIn("已静音主机 demo", self.prompts[1])
         self.assertEqual(reply, "已静音，没有别的任务")
+
+    def run_concurrent_turn(self, during_chat, first_plan=None, during_followup=None, followup_plan=None):
+        self.first = "直接干吧，然后在2点前不计入额度限制"
+        self.offer = "T143 完工，代码审查项要做哪些？"
+        self.question = "T142 完工，老大看什么时候想继续推进 Mac 伴随端和 v1.2，喊我一声就行。"
+        self.second = "开工自动做吧"
+        self.log = [{"role": "assistant", "content": self.offer, "_proactive": True},
+                    {"role": "user", "content": self.first}]
+        self.history.side_effect = lambda: list(self.log)
+        self.prompts = []
+        self.commands = []
+        self.background = router.db()
+        self.addCleanup(self.background.close)
+        self.send = self.replace(patch("alwayson._push_wechat"))
+        self.replace(patch("router_core.wechat_log"))
+        self.replace(patch("router_core._heartbeat"))
+        self.replace(patch.dict(os.environ, ROUTER_WECHAT_NO_DEBOUNCE="1"))
+
+        def run(cmd, **kwargs):
+            if cmd[0] == "systemd-run":
+                return subprocess.CompletedProcess(cmd, 0)
+            self.commands.append(cmd)
+            self.prompts.append(kwargs["input"])
+            if len(self.prompts) == 1:
+                during_chat()
+                result = first_plan or plan("只处理了审查项")
+            else:
+                if len(self.prompts) == 2 and during_followup:
+                    during_followup()
+                result = followup_plan or plan("已逐项核对两路任务")
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(result))
+
+        self.backend.side_effect = run
+        router.enqueue_wechat(self.first)
+        router.run_wechat_queue(self.db)
+        self.assertFalse(list((router.WECHAT_QUEUE / "pending").glob("*.json")))
+        done, = (router.WECHAT_QUEUE / "done").glob("*.json")
+        return json.loads(done.read_text(encoding="utf-8"))
+
+    def complete_selftask(self, body, delivery="sent"):
+        timer = alwayson.add_timer(self.background, "+0m", "检查进度", kind="selftask")
+        with patch("router_core.ask", return_value=body), patch("builtins.print"), \
+                patch("alwayson.queue_or_push", return_value=delivery):
+            router.run_selfrun(self.background, timer["id"])
+
+    def test_selftask_question_and_approval_during_chat_refresh_the_same_turn(self):
+        def during_chat():
+            self.complete_selftask(self.question)
+            self.log.extend([
+                {"role": "assistant", "content": "T142 测试已通过", "_proactive": True},
+                {"role": "assistant", "content": self.question, "_proactive": True},
+                {"role": "user", "content": self.second},
+            ])
+            router.enqueue_wechat(self.second)
+
+        done = self.run_concurrent_turn(during_chat)
+        self.assertEqual([self.flag("--name", i) for i in range(len(self.commands))],
+                         ["router-chat", "router-chat-hop2"])
+        self.assertEqual(self.history.call_count, 2)
+        first, second = self.prompts
+        self.assertNotIn(self.question, first)
+        self.assertNotIn(self.second, first)
+        self.assertIn("多路待开工询问", second)
+        parts = [self.offer, self.first, "T142 测试已通过", self.question, self.second]
+        self.assertEqual([second.count(part) for part in parts], [1] * len(parts))
+        offsets = [second.index(part) for part in parts]
+        self.assertEqual(offsets, sorted(offsets))
+        events = self.db.execute("select seq,kind from wechat_chat_events order by seq")
+        self.assertEqual([tuple(row) for row in events], [(1, "inbound"), (2, "question"), (3, "inbound")])
+        self.assertEqual(done["raw_texts"], [self.first, self.second])
+        self.assertEqual(done["interject_count"], 1)
+        turns = alwayson.fetch_turns(self.db, "wechat-owner")
+        self.assertEqual(turns[0][:2], ("user", self.first + "\n\n" + self.second))
+        self.send.assert_called_once_with("已逐项核对两路任务")
+
+    def test_question_alone_refreshes_once_even_before_gateway_logs_delivery(self):
+        self.config.write_text("channels:\n  wechat_interject_enabled: false\n", encoding="utf-8")
+        done = self.run_concurrent_turn(lambda: self.complete_selftask(self.question))
+        first, second = self.prompts
+        self.assertNotIn(self.question, first)
+        self.assertIn(self.question, second)
+        self.assertIn("后台回执本身不是授权", second)
+        self.assertEqual(self.flag("--name", 1), "router-chat-hop2")
+        self.assertEqual(done["text"], self.first)
+        self.assertEqual(alwayson.fetch_turns(self.db, "wechat-owner")[0][:2], ("user", self.first))
+        self.send.assert_called_once_with("已逐项核对两路任务")
+
+    def test_approval_arriving_in_followup_keeps_the_question_once(self):
+        def during_followup():
+            self.log.append({"role": "assistant", "content": self.question, "_proactive": True,
+                             "_ts": "2026-12-27T12:18:50+08:00"})
+            router.enqueue_wechat(self.second)
+
+        self.run_concurrent_turn(lambda: self.complete_selftask(self.question), during_followup=during_followup)
+        first, followup, final = self.prompts
+        self.assertNotIn(self.question, first)
+        self.assertIn(self.question, followup)
+        self.assertNotIn(self.second, followup)
+        self.assertEqual(final.count(self.question), 1)
+        self.assertEqual(final.count(self.second), 1)
+        self.assertLess(final.index(self.question), final.index(self.second))
+        self.send.assert_called_once_with("已逐项核对两路任务")
+
+    def test_inbound_alone_refreshes_history_on_preemption(self):
+        def during_chat():
+            self.log.append({"role": "assistant", "content": "并发回执", "_proactive": True})
+            router.enqueue_wechat(self.second)
+
+        self.run_concurrent_turn(during_chat, {"status": "interrupted"})
+        first, second = self.prompts
+        self.assertNotIn("并发回执", first)
+        self.assertIn("并发回执", second)
+        self.assertIn(self.second, second)
+        self.send.assert_called_once_with("已逐项核对两路任务")
+
+    def test_ordinary_or_undelivered_selftask_does_not_restart_chat(self):
+        def during_chat():
+            self.complete_selftask("测试完成。")
+            self.complete_selftask("是否开工？", delivery="queued")
+            self.complete_selftask("[SILENT]")
+
+        self.run_concurrent_turn(during_chat)
+        self.assertEqual(len(self.prompts), 1)
+        self.assertEqual(self.history.call_count, 1)
+        self.send.assert_called_once_with("只处理了审查项")
+
+    def test_retry_only_announces_a_selftask_question_after_delivery(self):
+        marks = []
+
+        def during_chat():
+            timer = alwayson.add_timer(self.background, "+0m", "准备下一步", kind="selftask")
+            with patch("router_core.ask", return_value=self.question), patch("builtins.print"), \
+                    patch("alwayson._quiet_now", return_value=True):
+                router.run_selfrun(self.background, timer["id"])
+            marks.append(alwayson.wechat_watermark(self.db))
+            with patch("alwayson._quiet_now", return_value=False), \
+                    patch("alwayson._wechat_window_blocked", return_value=False), \
+                    patch("alwayson._wechat_context_token_info", return_value=(1, 0)), \
+                    patch("alwayson._clear_wechat_window_block"):
+                alwayson.flush_pending(self.background)
+            marks.append(alwayson.wechat_watermark(self.db))
+
+        self.run_concurrent_turn(during_chat)
+        self.assertEqual(marks, [1, 2])
+        self.assertEqual(len(self.prompts), 2)
+        self.assertIn(self.question, self.prompts[1])
+        self.assertEqual(self.send.call_args_list, [call(self.question), call("已逐项核对两路任务")])
+
+    def test_approval_before_question_stays_before_it_and_stale_plan_is_skipped(self):
+        def during_chat():
+            router.enqueue_wechat(self.second)
+            self.complete_selftask(self.question)
+
+        stale = plan("准备派工", [("self_task", {"task": "旧计划"})])
+        with patch("router_core.tool") as tool:
+            self.run_concurrent_turn(during_chat, stale)
+        tool.assert_not_called()
+        self.assertEqual(len(self.prompts), 2)
+        self.assertLess(self.prompts[1].index(self.second), self.prompts[1].index(self.question))
+        self.send.assert_called_once_with("已逐项核对两路任务")
+
+    def test_immediate_event_uses_the_same_cleaned_text_as_the_gateway(self):
+        def during_chat():
+            timer = alwayson.add_timer(self.background, "+0m", "检查进度", kind="selftask")
+            formatted = "E42 demo 原文「历史回执」\n" + self.question
+            with patch("router_core.ask", return_value="完成"), patch("builtins.print"), \
+                    patch("router_core.memory.development_report_prompt", return_value="按约定汇报"), \
+                    patch("router_core._development_report", return_value=formatted), \
+                    patch("alwayson._quiet_now", return_value=False), \
+                    patch("alwayson._wechat_window_blocked", return_value=False), \
+                    patch("alwayson._wechat_context_token_info", return_value=(1, 0)), \
+                    patch("alwayson._clear_wechat_window_block"):
+                router.run_selfrun(self.background, timer["id"])
+            self.log.append({"role": "assistant", "content": self.question, "_proactive": True})
+
+        self.run_concurrent_turn(during_chat)
+        self.assertEqual(self.send.call_args_list, [call(self.question), call("已逐项核对两路任务")])
+        body, = self.db.execute("select body from wechat_chat_events where kind='question'").fetchone()
+        self.assertEqual(body, self.question)
+        self.assertEqual(self.prompts[1].count(self.question), 1)
+        self.assertNotIn("E42 demo 原文", self.prompts[1])
+
+    def test_gateway_reminders_keep_their_place_around_claimed_approvals(self):
+        def during_chat():
+            self.complete_selftask(self.question)
+            router.enqueue_wechat(self.second)
+            router.enqueue_wechat("先做手机端")
+            self.log.extend([
+                {"role": "assistant", "content": self.question, "_proactive": True},
+                {"role": "user", "content": self.second},
+                {"role": "assistant", "content": "新的收件箱提醒", "_proactive": True},
+                {"role": "user", "content": "先做手机端"},
+                {"role": "assistant", "content": "会议即将开始", "_proactive": True},
+                {"role": "user", "content": "未领取的指令"},
+            ])
+
+        self.run_concurrent_turn(during_chat)
+        _, prompt = self.prompts
+        parts = [self.question, self.second, "新的收件箱提醒", "先做手机端", "会议即将开始"]
+        offsets = [prompt.index(part) for part in parts]
+        self.assertEqual(offsets, sorted(offsets))
+        self.assertEqual([prompt.count(part) for part in parts], [1] * len(parts))
+        self.assertNotIn("未领取的指令", prompt)
+
+    def test_reminder_timestamp_orders_it_when_inbound_log_is_late(self):
+        self.history.return_value = [
+            {"role": "assistant", "content": "之前的提醒", "_ts": "1970-01-01T00:00:09Z"},
+            {"role": "assistant", "content": "之后的提醒", "_ts": "1970-01-01T00:00:11Z"},
+        ]
+        updates = session_history.wechat_turn_updates([], [], [(1, "开工", 10)])
+        self.assertEqual([m["content"] for m in updates], ["之前的提醒", "开工", "之后的提醒"])
+
+    def test_unindexed_approval_stays_before_a_later_question_and_identical_approval(self):
+        self.history.return_value = [
+            {"role": "user", "content": "开工"},
+            {"role": "assistant", "content": "日程提醒", "_proactive": True},
+            {"role": "assistant", "content": "手机端也开工吗？", "_proactive": True},
+            {"role": "user", "content": "开工"},
+        ]
+        updates = session_history.wechat_turn_updates(
+            [], [(2, "question", "手机端也开工吗？")], [(None, "开工"), (3, "开工")])
+        self.assertEqual([(m["role"], m["content"]) for m in updates], [
+            ("user", "开工"), ("assistant", "日程提醒"),
+            ("assistant", "手机端也开工吗？"), ("user", "开工"),
+        ])
+
+    def test_preemption_with_empty_drain_and_question_syncs_the_next_baseline(self):
+        drain = Mock(return_value="")
+
+        def during_chat():
+            self.complete_selftask(self.question)
+            router._touch_wechat_signal(".interject", "boundary")
+            ctx = router._WECHAT_INTERJECT_CTX.get()
+            ctx["drain"] = drain
+            self.sync = ctx["sync_baseline"] = Mock(wraps=ctx["sync_baseline"])
+
+        self.run_concurrent_turn(during_chat, {"status": "interrupted"})
+        drain.assert_called_once_with("preempt")
+        self.sync.assert_called_once_with()
+        self.assertEqual(self.flag("--interrupt-baseline", 1), "boundary")
+        self.assertIn(self.question, self.prompts[1])
+        self.send.assert_called_once_with("已逐项核对两路任务")
+
+    def test_native_write_warning_survives_ordered_updates(self):
+        first = {"status": "interrupted", "had_side_effect_tool": True,
+                 "completed_tools": [{"name": "write_file", "detail": "已写入测试笔记"}]}
+        self.run_concurrent_turn(lambda: router.enqueue_wechat(self.second), first)
+        _, prompt = self.prompts
+        self.assertIn("已写入测试笔记", prompt)
+        self.assertIn("已生效的修改严禁重复执行", prompt)
+        self.assertIn("可正常调用 Router 工具或执行新的只读/补充命令", prompt)
+        self.assertEqual(prompt.count(self.second), 1)
+
+    def test_claude_fallback_after_refresh_keeps_each_instruction_once(self):
+        def during_chat():
+            self.complete_selftask(self.question)
+            router.enqueue_wechat(self.second)
+
+        config = {"model": "offline", "token": "offline-" + self.root.name}
+        (self.root / "model.json").write_text(json.dumps(config), encoding="utf-8")
+        answer = {"content": [{"type": "text", "text": "备用答复"}]}
+        busy = {"status": "busy", "ok": False, "preflight": True}
+        with patch("session_history.model_request", return_value=answer) as fallback, patch("sys.stderr"):
+            self.run_concurrent_turn(during_chat, followup_plan=busy)
+        fallback.assert_called_once()
+        prompt = fallback.call_args.kwargs["prompt"]
+        self.assertEqual(fallback.call_args.args[2]["messages"][-1], {"role": "user", "content": prompt})
+        for part in (self.first, self.question, self.second):
+            self.assertEqual(prompt.count(part), 1)
+        self.assertLess(prompt.index(self.first), prompt.index(self.question))
+        self.assertLess(prompt.index(self.question), prompt.index(self.second))
+        self.assertEqual(alwayson.fetch_turns(self.db, "wechat-owner")[0][:2],
+                         ("user", self.first + "\n\n" + self.second))
+        self.send.assert_called_once_with("备用答复")
+
+    def test_failed_event_insert_still_drains_pending_file_in_fifo_order(self):
+        def during_chat():
+            self.complete_selftask(self.question)
+            with patch("alwayson.record_wechat_event", side_effect=sqlite3.OperationalError("offline")):
+                router.enqueue_wechat(self.second)
+            pending, = (router.WECHAT_QUEUE / "pending").glob("*.json")
+            self.unindexed = json.loads(pending.read_text(encoding="utf-8"))
+            router.enqueue_wechat("补充一句")
+
+        done = self.run_concurrent_turn(during_chat)
+        self.assertIsNone(self.unindexed.get("event_seq"))
+        self.assertEqual(self.unindexed["text"], self.second)
+        self.assertEqual(done["raw_texts"], [self.first, self.second, "补充一句"])
+        _, prompt = self.prompts
+        self.assertEqual(prompt.count(self.second), 1)
+        self.assertLess(prompt.index(self.question), prompt.index(self.second))
+        self.assertLess(prompt.index(self.second), prompt.index("补充一句"))
+        self.send.assert_called_once_with("已逐项核对两路任务")
 
 
 class WechatQueueTests(WechatFixture):

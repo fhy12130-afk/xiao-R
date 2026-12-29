@@ -74,7 +74,7 @@ class DevelopmentReportTests(unittest.TestCase):
         self.assert_prompt(chat.call_args.kwargs["sysmsg"])
         self.assertNotIn("结果放在哪", chat.call_args.args[2])
         self.assertEqual(saved, ["[URGENT] " + SUMMARY])
-        push.assert_called_once_with(self.db, SUMMARY, urgent=True)
+        push.assert_called_once_with(self.db, SUMMARY, urgent=True, selftask=True)
         note, = (self.workspace / "notes").glob("*.md")
         self.assertIn(DETAILS, note.read_text(encoding="utf-8"))
 
@@ -86,7 +86,7 @@ class DevelopmentReportTests(unittest.TestCase):
                 patch("alwayson.queue_or_push") as push, patch("builtins.print"):
             for tid in (1, 2):
                 self.assertEqual(router_core.run_selfrun(self.db, tid), "done")
-        push.assert_called_once_with(self.db, SUMMARY, urgent=False)
+        push.assert_called_once_with(self.db, SUMMARY, urgent=False, selftask=True)
 
     def test_wechat_claude_and_read_only_fallback(self):
         self.enable()

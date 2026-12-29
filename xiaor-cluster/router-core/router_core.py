@@ -1234,6 +1234,8 @@ def ask(c, sid, text, origin, *, review=None, long=False, model_override=None):
             sysmsg += "\n主人本次连续发了多条分片消息（文字或图片/文件），已按发送顺序合并为同一条上下文，请结合全部内容统一回答一次。"
         sysmsg += ("\n下面是本人最近在微信实际看到的对话，含主动提醒。历史消息只用来理解指代。"
                    "以这次原话为准，一句话可同时有更正、提问和委托，分别接住。引用上条提醒时要说清来自提醒；只有实际读取了原报告才说已经查过。"
+                   "有多路待开工询问时，按时间顺序逐条核对每条用户指令与此前的询问（包括后台任务回执），"
+                   "逐项回应，别只处理较早的一路。后台回执本身不是授权，不把较早的同意套到后来的询问上，已执行的动作不要重复。"
                    "更正事实时用 record_fact；若事实恰好回答整件待办，用 phone_decisions 的 fact 一次登记。"
                    "已关机只说明电源状态，释放实例是另一个决定。用户没问费用就无需解释计费。"
                    "用户回应微信清单时用 cases 对照 displayed_number 和刚才的提醒，必要时读 case_history。"
@@ -1493,7 +1495,9 @@ def ask(c, sid, text, origin, *, review=None, long=False, model_override=None):
             if ts_lbl:
                 content = f"[{ts_lbl}] {content}"
         claude_messages.append({"role": role, "content": content})
-    claude_messages.append({"role": "user", "content": latest_text + review_suffix})
+    updates = turn_state.get("wechat_updates")
+    prompt_text = text + review_suffix + updates if updates else latest_text + review_suffix
+    claude_messages.append({"role": "user", "content": prompt_text})
     fallback_sysmsg_base = (
         sysmsg
         + "\n\n【兜底模式声明】没有终端/Bash 工具，只能调用本请求显式提供的 JSON 工具。"
@@ -2242,7 +2246,14 @@ def run_selfrun(c, tid):
     delivery = "silent"
     if out and not out.startswith("[SILENT]"):
         try:
-            delivery = alwayson.queue_or_push(c, out, urgent=urgent)
+            delivery = alwayson.queue_or_push(c, out, urgent=urgent, selftask=kind == "selftask")
+            if kind == "selftask" and delivery == "sent":
+                try:
+                    with c:
+                        # Match the payload queue_or_push sent after report formatting.
+                        alwayson.record_wechat_event(c, "selftask", alwayson.strip_report_prefix(out))
+                except sqlite3.Error as exc:
+                    wechat_log("selftask_event_failed", tid=tid, error=str(exc)[:160])
         except Exception as push_exc:  # noqa: BLE001 - timer already finalized; never crash or revert status on push failure
             delivery = f"error:{type(push_exc).__name__}"
             print(
@@ -3286,8 +3297,15 @@ def enqueue_wechat(text):
         wechat_log("force_interrupt", id=mid, active=active)
         if active:
             return
+    data = {"id": mid, "text": text, "received": time.time()}
+    try:
+        with contextlib.closing(sqlite3.connect(STATE / "router.sqlite", timeout=15)) as events, events:
+            data["event_seq"] = alwayson.record_wechat_event(events, "inbound")
+    except sqlite3.Error as exc:
+        # The pending file remains authoritative even if the event index is unavailable.
+        wechat_log("inbound_event_failed", id=mid, error=str(exc)[:160])
     tmp = WECHAT_QUEUE / "pending" / (mid + ".tmp")
-    tmp.write_text(json.dumps({"id": mid, "text": text, "received": time.time()}, ensure_ascii=False), encoding="utf-8")
+    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
     os.chmod(tmp, 0o600)
     os.replace(tmp, WECHAT_QUEUE / "pending" / (mid + ".json"))
     if (not _is_wechat_control_command(text, "router")
@@ -3382,18 +3400,19 @@ def _wechat_interject_context(c, proc_path, item, consumed_map, batch_parts_ref,
     force_base = _read_wechat_signal(".force-interrupt")
     sig_base = [_read_wechat_signal(".interject")]
     cur_target = setting(c, "wechat-target", "router")
-    can_steer = (
-        cfg_now["enabled"]
-        and cfg_now["interject_enabled"]
-        and cfg_now["interject_max_rounds"] > 0
-        and cur_target == "router"
+    router_chat = (
+        cur_target == "router"
         and not _is_wechat_control_command(item["text"], cur_target)
         and not _is_wechat_xiao3_oneshot(item["text"])
     )
+    can_steer = (router_chat and cfg_now["enabled"] and cfg_now["interject_enabled"]
+                 and cfg_now["interject_max_rounds"] > 0)
 
     drain_failed_flag = [False]
+    drained = []
 
     def _drain_interject(mode="steer"):
+        drained.clear()
         ij_deb = cfg_now["interject_debounce"]
         ij_media = min(cfg_now["media_debounce"], max(ij_deb, 8.0)) if ij_deb > 0 else 0.0
         ij_files, ij_items, ij_wait = _collect_wechat_batch(
@@ -3420,6 +3439,7 @@ def _wechat_interject_context(c, proc_path, item, consumed_map, batch_parts_ref,
             raise
         batch_parts_ref[:] = item.get("raw_texts") or [item["text"]]
         batch_times_ref[:] = item.get("raw_received") or [item.get("received")] * len(batch_parts_ref)
+        drained.extend((it.get("event_seq"), it["text"], it["_received"]) for it in ij_items)
         sig_base[0] = _read_wechat_signal(".interject")
         wechat_log(
             "interject",
@@ -3457,6 +3477,8 @@ def _wechat_interject_context(c, proc_path, item, consumed_map, batch_parts_ref,
         return not _is_wechat_xiao3_oneshot(first["text"])
 
     return {
+        "watermark": alwayson.wechat_watermark(c) if router_chat else None,
+        "drained": drained,
         "signal_file": str(WECHAT_QUEUE / ".interject") if can_steer else "",
         "signal_baseline": lambda: sig_base[0],
         "sync_baseline": lambda: sig_base.__setitem__(0, _read_wechat_signal(".interject")),
@@ -3467,7 +3489,9 @@ def _wechat_interject_context(c, proc_path, item, consumed_map, batch_parts_ref,
         "drain": _drain_interject if can_steer else (lambda _mode="": ""),
         "latest_text": lambda: item.get("text", "") if item.get("interject_count") else "",
         "drain_failed": lambda: drain_failed_flag[0],
-        "max_rounds": cfg_now["interject_max_rounds"] if can_steer else 0,
+        # Disabling input coalescing leaves new user messages queued separately.
+        # A newly delivered question can still refresh the active chat once.
+        "max_rounds": cfg_now["interject_max_rounds"] if can_steer else int(router_chat),
     }
 
 

@@ -60,7 +60,35 @@ INBOX_SCHEMA = {
 }
 
 
+_CHAT_EVENTS_SCHEMA = """
+    create table if not exists wechat_chat_events(
+        seq integer primary key autoincrement, kind text not null, body text not null
+    )
+"""
+_CONFIRMATION_REQUEST = re.compile(
+    r"？|\?(?=\s|$)|喊我一声|说一声|等你(?:确认|点头|拍板|一句话)|请(?:你)?(?:确认|选择|拍板)|"
+    r"要不要|是否(?:继续|开始|开工|推进)|随时可以开工|(?:继续|开工|推进|开始)吗"
+)
+
+
+def record_wechat_event(c, kind, body=""):
+    """Allocate a sequence in the caller's transaction, independent of wall time."""
+    if kind == "inbound":
+        # Deferred intake can run before the first runner initializes the database.
+        c.execute(_CHAT_EVENTS_SCHEMA)
+    if kind == "selftask" and _CONFIRMATION_REQUEST.search(body):
+        kind = "question"
+    seq = c.execute("insert into wechat_chat_events(kind,body) values(?,?)", (kind, body)).lastrowid
+    c.execute("delete from wechat_chat_events where seq <= ?", (seq - 128,))
+    return seq
+
+
+def wechat_watermark(c):
+    return c.execute("select coalesce(max(seq),0) from wechat_chat_events").fetchone()[0]
+
+
 def initialize(c):
+    c.execute(_CHAT_EVENTS_SCHEMA)
     c.executescript("""
     create table if not exists settings(k text primary key, v text not null);
     create table if not exists pending_messages(
@@ -70,6 +98,7 @@ def initialize(c):
         status text not null default 'pending'
     );
     create index if not exists pending_messages_status on pending_messages(status,id);
+    create table if not exists pending_selftasks(message_id integer primary key);
     create table if not exists router_timers(
         id integer primary key,
         due_at integer not null,
@@ -633,9 +662,10 @@ def _record_wechat_window_block(c, detail, *, expected_mtime=None, touch_blocked
     return True
 
 
-def _enqueue_pending_message(c, text, *, dedupe=False):
+def _enqueue_pending_message(c, text, *, dedupe=False, selftask=False):
     with c:
         _begin_immediate(c)
+        dup = None
         if dedupe:
             c.execute(
                 "update pending_messages set status='expired' "
@@ -646,11 +676,14 @@ def _enqueue_pending_message(c, text, *, dedupe=False):
                 "select id from pending_messages where status='pending' and text=? order by id desc limit 1",
                 (text,),
             ).fetchone()
-            if dup:
-                # Refresh TTL timestamp so a near-TTL duplicate never swallows a fresh notification.
-                c.execute("update pending_messages set created_at=CURRENT_TIMESTAMP where id=?", (dup[0],))
-                return
-        c.execute("insert into pending_messages(text,created_at) values(?,CURRENT_TIMESTAMP)", (text,))
+        if dup:
+            # Refresh TTL timestamp so a near-TTL duplicate never swallows a fresh notification.
+            mid = dup[0]
+            c.execute("update pending_messages set created_at=CURRENT_TIMESTAMP where id=?", (mid,))
+        else:
+            mid = c.execute("insert into pending_messages(text,created_at) values(?,CURRENT_TIMESTAMP)", (text,)).lastrowid
+        if selftask:
+            c.execute("insert or ignore into pending_selftasks values(?)", (mid,))
 
 
 def _push_wechat_media(media_url, *, cfg=None, owner=None):
@@ -897,16 +930,16 @@ def strip_report_prefix(text):
     return ("[URGENT] " if urgent and body else "") + body
 
 
-def queue_or_push(c, text, urgent=False):
+def queue_or_push(c, text, urgent=False, *, selftask=False):
     """小r 主动想说的话：深夜不紧急就先攒着，9 点后再发；微信 24h 窗口过期或临时 500 时自动暂存待补发。"""
     text = strip_report_prefix(text)
     if not text.strip():
         return "silent"
     if _quiet_now() and not urgent:
-        _enqueue_pending_message(c, text, dedupe=False)
+        _enqueue_pending_message(c, text, dedupe=False, selftask=selftask)
         return "queued"
     if _wechat_window_blocked(c):
-        _enqueue_pending_message(c, text, dedupe=True)
+        _enqueue_pending_message(c, text, dedupe=True, selftask=selftask)
         if urgent:
             _record_wechat_window_block(
                 c,
@@ -920,7 +953,7 @@ def queue_or_push(c, text, urgent=False):
         _push_wechat(text)
     except WeChatDeliveryError as exc:
         if exc.window_expired:
-            _enqueue_pending_message(c, exc.remaining_text or text, dedupe=True)
+            _enqueue_pending_message(c, exc.remaining_text or text, dedupe=True, selftask=selftask)
             _record_wechat_window_block(
                 c,
                 exc.detail or str(exc),
@@ -931,16 +964,16 @@ def queue_or_push(c, text, urgent=False):
             return "deferred_window"
         if exc.remaining_text:
             # Chunk 1 already delivered; persist remaining tail so callers do not replay chunk 1.
-            _enqueue_pending_message(c, exc.remaining_text, dedupe=True)
+            _enqueue_pending_message(c, exc.remaining_text, dedupe=True, selftask=selftask)
             return "partial_queued"
         if _is_wechat_transient_delivery_error(exc):
-            _enqueue_pending_message(c, text, dedupe=True)
+            _enqueue_pending_message(c, text, dedupe=True, selftask=selftask)
             print("queue_or_push deferred transient wechat error", exc.status_code, str(exc)[:120], flush=True)
             return "deferred_retry"
         raise
     except Exception as exc:
         if _is_wechat_transient_delivery_error(exc):
-            _enqueue_pending_message(c, text, dedupe=True)
+            _enqueue_pending_message(c, text, dedupe=True, selftask=selftask)
             print("queue_or_push deferred transient wechat error", type(exc).__name__, str(exc)[:120], flush=True)
             return "deferred_retry"
         raise
@@ -990,6 +1023,8 @@ def flush_pending(c):
                 "where status='pending' and datetime(created_at) < datetime('now', ?)",
                 (f"-{_WECHAT_PENDING_TTL_HOURS} hours",),
             )
+            c.execute("delete from pending_selftasks where not exists "
+                      "(select 1 from pending_messages where id=message_id and status='pending')")
         after_id = 0
         retry_error = None
         last_ok_mtime = None
@@ -1047,6 +1082,8 @@ def flush_pending(c):
             with c:
                 _begin_immediate(c)
                 c.execute("update pending_messages set status='sent' where id=?", (row[0],))
+                if c.execute("delete from pending_selftasks where message_id=?", (row[0],)).rowcount:
+                    record_wechat_event(c, "selftask", text)
             last_ok_mtime = pre_mtime
         if last_ok_mtime is not None:
             _clear_wechat_window_block(c, ack_alert=True, expected_mtime=last_ok_mtime)
@@ -2970,6 +3007,8 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
     interject_max = max(0, int(interject_ctx.get("max_rounds", 3))) if interject_ctx else 0
     interject_rounds = 0
     interjections = []
+    watermark = interject_ctx.get("watermark") if interject_ctx else None
+    turn_updates = []
     normal_hops = 0
     hop_idx = 0
     force_stopped = False
@@ -3016,40 +3055,70 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
             force_had_side_effect = _has_side_effect()
         return force_stopped
 
-    def _append_interjection(added_text):
-        nonlocal interject_rounds, current_user_turn, ctx_pack, normal_hops
-        interject_rounds += 1
-        interjections.append(added_text)
-        current_user_turn = (current_user_turn.rstrip() + "\n\n" + added_text.strip()).strip()
-        if isinstance(turn_state, dict):
-            turn_state["text"] = current_user_turn
-            turn_state["interjections"] = list(interjections)
-        ctx_pack = _build_ctx_pack(current_user_turn)
-        normal_hops = 0
-
-    def _drain_interjection(mode):
-        nonlocal interject_rounds
-        added = interject_ctx["drain"](mode) or ""
-        if added and choice and current_user_turn == choice:
-            merged = confirmed_option(messages[:-1], choice + "\n" + added)
-            if merged:
-                # The queue already persisted the second receipt. Keep a ready
-                # plan or reply instead of discarding it and running another hop.
+    def _take_interjection(mode, *, preempted=False):
+        nonlocal interject_rounds, current_user_turn, ctx_pack, normal_hops, watermark
+        if not _can_interject():
+            return False
+        added = ""
+        draining = preempted or interject_ctx["peek"]()
+        if draining:
+            added = interject_ctx["drain"](mode) or ""
+        events = []
+        if watermark is not None:
+            events = c.execute(
+                "select seq,kind,body from wechat_chat_events where seq>? order by seq", (watermark,)
+            ).fetchall()
+            # Intake may have published a file between peek and this snapshot.
+            # Drain still enforces FIFO, command boundaries and the consumed ledger.
+            if not draining and any(kind == "inbound" for _, kind, _ in events):
+                added = interject_ctx["drain"](mode) or ""
+        deliveries = [row for row in events if row[1] != "inbound"]
+        question = any(kind == "question" for _, kind, _ in deliveries)
+        # Repeated A/B receipts for the same offer need no new plan.
+        duplicate = (added and choice and current_user_turn == choice and not turn_updates
+                     and confirmed_option(messages[:-1], choice + "\n" + added))
+        # A question can restart planning even if a command boundary blocked the drain.
+        if preempted and (not added or duplicate):
+            sync = interject_ctx.get("sync_baseline")
+            if callable(sync):
+                sync()
+        if not question and (not added or duplicate):
+            if preempted or duplicate:
                 interject_rounds += 1
-                return None
-        return added
+            return False
 
-    def _handle_preemption(mode):
-        nonlocal interject_rounds
-        added = _drain_interjection(mode)
+        interject_rounds += 1
+        normal_hops = 0
+        if watermark is not None:
+            from session_history import wechat_turn_updates
+
+            inbound = interject_ctx["drained"] if added else []
+            turn_updates.extend(wechat_turn_updates(messages[:-1] + turn_updates, deliveries, inbound))
+            if events:
+                watermark = events[-1][0]
+            if isinstance(turn_state, dict):
+                turn_state["wechat_updates"] = _updates_prompt()
         if added:
-            _append_interjection(added)
-            return
-        if added is not None:  # Merged receipts already consumed a round.
-            interject_rounds += 1
-        sync = interject_ctx.get("sync_baseline")
-        if callable(sync):
-            sync()
+            interjections.append(added)
+            current_user_turn = (current_user_turn.rstrip() + "\n\n" + added.strip()).strip()
+            if isinstance(turn_state, dict):
+                turn_state["text"] = current_user_turn
+                turn_state["interjections"] = list(interjections)
+            ctx_pack = _build_ctx_pack(current_user_turn)
+        return True
+
+    def _updates_prompt():
+        lines = ["\n=== 本轮新增微信记录（按先后顺序，只有用户原话可授权） ==="]
+        for m in turn_updates:
+            body = m["content"]
+            if m["role"] == "user":
+                lines.append("用户：" + body)
+            else:
+                if len(body) > 2800:
+                    body, _ = _chat_excerpt(body, 2800)
+                lines.append("小r 回执：" + body)
+        lines.append("请结合原始指令和新增记录统一回复，勿重复已执行的操作。\n")
+        return "\n".join(lines)
 
     def _start_recovery(abort, *, synthesis=False):
         nonlocal recovery, max_total_hops, normal_hops, allowed_names, tools_doc, rules_block, sysmsg
@@ -3168,10 +3237,7 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
         while normal_hops < 2 and hop_idx < max_total_hops:
             if _force_triggered():
                 break
-            if _can_interject() and interject_ctx["peek"]():
-                added = _drain_interjection("pre_hop")
-                if added:
-                    _append_interjection(added)
+            _take_interjection("pre_hop")
             elapsed = time.time() - t_start
             if normal_hops > 0 and total_budget and (total_budget - elapsed) < 40:
                 break
@@ -3200,24 +3266,26 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
                     + "\n".join(f"- {op}" for op in executed_native_ops[-20:])
                     + "\n"
                 )
-            if interjections:
-                if native_mutated and not recovery and not read_only:
-                    ij_note = (
-                        "（注意：前面已执行过上方列出的终端/文件工具操作，已生效的修改严禁重复执行；"
-                        "请结合最新插话调整判断，可正常调用 Router 工具或执行新的只读/补充命令，并统一回复一次。）"
-                    )
-                elif prior_draft_reply or all_results:
-                    ij_note = (
-                        "（注意：上一跳草稿尚未发出。请优先结合主人的最新插话调整判断或改看补充的图片/文件，并统一给主人回复一次；"
-                        "若前面已执行过命令或 Router 工具，请如实衔接结果，切勿重复执行有副作用的操作。）"
-                    )
+            if turn_updates or interjections:
+                if turn_updates:
+                    prior_sections.append(_updates_prompt())
                 else:
-                    ij_note = "（请把上面的原始消息与这里的插话补充当作同一次完整输入，一并理解并统一回复一次。）"
-                prior_sections.append(
-                    "\n=== 主人在你刚才思考/执行期间刚插话补充的新消息 ===\n"
-                    + "\n\n".join(interjections)
-                    + "\n" + ij_note + "\n"
-                )
+                    prior_sections.append(
+                        "\n=== 主人在你刚才思考/执行期间刚插话补充的新消息 ===\n"
+                        + "\n\n".join(interjections) + "\n"
+                    )
+                if native_mutated and not recovery and not read_only:
+                    prior_sections.append(
+                        "（注意：前面已执行过上方列出的终端/文件工具操作，已生效的修改严禁重复执行；"
+                        "请结合最新消息调整判断，可正常调用 Router 工具或执行新的只读/补充命令，并统一回复一次。）\n"
+                    )
+                elif interjections and (prior_draft_reply or all_results):
+                    prior_sections.append(
+                        "（注意：上一跳草稿尚未发出。请优先结合主人的最新插话调整判断或改看补充的图片/文件，并统一给主人回复一次；"
+                        "若前面已执行过命令或 Router 工具，请如实衔接结果，切勿重复执行有副作用的操作。）\n"
+                    )
+                elif not turn_updates:
+                    prior_sections.append("（请把上面的原始消息与这里的插话补充当作同一次完整输入，一并理解并统一回复一次。）\n")
             prior_block = "".join(prior_sections)
             if choice and current_user_turn == choice and not (read_only or recovery):
                 prior_block += confirmation_prompt(choice)
@@ -3316,7 +3384,7 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
                     reply = _blocked(_agy_abort_summary(res)["中止原因"])
                     break
                 if st == "interrupted" and _can_interject():
-                    _handle_preemption("preempt")
+                    _take_interjection("preempt", preempted=True)
                     continue
                 # 只有明确的执行前超时才与 busy 一样回退。执行中超时仍走只读续查。
                 preflight_timeout = (
@@ -3378,16 +3446,13 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
                     return "确认已暂停，等待重新核对。"
                 reply = "确认已过期或收到后续消息，已停止后续操作。前面的操作可能已生效，请核对进度。"
                 break
-            if _can_interject() and interject_ctx["peek"]():
-                added = _drain_interjection("pre_action")
-                if added:
-                    skipped = [str(it.get("tool") or "").strip() for it in actions_req[:_CHAT_ACTION_LIMIT] if it.get("tool")]
-                    note = f"（计划调用 {', '.join(skipped)}，因主人刚插话暂缓未执行）" if skipped else ""
-                    if reply or note:
-                        prior_draft_reply = _redact_preserve_format(((reply + "\n" + note) if reply and note else (reply or note)).strip())
-                    reply = ""
-                    _append_interjection(added)
-                    continue
+            if _take_interjection("pre_action"):
+                skipped = [str(it.get("tool") or "").strip() for it in actions_req[:_CHAT_ACTION_LIMIT] if it.get("tool")]
+                note = f"（计划调用 {', '.join(skipped)}，因收到新消息暂缓未执行）" if skipped else ""
+                if reply or note:
+                    prior_draft_reply = _redact_preserve_format(((reply + "\n" + note) if reply and note else (reply or note)).strip())
+                reply = ""
+                continue
 
             step_results = []
             has_read_tool = False
@@ -3570,11 +3635,8 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
         if all_results and not reply:
             if _force_triggered():
                 break
-            if _can_interject() and interject_ctx["peek"]():
-                added = _drain_interjection("pre_synth")
-                if added:
-                    _append_interjection(added)
-                    continue
+            if _take_interjection("pre_synth"):
+                continue
             fin_draft = (
                 f"\n=== 上一跳已查明的事实/拟稿（仅供参考，工具成败以真实返回为准） ===\n{prior_draft_reply[:1600]}\n"
                 if prior_draft_reply else ""
@@ -3587,6 +3649,8 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
                     else current_user_turn
                 )
             )
+            if turn_updates:
+                synth_user_block = user_turn + _updates_prompt()
             prompt_fin = (
                 f"{sysmsg.strip()}\n\n"
                 f"当前时间：{format_now(cur_tz)}\n"
@@ -3640,7 +3704,7 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
                     force_had_side_effect = _has_side_effect()
                     break
                 if rf_st == "interrupted" and _can_interject():
-                    _handle_preemption("preempt_synth")
+                    _take_interjection("preempt_synth", preempted=True)
                     continue
                 if rf_st in _AGY_ABORTS and recovery is None:
                     _start_recovery(rf, synthesis=True)
@@ -3662,14 +3726,11 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
         if _force_triggered():
             reply = ""
             break
-        if _can_interject() and interject_ctx["peek"]():
-            added = _drain_interjection("pre_send")
-            if added:
-                if reply:
-                    prior_draft_reply = _redact_preserve_format(reply)
-                reply = ""
-                _append_interjection(added)
-                continue
+        if _take_interjection("pre_send"):
+            if reply:
+                prior_draft_reply = _redact_preserve_format(reply)
+            reply = ""
+            continue
         break
 
     if force_stopped:
