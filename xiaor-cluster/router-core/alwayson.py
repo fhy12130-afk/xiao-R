@@ -871,8 +871,37 @@ def _is_wechat_transient_delivery_error(exc):
     return isinstance(exc, RuntimeError) and "not acknowledged" in str(exc).lower()
 
 
+_REPORT_PREFIX = re.compile(r"(?:E\d+\s+(?:[\w.-]+\s+)?|overseer\s+)原文\s*「", re.I)
+
+
+def strip_report_prefix(text):
+    """Remove legacy readback blocks, including nested quotes, from proactive messages."""
+    body = text.lstrip()
+    urgent = body.startswith("[URGENT]")
+    body = body.removeprefix("[URGENT]").lstrip()
+    if not _REPORT_PREFIX.match(body):
+        return text
+    while match := _REPORT_PREFIX.match(body):
+        depth = 1
+        for index in range(match.end(), len(body)):
+            if body[index] == "「":
+                depth += 1
+            elif body[index] == "」":
+                depth -= 1
+                if not depth:
+                    body = body[index + 1:].lstrip()
+                    break
+        else:
+            # A truncated quote has no reliable boundary with the task result.
+            return ""
+    return ("[URGENT] " if urgent and body else "") + body
+
+
 def queue_or_push(c, text, urgent=False):
     """小r 主动想说的话：深夜不紧急就先攒着，9 点后再发；微信 24h 窗口过期或临时 500 时自动暂存待补发。"""
+    text = strip_report_prefix(text)
+    if not text.strip():
+        return "silent"
     if _quiet_now() and not urgent:
         _enqueue_pending_message(c, text, dedupe=False)
         return "queued"
@@ -974,17 +1003,21 @@ def flush_pending(c):
                 if row is None:
                     break
                 after_id = row[0]
-                c.execute("update pending_messages set status='sending' where id=?", (row[0],))
+                text = strip_report_prefix(row[1])
+                if not text.strip():
+                    c.execute("update pending_messages set status='expired' where id=?", (row[0],))
+                    continue
+                c.execute("update pending_messages set status='sending',text=? where id=?", (text, row[0]))
             pre_mtime, _ = _wechat_context_token_info()
             try:
-                _push_wechat(row[1])
+                _push_wechat(text)
             except WeChatDeliveryError as exc:
                 rejected = _wechat_payload_rejection(exc)
                 permanent = rejected and exc.status_code != 500
                 with c:
                     _begin_immediate(c)
                     c.execute("update pending_messages set text=?,status=? where id=?",
-                              (exc.remaining_text or row[1], "failed" if permanent else "pending", row[0]))
+                              (exc.remaining_text or text, "failed" if permanent else "pending", row[0]))
                 if permanent:
                     print("flush_pending rejected payload", row[0], exc.status_code, flush=True)
                     continue
@@ -2023,7 +2056,7 @@ def _recent_worker_sessions_hint(workers_list):
     return hints
 
 
-def _compact_context_pack(c, workers_list, tz=None, *, wechat=False):
+def _compact_context_pack(c, workers_list, tz=None, *, wechat=False, background=False):
     import casebook
 
     cur_tz = _resolve_tz(tz)
@@ -2039,17 +2072,6 @@ def _compact_context_pack(c, workers_list, tz=None, *, wechat=False):
         except Exception as e:  # noqa: BLE001 - 实况服务失败不应阻断聊天
             live_snap = f"(live_state 暂不可用: {e})"
         sections.append(f"=== 实况摘要（节选，缺项不代表不存在） ===\n{live_snap}")
-    open_choices = []
-    with contextlib.suppress(Exception):
-        open_choices = casebook.choices(c)[:12]
-    recent_batches = []
-    with contextlib.suppress(Exception):
-        recent_batches = [
-            {"id": r[0][:8], "msg": (r[1] or "")[:650]}
-            for r in c.execute(
-                "select id, message from inbox_batch where state='sent' and message!='' order by rowid desc limit 2"
-            ).fetchall()
-        ]
     facts = []
     with contextlib.suppress(Exception):
         now_ep = time.time()
@@ -2077,8 +2099,17 @@ def _compact_context_pack(c, workers_list, tz=None, *, wechat=False):
     if not wechat:
         add_json("活跃 worker 最新会话 ID（可直接用于 worker_conversation）",
                  _recent_worker_sessions_hint(workers_list), _SESSION_HINT_CHARS)
-    add_json("旧版待办清单（phone_choices，仅这些有 P 编号）", open_choices, 1600)
-    add_json("最近微信批报（inbox_batch，无 P 编号）", recent_batches, 1400)
+    if not background:
+        with contextlib.suppress(Exception):
+            add_json("旧版待办清单（phone_choices，仅这些有 P 编号）", casebook.choices(c)[:12], 1600)
+        with contextlib.suppress(Exception):
+            recent_batches = [
+                {"id": r[0][:8], "msg": (r[1] or "")[:650]}
+                for r in c.execute(
+                    "select id, message from inbox_batch where state='sent' and message!='' order by rowid desc limit 2"
+                )
+            ]
+            add_json("最近微信批报（inbox_batch，无 P 编号）", recent_batches, 1400)
     if not revs and not timers:
         sections.append("待拍板复核：无；待触发定时器：无")
     else:
@@ -2790,7 +2821,7 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
         available_tools = [t for t in available_tools if t["name"] in _READ_ONLY_TOOLS]
     allowed_names = {t["name"] for t in available_tools}
 
-    base_ctx_pack = _compact_context_pack(c, workers_list, cur_tz, wechat=interactive_wechat)
+    base_ctx_pack = _compact_context_pack(c, workers_list, cur_tz, wechat=interactive_wechat, background=background)
     user_turn = messages[-1]["content"] if messages else text
     # 分离干净用户原文（用于持久化/回退/插话拼接）与模型输入（可能附加 review 原清单）
     current_user_turn = (

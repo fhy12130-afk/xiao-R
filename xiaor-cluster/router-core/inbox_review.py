@@ -44,11 +44,63 @@ SYSTEM = """
 """
 
 
+EVENT_TTL = 72 * 3600
+_INBOX_SOURCE = """(source like 'mail:%' or source like 'worker:%' or source like 'job:%'
+                    or source like 'timer:%' or source='overseer' or source like 'overseer:%')"""
+
+
+def _expire_pending(c, now, sid=None):
+    """Archive notifications only. The underlying case may still need a decision."""
+    scope = "and q.batch=?" if sid else ""
+    rows = c.execute(f"""
+        select q.rowid,q.batch,q.created_at,q.queued_at,e.worker,e.source,
+               case when q.version=0 then e.created_at else r.at end,
+               case when q.version=0 and q.created_at is null and e.source like 'worker:%'
+                    then (select at from case_receipts where event=e.id and actor=e.worker
+                          and evidence=e.body order by id limit 1) end
+        from inbox_queue q join events e on e.id=q.event
+        left join case_receipts r on r.id=q.version
+        where q.suppressed=0 {scope} and (q.batch is null or q.batch in
+            (select id from inbox_batch where state in ('ready','reading','outbox')))""",
+        (sid,) if sid else ()).fetchall()
+    expired = {}
+    for key, batch, created, queued, worker, source, stamp, mirrored in rows:
+        # Legacy queues have only a debounce clock. Never re-date an old receipt
+        # to the time we happened to collect it or migrate the database.
+        clocks = (created, stamp, mirrored, queued or None, now)
+        earliest = min((alwayson.parse_ts_epoch(t) or 0) if isinstance(t, str) else t
+                       for t in clocks if t is not None)
+        if created != earliest:
+            created = earliest
+            c.execute("update inbox_queue set created_at=? where rowid=?", (created, key))
+        retired = (worker or "").strip().lower() == "overseer" or re.match(
+            r"^(?:worker:)?overseer(?::|$)", source or "", re.I
+        )
+        if not retired and created >= now - EVENT_TTL:
+            continue
+        expired.setdefault(batch, []).append((key,))
+    for batch, keys in expired.items():
+        c.executemany("update inbox_queue set suppressed=1 where rowid=?", keys)
+        if batch is not None:
+            # Never reuse a mixed draft, even on an HTTP retry.
+            remaining = c.execute("select 1 from inbox_queue where batch=? and suppressed=0 limit 1",
+                                  (batch,)).fetchone()
+            c.execute("""update inbox_batch set state=?,message='',tries=0,detail='expired'
+                         where id=? and state in ('ready','reading','outbox')""",
+                      ("ready" if remaining else "expired", batch))
+            if not remaining:
+                continue
+        # Keep expired items out of both the watch wakeup query and future sent batches.
+        c.execute("insert or ignore into inbox_batch(id,state) values('expired','expired')")
+        c.executemany("update inbox_queue set batch='expired' where rowid=?", keys)
+
+
 def initialize(c):
     c.executescript("""
     create table if not exists inbox_cursor(singleton integer primary key, event integer, receipt integer);
     create table if not exists inbox_queue(event integer, version integer, batch text,
-        queued_at integer not null default 0, suppressed integer not null default 0, primary key(event,version));
+        queued_at integer not null default 0, created_at integer,
+        suppressed integer not null default 0, primary key(event,version));
     create index if not exists inbox_pending on inbox_queue(batch) where batch is null;
     create table if not exists inbox_batch(id text primary key, state text, tries integer default 0,
         sends integer default 0, message text default '', detail text default '',
@@ -67,14 +119,22 @@ def initialize(c):
             c.execute("alter table inbox_queue add column queued_at integer not null default 0")
         if "suppressed" not in columns:
             c.execute("alter table inbox_queue add column suppressed integer not null default 0")
+        if "created_at" not in columns:
+            c.execute("alter table inbox_queue add column created_at integer")
+        c.execute("create index if not exists inbox_by_batch on inbox_queue(batch)")
         c.execute("create index if not exists inbox_by_time on inbox_queue(queued_at) where version=0")
         if not c.execute("select 1 from inbox_cursor").fetchone():
-            c.execute("""insert into inbox_queue(event,version,queued_at)
-                select id,0,? from events where sent=0 and status='open'
-                and (source like 'mail:%' or source like 'worker:%' or source like 'job:%' or source like 'timer:%')""",
+            c.execute(f"""insert into inbox_queue(event,version,queued_at)
+                select id,0,? from events where sent=0 and status='open' and {_INBOX_SOURCE}""",
                 (int(time.time()),))
             c.execute("""insert into inbox_cursor select 1,coalesce(max(id),0),
                 (select coalesce(max(id),0) from case_receipts) from events""")
+        event_columns = {r[1] for r in c.execute("pragma table_info(events)")}
+        if "worker" in event_columns:
+            # A standalone inbox connection can precede the first router_core.db() upgrade.
+            if "created_at" not in event_columns:
+                c.execute("alter table events add column created_at integer")
+            _expire_pending(c, int(time.time()))
 
 
 def collect(c):
@@ -83,8 +143,8 @@ def collect(c):
         event, receipt = c.execute("select event,receipt from inbox_cursor").fetchone()
         now = int(time.time())
         c.execute(
-            """insert or ignore into inbox_queue(event,version,queued_at) select id,0,? from events where id>?
-            and (source like 'mail:%' or source like 'worker:%' or source like 'job:%' or source like 'timer:%')""",
+            f"""insert or ignore into inbox_queue(event,version,queued_at)
+                select id,0,? from events where id>? and {_INBOX_SOURCE}""",
             (now, event),
         )
         # Only worker events mirror their first receipt in the event body.
@@ -99,6 +159,7 @@ def collect(c):
         )
         c.execute("""update inbox_cursor set event=(select coalesce(max(id),0) from events),
             receipt=(select coalesce(max(id),0) from case_receipts)""")
+        _expire_pending(c, now)
 
 
 def next_batch(c, *, include_outbox=True):
@@ -267,11 +328,14 @@ def _review_rows(c, sid, evidence=None):
     if evidence is not None:
         evidence.update(question=question, reports=[], workers=set())
     rows = c.execute(
-        """select q.rowid,q.version,e.id,e.worker,e.status,e.source,e.body,r.action,r.evidence,
+        """select q.rowid,q.version,e.id,e.worker,e.status,e.source,
+                  case when q.version>0 and coalesce(original.created_at,e.created_at) < ?
+                       then '' else e.body end,r.action,r.evidence,
                   exists(select 1 from jobs where origin='event:'||e.id)
            from inbox_queue q join events e on e.id=q.event
+           left join inbox_queue original on original.event=e.id and original.version=0
            left join case_receipts r on r.id=q.version
-           where q.batch=? and q.suppressed=0 order by q.rowid""", (sid,)
+           where q.batch=? and q.suppressed=0 order by q.rowid""", (int(time.time()) - EVENT_TTL, sid)
     ).fetchall()
     stale, parts = [], []
     sampled = {}
@@ -566,22 +630,29 @@ def run(c):
 
 def _run_batch(c, sid):
     """Allow another batch this wake only if deduplication skipped the entire review."""
-    state, tries, sends, text, reviewed_all_open = c.execute(
-        "select state,tries,sends,message,reviewed_all_open from inbox_batch where id=?", (sid,)
-    ).fetchone()
-    if state != "outbox":
-        with c:
+    with c:
+        c.execute("begin immediate")
+        _expire_pending(c, int(time.time()), sid)
+        state, tries, sends, text, reviewed_all_open = c.execute(
+            "select state,tries,sends,message,reviewed_all_open from inbox_batch where id=?", (sid,)
+        ).fetchone()
+        if state == "expired":
+            return True
+        if state in ("ready", "reading"):
             c.execute(
                 "update inbox_batch set state='reading',tries=tries+1 where id=?",
                 (sid,),
             )
             reviewed_all_open = _only_open_requests(c, sid)
+        elif state != "outbox":
+            return
+    if state != "outbox":
         try:
             text = review(c, sid)
         except Exception as exc:  # noqa: BLE001 - persist the bounded retry at the batch boundary
             with c:
                 c.execute(
-                    "update inbox_batch set state=?,detail=? where id=?",
+                    "update inbox_batch set state=?,detail=? where id=? and state='reading'",
                     ("ready" if tries + 1 < MAX_REVIEW_TRIES else "failed", type(exc).__name__, sid),
                 )
             print("inbox review failed", sid, type(exc).__name__, flush=True)
@@ -590,11 +661,14 @@ def _run_batch(c, sid):
             # Review may take several minutes. Only suppress later if the requests
             # were still open when this message entered the outbox.
             c.execute("begin immediate")
+            _expire_pending(c, int(time.time()), sid)
             reviewed_all_open = reviewed_all_open and _only_open_requests(c, sid)
-            c.execute(
-                "update inbox_batch set state=?,message=?,detail='',reviewed_all_open=? where id=?",
+            updated = c.execute(
+                "update inbox_batch set state=?,message=?,detail='',reviewed_all_open=? where id=? and state='reading'",
                 ("outbox" if text else "quiet", text, reviewed_all_open, sid),
             )
+            if not updated.rowcount:
+                return
         if not text:
             # A quiet model decision still consumes this wake's review budget.
             return c.execute(
@@ -611,23 +685,28 @@ def _run_batch(c, sid):
             with c:
                 c.executemany("update inbox_queue set suppressed=1 where rowid=?", stale)
                 c.execute("""update inbox_batch set state=?,message='',tries=0,
-                             detail='superseded_before_send' where id=?""",
+                             detail='superseded_before_send' where id=? and state='outbox'""",
                           ("ready" if remaining else "quiet", sid))
             return
         if state == "outbox" or "sampling_alerts" in evidence:
             checked = _checked_message(text, evidence)
             if not checked:
                 with c:
-                    c.execute("update inbox_batch set state='quiet',message='',detail='superseded_before_send' where id=?",
+                    c.execute("""update inbox_batch set state='quiet',message='',detail='superseded_before_send'
+                                 where id=? and state='outbox'""",
                               (sid,))
                 return
             if checked != text:
                 text = checked
                 with c:
-                    c.execute("update inbox_batch set message=? where id=?", (text, sid))
+                    c.execute("update inbox_batch set message=? where id=? and state='outbox'", (text, sid))
     pre_mtime, pre_age = alwayson._wechat_context_token_info()
     with c:
         c.execute("begin immediate")
+        _expire_pending(c, int(time.time()), sid)
+        if not c.execute("select 1 from inbox_batch where id=? and state='outbox' and message=?",
+                         (sid, text)).fetchone():
+            return
         # Only cancel deferred requests. HTTP retries have already spent a send attempt.
         if state == "outbox" and reviewed_all_open and sends == 0:
             ev_rows = c.execute(
