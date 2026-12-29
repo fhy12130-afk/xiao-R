@@ -138,7 +138,7 @@ class BriefingTests(unittest.TestCase):
             reply = {"ok": False, "status": "busy"} if len(calls) == 1 else {"ok": True, "data": self.result}
             return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(reply))
 
-        with patch.object(patrol.subprocess, "run", side_effect=run):
+        with patch.object(patrol, "_run_model", side_effect=run):
             result = self.preview()
         self.assertEqual(len(calls), 2)
         for (cmd, prompt, schema), lane in zip(calls, ("xiaor-bg", "interactive")):
@@ -162,7 +162,7 @@ class BriefingTests(unittest.TestCase):
     def test_explicit_tier_and_other_patrol_calls_keep_their_routing(self):
         self.cfg["patrol"]["llm"] = {"briefing_tier": "quality", "timeout_seconds": 75}
         response = subprocess.CompletedProcess([], 0, stdout=json.dumps({"ok": True, "data": self.result}))
-        with patch.object(patrol.subprocess, "run", return_value=response) as run:
+        with patch.object(patrol, "_run_model", return_value=response) as run:
             self.assertTrue(self.preview()["used_llm"])
             patrol._call_agy(self.cfg, "xiaor-patrol", "fast", "check", patrol.PATROL_SCHEMA)
         self.assertEqual(run.call_count, 2)

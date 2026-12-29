@@ -69,6 +69,7 @@ def checks(mount=None):
     return {
         "deadlocks": [], "stalled_oneshots": [], "stale_inbox": [], "service_alerts": [],
         "unread_evolve_alerts": 0, "wechat_fail": None, "mem_sync": {"state": "synced"},
+        "probe_health": {"disk:/data": "abnormal" if mount == "/data" else "healthy"},
         "disk_alerts": [{"mount": mount, "used_pct": 97}] if mount else [],
         "high_issues": [f"disk:{mount}:97%"] if mount else [], "decision_issues": [], "info_notes": [],
     }
@@ -124,13 +125,16 @@ class SelfHealTests(unittest.TestCase):
             "paths": {"bin_dir": str(home)}, "identity": {"timezone": "UTC"},
             "patrol": {"enabled": True}, "channels": {"wechat_enabled": True},
         }
+        policy = home / "policy.json"
+        policy.write_text(json.dumps({"tools": ["diagnose"]}), encoding="utf-8")
+        self.cfg["paths"]["exec_settings"] = str(policy)
         self.task = home / "agy-task"
         self.task.touch()
         self.log = home / "router/evolve/failures.jsonl"
         self.now = datetime(2026, 12, 22, 3, tzinfo=timezone.utc)
         self.clock = self.replace(patrol.time, "time", self.now.timestamp())
         self.record_time = self.replace(patrol.evolve_client, "_now", self.now)
-        self.run_model = self.replace(patrol.subprocess, "run")
+        self.run_model = self.replace(patrol, "_run_model")
         self.verify = self.replace(patrol, "_call_agy")
         self.push = self.replace(patrol, "_push_via_alwayson", "sent")
         self.check = self.replace(patrol, "_run_zero_token_checks")
@@ -392,6 +396,7 @@ class SelfHealTests(unittest.TestCase):
         self.assertEqual(len(self.rows()), 1)
 
     def test_invalid_results_never_confirm_recovery(self):
+        self.cfg["patrol"]["auto_remediate"] = {"cooldown_minutes": 0, "max_per_24h": 30}
         for output, reason in (
             (response("  "), "empty_output"),
             (response("null"), "invalid_envelope"),
@@ -451,6 +456,7 @@ class SelfHealTests(unittest.TestCase):
         valid = response("progress\n" + json.dumps({"ok": True, "data": REPORT}))
         self.run_model.side_effect = [valid, response({"ok": False, "status": "busy"}), valid]
         self.assertEqual(self.report(checks("/data"), checks("/data"))["tier"], "high")
+        self.clock.return_value += patrol.REMEDIATE_COOLDOWN_SECONDS
         self.assertEqual(self.report(checks("/data"), checks(), force=True)["tier"], "auto_remediated")
         failed, recovered = self.rows()
         self.assertEqual(failed["summary"], "自维护未完全恢复：磁盘空间不足")
