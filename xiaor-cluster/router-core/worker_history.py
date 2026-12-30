@@ -1,12 +1,39 @@
-"""Read the visible conversation text in a worker's Claude and Codex archives."""
+"""Read-only checks of worker environments and conversation archives."""
 from collections import deque
 from datetime import datetime, timezone
 import json
 from pathlib import Path
 import re
+import subprocess
 
 
 _MAX_ARCHIVE_BYTES = 8 * 1024 * 1024
+
+
+# No task submission, authentication or user-provided URL. curl uses the same
+# proxy / bypass environment as the worker, without loading a user curlrc.
+# Any HTTPS response proves reachability, including a challenge or rejected HEAD.
+# Leave curl's HTTP fail mode off. DNS, proxy CONNECT and TLS errors still fail.
+CODEX_PROBES = (
+    ("网络或代理", ("curl", "-q", "--head", "--silent", "--max-time", "5",
+                  "--output", "/dev/null", "https://chatgpt.com/robots.txt")),
+    ("宿主机用户服务", ("systemctl", "--user", "show", "--property=Version", "--value")),
+)
+
+
+def codex_preflight():
+    """Return only failed capabilities. Never surface proxy values or tool output."""
+    failures = []
+    for capability, command in CODEX_PROBES:
+        try:
+            result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL, timeout=6, check=False)
+        except (OSError, subprocess.SubprocessError):
+            failures.append(capability)
+        else:
+            if result.returncode:
+                failures.append(capability)
+    return failures
 
 
 def visible_text(body):

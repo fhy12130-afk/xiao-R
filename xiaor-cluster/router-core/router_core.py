@@ -30,7 +30,7 @@ import person_store
 import router_memory as memory
 import stickers
 import xiaor_config as xc
-from worker_history import history as worker_history
+from worker_history import codex_preflight, history as worker_history
 from worker_history import receipt as worker_receipt, report_excerpt, strip_report_deferrals
 
 # 在 Router 进程首次读取队列配置前注册默认值。由统一加载器合并用户配置，
@@ -812,7 +812,11 @@ def tool(c, name, args, origin, sid="", user_text="", *, event_id=None, tz=None)
         kind = args.get("kind") or "remind"
         if kind not in ("remind", "self"):
             raise ValueError("kind 只能是 remind 或 self")
-        return alwayson.add_timer(c, args["when"], args["note"], kind=kind, tz=tz)
+        # A wake-up created by another selfrun carries a generated prompt, not
+        # an owner quote. Never bind that prompt as evidence for remember.
+        owner_turn = origin in {"wechat", "mac", "terminal", "workbench"} and not alwayson.is_selfrun(sid, origin)
+        source = user_text if kind == "self" and owner_turn else None
+        return alwayson.add_timer(c, args["when"], args["note"], kind=kind, tz=tz, source_text=source)
     if name == "self_task":
         if alwayson.is_selfrun(sid, origin):
             raise ValueError("后台自运行任务中不可再嵌套创建 self_task")
@@ -1500,6 +1504,7 @@ def ask(c, sid, text, origin, *, review=None, long=False, model_override=None):
     claude_messages.append({"role": "user", "content": prompt_text})
     fallback_sysmsg_base = (
         sysmsg
+        + "\n" + alwayson.CODEX_RULE
         + "\n\n【兜底模式声明】没有终端/Bash 工具，只能调用本请求显式提供的 JSON 工具。"
         "严禁在正文中输出 shell/PowerShell 脚本（如 cat/ssh/scp/EOF）假装执行；确实需要执行命令时请直说稍后重试或交由对应 worker。"
         "历史用户消息开头的 [MM-DD HH:MM] 仅表示发送时间，回复正文不要模仿输出时间前缀。"
@@ -2195,13 +2200,27 @@ def run_selfrun(c, tid):
         )
     retry_key = f"selfrun-retry:{tid}"
     status = "done"
+    needs_codex = alwayson.selfrun_codex_request(c, tid, note)
+    # Probe in the transient unit, before ask can start a writable agent.
+    blocked = codex_preflight() if needs_codex else []
     try:
-        self_model = (
-            os.environ.get("ROUTER_SELFTASK_MODEL", "gemini-4-neon-xhigh")
-            if kind == "selftask"
-            else os.environ.get("ROUTER_SELF_CHECK_MODEL", "gemini-helium-high")
-        )
-        reply = ask(c, f"self-{tid}", text, "wechat", long=True, model_override=self_model)
+        if blocked:
+            status = "failed"
+            reply = (f"后台任务 T{tid} 环境阻塞，{'、'.join(blocked)}只读预检未通过。"
+                     "未向 Codex 派工，未消耗 Codex 额度，任务未完成。请先排查后台执行环境。")
+        else:
+            if needs_codex:
+                text += ("\n本次任务指定 Codex。派工前在实际执行终端复查网络、代理和宿主机服务。"
+                         "若受阻必须排查并回报，回复以“环境阻塞”开头，禁止静默自写替代或宣称写完测通。"
+                         "本次必须汇报结果，不得回复 [SILENT]。")
+            elif needs_codex is False:
+                text += "\n本次明确要求不要使用 Codex，禁止向 Codex 派工。"
+            self_model = (
+                os.environ.get("ROUTER_SELFTASK_MODEL", "gemini-4-neon-xhigh")
+                if kind == "selftask"
+                else os.environ.get("ROUTER_SELF_CHECK_MODEL", "gemini-helium-high")
+            )
+            reply = ask(c, f"self-{tid}", text, "wechat", long=True, model_override=self_model)
     except Exception as e:  # noqa: BLE001 - 后台任务入口统一记录失败并判断是否重试
         retries = int(setting(c, retry_key, "0") or "0")
         if _is_transient_selfrun_error(e) and retries < SELFRUN_MAX_RETRIES:
@@ -2232,11 +2251,20 @@ def run_selfrun(c, tid):
     with c:
         c.execute("delete from settings where k=?", (retry_key,))
     out = alwayson.strip_report_prefix(reply or "").strip()
-    if report_prompt:
+    if report_prompt and not blocked:
         out = _development_report(out, workspace=ws_dir, background=True)
     urgent = out.startswith("[URGENT]")
     if urgent:
         out = out[len("[URGENT]"):].strip()
+    if needs_codex and not blocked:
+        # Native tools can run in a more restricted environment than the unit.
+        if re.match(r"[\s#>*_【\[~-]*环境阻塞", out):
+            status = "failed"
+            out = (f"后台任务 T{tid} 的 Codex 执行环境阻塞，任务未完成。"
+                   "需要排查实际终端的网络、代理和宿主机服务权限。")
+        elif not out or out.startswith("[SILENT]"):
+            status = "failed"
+            out = f"后台任务 T{tid} 未收到可核实的 Codex 执行结果，任务是否完成仍待排查。"
     # Commit terminal timer state before network delivery so transient WeChat push errors
     # (e.g. HTTP 500 prepare failed) never strand a completed timer in `running`.
     with c:

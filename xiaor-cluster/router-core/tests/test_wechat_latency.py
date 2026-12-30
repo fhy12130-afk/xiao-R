@@ -703,6 +703,7 @@ class WechatChatTests(WechatFixture):
             self.run_concurrent_turn(during_chat, followup_plan=busy)
         fallback.assert_called_once()
         prompt = fallback.call_args.kwargs["prompt"]
+        self.assertIn(alwayson.CODEX_RULE, fallback.call_args.args[2]["system"])
         self.assertEqual(fallback.call_args.args[2]["messages"][-1], {"role": "user", "content": prompt})
         for part in (self.first, self.question, self.second):
             self.assertEqual(prompt.count(part), 1)

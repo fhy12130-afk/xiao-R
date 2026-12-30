@@ -30,6 +30,7 @@ from pathlib import Path
 import person_store
 import stickers
 import xiaor_config as xc
+from worker_history import CODEX_PROBES
 
 _CFG = xc.load_config()
 ROOT = xc.xiaor_home()
@@ -176,7 +177,7 @@ def add_timer(c, when_str, note, kind="remind", tz=None, *, source_text=None):
         tid = cur.lastrowid
         # 原话与任务在同一事务生效。清理可能被 SQLite 复用的旧任务号的绑定。
         source_key = f"selftask_source_quote:{tid}"
-        if kind == "selftask" and source_text is not None:
+        if kind in ("self", "selftask") and source_text is not None:
             c.execute("insert or replace into settings(k,v) values(?,?)", (source_key, source_text))
         else:
             c.execute("delete from settings where k=?", (source_key,))
@@ -1101,6 +1102,56 @@ def wechat_confirmation_ready(c, queue):
             and not any((queue / "processing").glob("*.json")))
 
 
+_CODEX_VERB = (
+    r"(?:交给|交由|委托|派给|让|请|使用|用|由|通过|指定|调用|"
+    r"(?<![a-z])(?:use|using|with|ask|delegate\s+to))"
+)
+_CODEX_TARGET = r"(?:本机的?\s*)?codex(?:-task)?(?![-a-z0-9_]|\s*(?:status|状态|额度))"
+_CODEX_REQUEST = re.compile(
+    r"(?P<veto>不必|不用|不要|禁止|别|无需|不得|不能|do\s+not|don['’]t)\s*(?:再|去)?"
+    rf"(?:\s*{_CODEX_VERB})?\s*{_CODEX_TARGET}"
+    rf"|{_CODEX_VERB}\s*{_CODEX_TARGET}"
+    r"|(?<![-a-z0-9_])codex(?:-task)?\s*(?:来|负责|继续)?\s*"
+    r"(?:写|做|实现|开发|编码|编程|修|改|重构|落地|复核|审查|write|review|implement|fix|build)",
+    re.I,
+)
+_CODEX_FAILURE = r"(?:预检(?:失败|未通过)|路由发现失败|受阻|断网|权限受限|网络不通)"
+_CODEX_STOP_CONDITION = re.compile(
+    r"(?:^|[，,。；;\n])\s*预检(?:失败|未通过)\s*$"
+    rf"|(?:(?:若|如果|如|一旦)[^，,。；;\n]{{0,20}}{_CODEX_FAILURE}|"
+    rf"{_CODEX_FAILURE}(?:时|则|就)|if (?:blocked|offline|(?:the )?preflight fails))"
+    r"[\s，,：:]*(?:[则就]\s*)?$", re.I,
+)
+
+
+def selfrun_codex_request(c, tid, note):
+    """Return True for delegation, False for a veto, None for no preference."""
+    source = _setting_get(c, f"selftask_source_quote:{tid}")
+    # A generated note may omit the tool choice. It cannot override an explicit
+    # owner instruction to avoid Codex.
+    for text in (source, note):
+        requested = False
+        for match in _CODEX_REQUEST.finditer(text):
+            if match["veto"]:
+                # Only a conditional stop limits dispatch after preflight.
+                # A past failure can be the owner's reason for a new veto.
+                if _CODEX_STOP_CONDITION.search(text, 0, match.start()):
+                    continue
+                return False
+            requested = True
+        if requested:
+            return True
+    return None
+
+
+_SELFRUN_ENV = (
+    "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE",
+    "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
+)
+
+
 def fire_due_timers(c, record_event, *, resume_confirmations=True):
     """由 watch.py 每分钟调用。remind → 进收件箱提醒主人；self/selftask → 后台叫醒小r 自己干活。"""
     now = int(time.time())
@@ -1141,6 +1192,10 @@ def fire_due_timers(c, record_event, *, resume_confirmations=True):
                 logs_dir.mkdir(parents=True, exist_ok=True)
                 selfrun_log = str(logs_dir / "selfrun.log")
                 core_dir = os.path.dirname(os.path.abspath(__file__))
+                # systemd-run imports bare names from its own environment. Keep
+                # proxy credentials out of argv and launch-error diagnostics.
+                inherited = [f"--setenv={key}" for key in _SELFRUN_ENV
+                             if kind in ("self", "selftask") and key in os.environ]
                 subprocess.run(
                     ["systemd-run", "--user", "--collect", "--quiet",
                      f"--unit=xiaor-selfrun-{tid}-{now}",
@@ -1151,6 +1206,7 @@ def fire_due_timers(c, record_event, *, resume_confirmations=True):
                      f"--setenv=HOME={os.path.expanduser('~')}",
                      f"--setenv=XIAOR_HOME={xc.xiaor_home()}",
                      f"--setenv=XIAOR_CONFIG={xc.config_path()}",
+                     *inherited,
                      sys.executable or "/usr/bin/python3", os.path.join(core_dir, "router_core.py"), "selfrun", str(tid)],
                     check=True, timeout=20,
                 )
@@ -1163,7 +1219,15 @@ def fire_due_timers(c, record_event, *, resume_confirmations=True):
             else:
                 next_state = "running"
             with c:
-                c.execute("update router_timers set status=? where id=? and status='starting'", (next_state, tid))
+                changed = c.execute("update router_timers set status=? where id=? and status='starting'",
+                                    (next_state, tid)).rowcount
+                if changed and next_state == "failed" and selfrun_codex_request(c, tid, note):
+                    # A timeout can race the service start. Keep the owner
+                    # binding for a late runner and never assume quota usage.
+                    _enqueue_pending_message(
+                        c, f"后台任务 T{tid} 环境阻塞，无法确认 Codex 任务的后台进程是否启动。"
+                        "请先核查宿主机用户服务和派工记录，避免重复派工。", selftask=kind == "selftask",
+                    )
             continue
         due_s = datetime.fromtimestamp(due_at, _resolve_tz()).strftime("%m-%d %H:%M")
         body = f"【定时提醒 T{tid} · {due_s}】{note}"
@@ -2796,6 +2860,16 @@ def guard_stalled_reply(reply, snapshot, *, generated=True, verified=False):
     return reply
 
 
+CODEX_RULE = (
+    "外部编码器派工硬规则（优先于自行开发和静默规则）：主人指定 Codex 时，self_task 和 self 闹钟必须保留这个要求。"
+    "派工前必须在实际执行终端做只读预检，核实网络/代理和宿主机用户服务，涉及具体服务还须确认该服务可见。"
+    "本机 Codex 预检命令：" + " 和 ".join(f"`{shlex.join(cmd)}`" for _, cmd in CODEX_PROBES) + "。"
+    "预检通过后再查 codex-task status，禁止用实际派工试通。"
+    "预检失败、路由发现失败或权限受限时立即停止派工，先只读排查环境差异，仍受阻就明确回报环境阻塞和未完成项，"
+    "不得静默或泄露代理凭据。主人指定 Codex 而受阻时禁止擅自改为自写或换用其他编码器，禁止宣称写完测通。"
+)
+
+
 @_guard_gemini_turn
 def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, available_tools, tool_fn, workers_list, long=False, interject_ctx=None, turn_state=None, tz=None, model_override=None):
     """用官方 agy-task (Gemini Ultra) 作为小r主对话大脑，支持链式工具执行与一次受限的中止续查。
@@ -2933,6 +3007,7 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
             f"在授权范围内调整 codex-task 或 agy-task 参数只用 `{_BIN_DIR}/xiaor-tunectl`，先 show，按需 set 或 reset，再 validate 并核对实际生效值与告警。禁止直接改 router/tunables/。"
             "SSH 登录 Mac 时记得补齐 `PATH=\"/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$PATH\"`；仅当目标项目在 Mac 本地且 Mac 开机在线时，再通过 "
             f"`{_BIN_DIR}/mac-codex`（先 `mac-codex status` 探测在线，支持 `write`/`review`/`ask`/`resume` 及 `--worktree`，Mac 离线返 75 则切回本机处理）；不要在远程 Windows 上裸跑会阻塞等待交互的命令（如 `gpupdate /force`）。\n"
+            f"   - {CODEX_RULE}\n"
             "2. 区分「改自己核心引擎」与「替主人端到端交付功能/改设备设置」：\n"
             "   - 修改小r 本体核心引擎（`router/protected/`、`router/releases/`、`router/current`、`router/lkg`、`router/core-repo`）由你自主判断并发起 `propose_evolve`，交由 `evolver` 走 3 轮写-测-双审闭环与 30 分钟观测回滚保护；晋升后由受控脱敏管线 `xiaor-github-sync` 自动标注「小r自主迭代」提交到公开 GitHub 仓（平时仍禁止你绕过脱敏管线直接对公开仓执行 `git push`）；\n"
             "   - 主人交给你的**端到端功能落地、workbench 后端/前端开发、自有服务器配置（如 nginx 反代）、Mac 设置修改/工具安装/编译打包**等任务，**不要干等 `evolver`，由你直接动手（同步聊天预计超过 45 秒的走 `self_task`）一步做到可验证的最终成品再汇报**！改关键服务配置前顺手留一份 `.bak` 备份并做好语法/接口实测验收。\n"

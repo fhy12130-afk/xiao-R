@@ -564,6 +564,14 @@ class GeminiRecoveryTests(unittest.TestCase):
             self.assertIn(f"相同的 {name}", self.events[-1][2])
         self.assertNotIn("kind", self.tool.call_args_list[0].args[2])
 
+    def test_background_requires_read_only_checks_in_the_actual_tool_environment(self):
+        self.chat(plan("环境阻塞，未派工"), long=True)
+        prompt = self.events[0][2]
+        for phrase in ("实际执行终端做只读预检", "curl -q --head", "systemctl --user show",
+                       "禁止用实际派工试通", "路由发现失败", "回报环境阻塞", "禁止擅自改为自写",
+                       "禁止宣称写完测通"):
+            self.assertIn(phrase, prompt)
+
     def test_background_hides_preference_mutations_even_if_advertised(self):
         self.chat(plan("", ("forget_memory", {}), ("revise_memory", {})), plan("无法修改偏好"), long=True)
         self.tool.assert_not_called()
