@@ -131,6 +131,7 @@ class RouterCoreRegressionTests(unittest.TestCase):
             state_dir = root / "state"
             state_dir.mkdir()
             with patch.object(router_core, "STATE", state_dir), \
+                    patch.dict(os.environ, XIAOR_STATE_DIR=str(state_dir)), \
                     patch.object(router_core, "ROOT", root):
                 conn = router_core.db()
                 try:
@@ -230,7 +231,8 @@ class RouterCoreRegressionTests(unittest.TestCase):
                     sent.append(txt)
                     return io.BytesIO(b'{"status":"ok"}')
 
-                with patch.object(alwayson.xc, "load_config", return_value=cfg), \
+                with patch.dict(os.environ, XIAOR_STATE_DIR=str(root)), \
+                        patch.object(alwayson.xc, "load_config", return_value=cfg), \
                         patch.object(alwayson, "_quiet_now", return_value=False), \
                         patch.object(urllib.request, "urlopen", side_effect=fake_urlopen):
                     res = alwayson.queue_or_push(conn, chunk1 + "\n\n" + chunk2, urgent=True)

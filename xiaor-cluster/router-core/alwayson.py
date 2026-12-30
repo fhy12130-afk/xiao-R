@@ -360,6 +360,10 @@ _WECHAT_PENDING_TTL_HOURS = 36
 _WECHAT_BARE_SEND_FAILED_MIN_TOKEN_AGE_SECONDS = 20 * 3600
 _WECHAT_URGENT_HASH_MAX = 64
 _WECHAT_TEXT_BYTES = 1500
+WECHAT_REPLY_CHARS = 1500
+_WECHAT_TRUNCATED = "（后续内容已省略）"
+_WECHAT_OVERSIZE = "（超长连续内容已省略）"
+_WECHAT_BREAK = re.compile(r"\s+|[。！？；!?;]|\.(?![a-zA-Z0-9_.])")
 
 
 class _WeChatErrorDetail(str):
@@ -687,6 +691,34 @@ def _enqueue_pending_message(c, text, *, dedupe=False, selftask=False):
             c.execute("insert or ignore into pending_selftasks values(?)", (mid,))
 
 
+_wechat_batch = threading.local()
+
+
+@contextlib.contextmanager
+def wechat_batch_lock(state=None, *, blocking=True):
+    """Serialize gateway batches and inbound publication across Router processes."""
+    # Self-task callers keep the lock through recording the delivery event.
+    if getattr(_wechat_batch, "active", False):
+        yield True
+        return
+    state = state or xc.resolve_state_dir()
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (state / "wechat-batch.lock").open("a") as guard:
+        try:
+            fcntl.flock(guard, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if blocking:
+                raise
+            yield False
+            return
+        _wechat_batch.active = True
+        try:
+            yield True
+        finally:
+            _wechat_batch.active = False
+
+
+@wechat_batch_lock()
 def _push_wechat_media(media_url, *, cfg=None, owner=None):
     import urllib.error
     import urllib.request
@@ -717,28 +749,76 @@ def _push_wechat_media(media_url, *, cfg=None, owner=None):
     return result
 
 
+def _wechat_cut(text, start, limit, *, prioritize=True):
+    """Return a character offset. Leave punctuation attached to its sentence."""
+    space = sentence = paragraph = None
+    for match in _WECHAT_BREAK.finditer(text, start):
+        sep = match.group()
+        end = match.start() if sep.isspace() else match.end()
+        if end > limit:
+            break
+        if not prioritize:
+            space = end
+        elif sep.count("\n") >= 2:
+            paragraph = end
+        elif not sep.isspace() or "\n" in sep or "\r" in sep:
+            sentence = end
+        else:
+            space = end
+    return paragraph or sentence or space or start
+
+
+def _wechat_spans(text):
+    """Yield character ranges and flag indivisible spans over the UTF-8 wire limit."""
+    start = 0
+    while start < len(text):
+        if text[start].isspace():
+            start += 1
+            continue
+        window = text[start:start + _WECHAT_TEXT_BYTES].encode("utf-8")
+        limit = start + len(window[:_WECHAT_TEXT_BYTES].decode("utf-8", "ignore"))
+        end = len(text) if limit == len(text) else _wechat_cut(text, start, limit)
+        if end == start:
+            # Commas and colons are not sentence boundaries. If no legal cut
+            # fits, omit only this run and resume at the next safe boundary.
+            boundary = _WECHAT_BREAK.search(text, start)
+            end = boundary.end() if boundary else len(text)
+        yield start, end, end > limit
+        start = end
+
+
 def _wechat_text_parts(text):
-    """Prefer paragraph breaks. Keep the original offset for lossless partial retries."""
-    data = text.encode("utf-8")
-    start = offset = 0
-    while start < len(data):
-        end = min(start + _WECHAT_TEXT_BYTES, len(data))
-        if end < len(data):
-            boundary = data.rfind(b"\n\n", start + 1, end + 2)
-            if boundary >= 0:
-                end = boundary
-            else:
-                # A UTF-8 continuation byte cannot start the next message.
-                while data[end] & 0xC0 == 0x80:
-                    end -= 1
-        part = data[start:end].decode("utf-8")
-        if part.strip():
-            yield offset, part
-        separator = 2 if data.startswith(b"\n\n", end) else 0
-        start = end + separator
-        offset += len(part) + separator
+    """Keep original offsets for partial delivery retries and history matching."""
+    for start, end, oversized in _wechat_spans(text):
+        yield start, _WECHAT_OVERSIZE if oversized else text[start:end]
 
 
+def limit_wechat_reply(text):
+    """Bound the receipt before saving it for retries or recording a delivered question."""
+    if len(text) <= WECHAT_REPLY_CHARS and len(text.encode("utf-8")) <= _WECHAT_TEXT_BYTES:
+        return text
+    sticker = stickers.STICKER_TOKEN_RE.search(text)
+    tail = f"\n\n[STICKER:{sticker[1]}]" if sticker else ""
+    body = stickers.ANY_STICKER_TOKEN_RE.sub("", text)
+    # A retry or confirmation must never refer to text the gateway could not send.
+    kept = []
+    cursor = 0
+    for start, end, oversized in _wechat_spans(body):
+        if oversized:
+            kept.extend((body[cursor:start], _WECHAT_OVERSIZE + "\n"))
+            cursor = end
+    if kept:
+        body = "".join(kept) + body[cursor:]
+    # The canonical sticker tail already includes its separating blank line.
+    body = body.strip()
+    limit = WECHAT_REPLY_CHARS - len(tail)
+    if len(body) > limit:
+        end = _wechat_cut(body, 0, limit - len(_WECHAT_TRUNCATED) - 1, prioritize=False)
+        body = body[:end].rstrip() + "\n" + _WECHAT_TRUNCATED
+    return body.strip() + tail
+
+
+@wechat_batch_lock()
 def _push_wechat(text):
     import urllib.error
     import urllib.request
@@ -747,6 +827,7 @@ def _push_wechat(text):
     owner = json.loads((weclaw_dir / "router-owner.json").read_text(encoding="utf-8"))
     _, token_age = _wechat_context_token_info(cfg)
     clean_text, sticker_items = stickers.extract_stickers(text or "", cfg=cfg, max_count=1)
+    clean_text = limit_wechat_reply(clean_text)
     if not clean_text.strip() and not sticker_items:
         raise EmptyWeChatPayloadError("empty WeChat message payload")
     api_url = xc.get_wechat_api(cfg)
@@ -933,7 +1014,7 @@ def strip_report_prefix(text):
 
 def queue_or_push(c, text, urgent=False, *, selftask=False):
     """小r 主动想说的话：深夜不紧急就先攒着，9 点后再发；微信 24h 窗口过期或临时 500 时自动暂存待补发。"""
-    text = strip_report_prefix(text)
+    text = limit_wechat_reply(strip_report_prefix(text))
     if not text.strip():
         return "silent"
     if _quiet_now() and not urgent:
@@ -1039,53 +1120,54 @@ def flush_pending(c):
                 if row is None:
                     break
                 after_id = row[0]
-                text = strip_report_prefix(row[1])
+                text = limit_wechat_reply(strip_report_prefix(row[1]))
                 if not text.strip():
                     c.execute("update pending_messages set status='expired' where id=?", (row[0],))
                     continue
                 c.execute("update pending_messages set status='sending',text=? where id=?", (text, row[0]))
-            pre_mtime, _ = _wechat_context_token_info()
-            try:
-                _push_wechat(text)
-            except WeChatDeliveryError as exc:
-                rejected = _wechat_payload_rejection(exc)
-                permanent = rejected and exc.status_code != 500
-                with c:
-                    _begin_immediate(c)
-                    c.execute("update pending_messages set text=?,status=? where id=?",
-                              (exc.remaining_text or text, "failed" if permanent else "pending", row[0]))
-                if permanent:
-                    print("flush_pending rejected payload", row[0], exc.status_code, flush=True)
+            with wechat_batch_lock(Path(db_path).parent if db_path else None):
+                pre_mtime, _ = _wechat_context_token_info()
+                try:
+                    _push_wechat(text)
+                except WeChatDeliveryError as exc:
+                    rejected = _wechat_payload_rejection(exc)
+                    permanent = rejected and exc.status_code != 500
+                    with c:
+                        _begin_immediate(c)
+                        c.execute("update pending_messages set text=?,status=? where id=?",
+                                  (exc.remaining_text or text, "failed" if permanent else "pending", row[0]))
+                    if permanent:
+                        print("flush_pending rejected payload", row[0], exc.status_code, flush=True)
+                        continue
+                    if rejected:
+                        # A gateway 500 still retries next tick. Report it after the rest of this batch.
+                        retry_error = exc
+                        continue
+                    if exc.window_expired:
+                        _record_wechat_window_block(
+                            c,
+                            exc.detail or str(exc),
+                            expected_mtime=pre_mtime,
+                            touch_blocked_at=True,
+                        )
+                        return
+                    raise
+                except EmptyWeChatPayloadError:
+                    with c:
+                        _begin_immediate(c)
+                        c.execute("update pending_messages set status='expired' where id=?", (row[0],))
                     continue
-                if rejected:
-                    # A gateway 500 still retries next tick. Report it after the rest of this batch.
-                    retry_error = exc
-                    continue
-                if exc.window_expired:
-                    _record_wechat_window_block(
-                        c,
-                        exc.detail or str(exc),
-                        expected_mtime=pre_mtime,
-                        touch_blocked_at=True,
-                    )
-                    return
-                raise
-            except EmptyWeChatPayloadError:
+                except Exception:
+                    with c:
+                        _begin_immediate(c)
+                        c.execute("update pending_messages set status='pending' where id=?", (row[0],))
+                    raise
                 with c:
                     _begin_immediate(c)
-                    c.execute("update pending_messages set status='expired' where id=?", (row[0],))
-                continue
-            except Exception:
-                with c:
-                    _begin_immediate(c)
-                    c.execute("update pending_messages set status='pending' where id=?", (row[0],))
-                raise
-            with c:
-                _begin_immediate(c)
-                c.execute("update pending_messages set status='sent' where id=?", (row[0],))
-                if c.execute("delete from pending_selftasks where message_id=?", (row[0],)).rowcount:
-                    record_wechat_event(c, "selftask", text)
-            last_ok_mtime = pre_mtime
+                    c.execute("update pending_messages set status='sent' where id=?", (row[0],))
+                    if c.execute("delete from pending_selftasks where message_id=?", (row[0],)).rowcount:
+                        record_wechat_event(c, "selftask", text)
+                last_ok_mtime = pre_mtime
         if last_ok_mtime is not None:
             _clear_wechat_window_block(c, ack_alert=True, expected_mtime=last_ok_mtime)
         else:

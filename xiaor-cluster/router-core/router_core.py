@@ -1182,6 +1182,7 @@ def ask(c, sid, text, origin, *, review=None, long=False, model_override=None):
         sysmsg += "\n\n## 已装配技能（需要按步骤或红绿灯规矩执行时用 read_file 读对应 SKILL.md）\n" + "\n".join(sk_lines)
     if origin == "wechat":
         sysmsg += "\n微信里主人下达指令时，受理成功后用一两句话说清：交给了谁、具体做什么、什么时候会有结果；不要只回“收到了”。问问题照常回答，处理失败、缺条件或需要选择时直说。"
+        sysmsg += f"微信回复先说结论和需要主人确认的事项，整条不超过 {alwayson.WECHAT_REPLY_CHARS} 字。"
     if review is None:
         sticker_doc = stickers.prompt_block(cur_cfg)
         if sticker_doc:
@@ -2274,14 +2275,16 @@ def run_selfrun(c, tid):
     delivery = "silent"
     if out and not out.startswith("[SILENT]"):
         try:
-            delivery = alwayson.queue_or_push(c, out, urgent=urgent, selftask=kind == "selftask")
-            if kind == "selftask" and delivery == "sent":
-                try:
-                    with c:
-                        # Match the payload queue_or_push sent after report formatting.
-                        alwayson.record_wechat_event(c, "selftask", alwayson.strip_report_prefix(out))
-                except sqlite3.Error as exc:
-                    wechat_log("selftask_event_failed", tid=tid, error=str(exc)[:160])
+            with alwayson.wechat_batch_lock(STATE):
+                delivery = alwayson.queue_or_push(c, out, urgent=urgent, selftask=kind == "selftask")
+                if kind == "selftask" and delivery == "sent":
+                    try:
+                        with c:
+                            # Match the payload queue_or_push sent after report formatting.
+                            body = alwayson.limit_wechat_reply(alwayson.strip_report_prefix(out))
+                            alwayson.record_wechat_event(c, "selftask", body)
+                    except sqlite3.Error as exc:
+                        wechat_log("selftask_event_failed", tid=tid, error=str(exc)[:160])
         except Exception as push_exc:  # noqa: BLE001 - timer already finalized; never crash or revert status on push failure
             delivery = f"error:{type(push_exc).__name__}"
             print(
@@ -2323,17 +2326,20 @@ def main():
         recv_tok = _TURN_RECEIVED_TS.set(time.time())
         try:
             with lock("wechat"):
-                save(c, "wechat-ready", "1")
+                with alwayson.wechat_batch_lock(STATE):
+                    save(c, "wechat-ready", "1")
                 reply = handle(c, "wechat-owner", sys.argv[2], "wechat")
         finally:
             _TURN_RECEIVED_TS.reset(recv_tok)
         clean_reply, sticker_items = stickers.extract_stickers(reply)
-        print(clean_reply or (f"（表情：{sticker_items[0]['label']}）" if sticker_items else ""))
-        for st in sticker_items:
-            try:
-                alwayson._push_wechat_media(st["url"])
-            except Exception as e:  # noqa: BLE001 - 贴图投递不干扰正文
-                print(f"[xiaor-sticker] sync media {st['id']} failed: {e}", file=sys.stderr)
+        with alwayson.wechat_batch_lock(STATE):
+            body = clean_reply or (f"（表情：{sticker_items[0]['label']}）" if sticker_items else "")
+            print(alwayson.limit_wechat_reply(body), flush=True)
+            for st in sticker_items:
+                try:
+                    alwayson._push_wechat_media(st["url"])
+                except Exception as e:  # noqa: BLE001 - 贴图投递不干扰正文
+                    print(f"[xiaor-sticker] sync media {st['id']} failed: {e}", file=sys.stderr)
     elif mode == "selfrun":
         run_selfrun(c, int(sys.argv[2]))
     elif mode == "event":
@@ -3315,8 +3321,49 @@ def wechat_deferred_enabled():
     return bool(_wechat_channels().get("wechat_deferred", True))
 
 
+def _stage_wechat_arrival(path, data):
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def _publish_wechat_incoming(*, blocking=True):
+    """Publish staged arrivals in order, outside the runner's wechat lock."""
+    with alwayson.wechat_batch_lock(STATE, blocking=blocking) as acquired:
+        if not acquired:
+            return
+        for path in _list_json_files_strict(WECHAT_QUEUE / "incoming"):
+            mid = path.stem
+            pending = WECHAT_QUEUE / "pending" / path.name
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (ValueError, RecursionError):
+                data = None
+            if not isinstance(data, dict) or not isinstance(data.get("text"), str):
+                # Leave malformed files to the normal pending queue recovery path.
+                os.replace(path, pending)
+                continue
+            if "event_seq" not in data:
+                try:
+                    with contextlib.closing(sqlite3.connect(STATE / "router.sqlite", timeout=15)) as events, events:
+                        data["event_seq"] = alwayson.record_wechat_event(events, "inbound")
+                except sqlite3.Error as exc:
+                    # The file remains authoritative if the event index is unavailable.
+                    wechat_log("inbound_event_failed", id=mid, error=str(exc)[:160])
+                else:
+                    # A retry after a failed move must reuse the event sequence.
+                    _stage_wechat_arrival(path, data)
+            os.replace(path, pending)
+            text = data["text"]
+            if (not _is_wechat_control_command(text, "router")
+                    and not _is_wechat_xiao3_oneshot(text)
+                    and not _pending_has_boundary_before(mid)):
+                _touch_wechat_signal(".interject", mid)
+
+
 def enqueue_wechat(text):
-    for d in ("pending", "processing", "done"):
+    for d in ("incoming", "pending", "processing", "done"):
         (WECHAT_QUEUE / d).mkdir(parents=True, exist_ok=True)
     mid = f"{time.time_ns()}-{os.getpid()}"
     if _is_wechat_force_command(text):
@@ -3326,20 +3373,14 @@ def enqueue_wechat(text):
         if active:
             return
     data = {"id": mid, "text": text, "received": time.time()}
+    # Intake must not wait for a stalled gateway. Only the runner needs to
+    # wait if a batch is in flight. Staged files are invisible to interjections.
+    _stage_wechat_arrival(WECHAT_QUEUE / "incoming" / (mid + ".json"), data)
     try:
-        with contextlib.closing(sqlite3.connect(STATE / "router.sqlite", timeout=15)) as events, events:
-            data["event_seq"] = alwayson.record_wechat_event(events, "inbound")
-    except sqlite3.Error as exc:
-        # The pending file remains authoritative even if the event index is unavailable.
-        wechat_log("inbound_event_failed", id=mid, error=str(exc)[:160])
-    tmp = WECHAT_QUEUE / "pending" / (mid + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, WECHAT_QUEUE / "pending" / (mid + ".json"))
-    if (not _is_wechat_control_command(text, "router")
-            and not _is_wechat_xiao3_oneshot(text)
-            and not _pending_has_boundary_before(mid)):
-        _touch_wechat_signal(".interject", mid)
+        _publish_wechat_incoming(blocking=False)
+    except OSError as exc:
+        # Already saved. Let the runner retry instead of also replying synchronously.
+        wechat_log("inbound_publish_deferred", id=mid, error=str(exc)[:160])
     wechat_log("queued", id=mid, chars=len(text), preview=text[:60])
     entry = ROOT / "router" / "core" / "router_core.py"
     runner = [sys.executable, str(entry if entry.is_file() else Path(__file__).resolve()), "wechat-runner"]
@@ -3364,6 +3405,7 @@ def _deliver_wechat_reply(path, item, *, allow_send=True):
         tmp.write_text(json.dumps(item, ensure_ascii=False), encoding="utf-8")
         os.replace(tmp, path)
 
+    item["reply"] = alwayson.limit_wechat_reply(item["reply"])
     if not allow_send:
         item["sent"] = "deferred: prior delivery pending"
         persist()
@@ -3528,6 +3570,7 @@ def run_wechat_queue(c):
     os.environ["ROUTER_DEFERRED"] = "1"
     for d in ("pending", "processing", "done"):
         (WECHAT_QUEUE / d).mkdir(parents=True, exist_ok=True)
+    _publish_wechat_incoming()
     with lock("wechat"):
         with contextlib.suppress(OSError):
             (WECHAT_QUEUE / ".active-turn").unlink()
