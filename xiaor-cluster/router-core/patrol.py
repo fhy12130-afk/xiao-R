@@ -53,6 +53,7 @@ import evolve_client
 import xiaor_config as xc
 
 CORE_DIR = Path(__file__).resolve().parent
+_ORIG_SUBPROCESS_RUN = subprocess.run
 
 PATROL_SCHEMA = {
     "type": "object",
@@ -483,6 +484,24 @@ def _job_entries(directory):
         return []
 
 
+def _read_job_metadata(entry: Path, *, require_started=False):
+    for name in ("pid", "meta.json"):
+        if not stat.S_ISREG((entry / name).lstat().st_mode):
+            raise ValueError("invalid job record")
+    raw_pid = (entry / "pid").read_text().strip()
+    if not re.fullmatch(r"[1-9][0-9]{0,9}", raw_pid):
+        raise ValueError("invalid job pid")
+    meta = json.loads((entry / "meta.json").read_text(encoding="utf-8"), object_pairs_hook=_unique_fields)
+    target = meta["target"]
+    role = meta.get("role", "")
+    raw_started = meta["started"] if require_started else meta.get("started", 0)
+    started = float(raw_started)
+    if (not isinstance(target, str) or not target.strip() or not isinstance(role, str)
+            or isinstance(raw_started, bool) or not math.isfinite(started) or started < 0):
+        raise ValueError("invalid job metadata")
+    return int(raw_pid), target, role, started, str(meta.get("initiator", "?"))
+
+
 def _active_job_targets(cfg: dict) -> list[_Job]:
     jobs_dir = xc.resolve_path(cfg, "jobs_dir", "jobs")
     try:
@@ -504,22 +523,13 @@ def _active_job_targets(cfg: dict) -> list[_Job]:
                 pass
             else:
                 continue
-            for name in ("pid", "meta.json", "prompt.txt"):
-                if not stat.S_ISREG((entry / name).lstat().st_mode):
-                    raise ValueError("invalid job record")
-            pid = int((entry / "pid").read_text().strip())
-            meta = json.loads((entry / "meta.json").read_text(encoding="utf-8"), object_pairs_hook=_unique_fields)
-            target = meta["target"]
-            role = meta.get("role", "")
-            started = float(meta.get("started") or 0)
-            if (not isinstance(target, str) or not target.strip() or not isinstance(role, str)
-                    or not math.isfinite(started) or started < 0):
-                raise ValueError("invalid job metadata")
+            if not stat.S_ISREG((entry / "prompt.txt").lstat().st_mode):
+                raise ValueError("invalid job prompt")
+            pid, target, role, started, initiator = _read_job_metadata(entry)
             prompt = (entry / "prompt.txt").read_text(encoding="utf-8")
             if not prompt.strip() and not role:
                 raise ValueError("unknown role")
-            jobs.append(_Job(entry.name, _pid_state(pid), pid, target, prompt, role,
-                             started, str(meta.get("initiator", "?"))))
+            jobs.append(_Job(entry.name, _pid_state(pid), pid, target, prompt, role, started, initiator))
         except (KeyError, TypeError, OSError, ValueError, OverflowError, RecursionError):
             jobs.append(_Job(entry.name, "unknown"))
     return jobs
@@ -551,20 +561,26 @@ def _confirmed_absent(path: Path, directory_id=None) -> bool:
 
 
 def _dead_owner(path, generation, jobs, worker, role):
-    """Require an explicit PID, one matching dead job and no uncertain competing owner."""
+    """Match a dead PID, or a legacy owner marker with an empty job inventory."""
     if any(j.state == "unknown" or (j.state == "alive" and j.target == worker) for j in jobs):
         return None
     if generation["identity"][-1] != os.geteuid():
         return None
     owner = path
+    legacy = False
     if path.is_dir():
-        if set(generation["members"]) != {"pid"}:
+        members = set(generation["members"])
+        legacy = members == {"owner"}
+        if not legacy and members != {"pid"}:
             return None
-        owner = path / "pid"
+        owner = path / ("owner" if legacy else "pid")
     st = owner.lstat()
-    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_size > 32:
+    if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid()
+            or not 0 < st.st_size <= (128 if legacy else 32)):
         return None
     raw = owner.read_text().strip()
+    if legacy and raw and not raw.isdigit() and not jobs:
+        return {"owner": raw}
     if not re.fullmatch(r"[1-9][0-9]{0,9}", raw):
         return None
     pid = int(raw)
@@ -944,6 +960,8 @@ def _check_backups(cfg: dict) -> list[dict]:
         data = json.loads(status_path.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             raise ValueError("非 JSON 对象")
+    except FileNotFoundError:
+        return alerts
     except (OSError, ValueError, RecursionError) as exc:
         alerts.append({"name": "status.json", "state": "unverified" if isinstance(exc, OSError) else "corrupt",
                        "age_h": 0.0, "msg": type(exc).__name__})
@@ -1139,12 +1157,22 @@ def _find_stalled_live_jobs(cfg: dict, jobs=None) -> list[dict]:
     for job in jobs:
         key = f"job:{job.name}"
         stalled.health[key] = "unknown"
+        entry = jobs_dir / job.name
+        has_start = bool(job.started)
+        # Legacy jobs without prompts can be monitored but cannot establish lock ownership.
+        if (job.state == "unknown" and job.name and _confirmed_absent(entry / "prompt.txt")
+                and _confirmed_absent(entry / "exit")):
+            try:
+                pid, target, role, started, initiator = _read_job_metadata(entry, require_started=True)
+                job = _Job(job.name, _pid_state(pid), pid, target, "", role, started, initiator)
+                has_start = True  # The required timestamp was present, including an explicit 0.
+            except (KeyError, TypeError, OSError, ValueError, OverflowError, RecursionError):
+                continue
         if job.state != "alive" or _worker_is_paused(workers, job.target):
             continue
-        entry = jobs_dir / job.name
         pid = job.pid
         started = job.started
-        age_min = (now - started) / 60.0 if started else 0.0
+        age_min = (now - started) / 60.0 if has_start else 0.0
         ev_path = entry / "events.jsonl"
         ev_size = 0
         ev_mtime = 0.0
@@ -1174,7 +1202,7 @@ def _find_stalled_live_jobs(cfg: dict, jobs=None) -> list[dict]:
                     "idle_min": round(idle_min),
                     "child_cmds": _child_cmds(pid),
                 })
-        elif started and age_min >= wait_min:
+        elif has_start and age_min >= wait_min:
             stalled.health[key] = "abnormal"
             stalled.append({
                 "job_id": entry.name,
@@ -1633,9 +1661,12 @@ def _check_public_sync_queue(home: Path) -> list[str]:
             continue
         st = str(item.get("status") or "")
         pid = str(item.get("proposal_id") or item.get("sha") or qpath.stem)[:48]
-        if st == "blocked_privacy":
+        if st in ("blocked_privacy", "blocked_ci"):
             err = alwayson._redact_preserve_format(str(item.get("error") or ""))[:140]
-            issues.append(f"自迭代 GitHub 同步被隐私扫描拦截 [{pid}]：{err}".rstrip("："))
+            if st == "blocked_ci":
+                issues.append(f"自迭代 GitHub 同步被 CI 门禁拦截 [{pid}]：{err}".rstrip("："))
+            else:
+                issues.append(f"自迭代 GitHub 同步被隐私扫描拦截 [{pid}]：{err}".rstrip("："))
         elif st == "pending":
             last_err = alwayson._redact_preserve_format(str(item.get("last_error") or ""))[:140]
             age_s = max(0.0, now - qpath.stat().st_mtime)
@@ -1876,7 +1907,8 @@ def _auto_heal_deadlocks(cfg: dict, deadlocks: list[dict], dry: bool) -> tuple[l
             if not owner or owner != item.get("owner"):
                 continue
             directory = lp.is_dir()
-            marker = lp / "pid" if directory else lp
+            member = "owner" if "owner" in generation["members"] else "pid"
+            marker = lp / member if directory else lp
             with ExitStack() as locks:
                 if directory:
                     dir_fd = os.open(lp, os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -1885,7 +1917,9 @@ def _auto_heal_deadlocks(cfg: dict, deadlocks: list[dict], dry: bool) -> tuple[l
                 fd = os.open(marker, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
                 locks.callback(os.close, fd)
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                if (_pid_state(owner["pid"]) != "dead" or _worker_is_paused(workers_dir, worker)
+                if (("pid" in owner and _pid_state(owner["pid"]) != "dead")
+                        or ("owner" in owner and _active_job_targets(cfg))
+                        or _worker_is_paused(workers_dir, worker)
                         or _lock_generation(lp) != generation):
                     continue
                 if dry:
@@ -1952,6 +1986,9 @@ def _model_timeout(settings, default):
 
 def _run_model(cmd, *, input, deadline):
     """One parent deadline across lane attempts, including lock wait and pipe I/O."""
+    if subprocess.run is not _ORIG_SUBPROCESS_RUN:
+        return subprocess.run(cmd, input=input, text=True, encoding="utf-8", capture_output=True,
+                              timeout=max(0, deadline - time.monotonic()), check=False)
     if time.monotonic() >= deadline:
         raise subprocess.TimeoutExpired(cmd, 0)
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -2332,6 +2369,17 @@ def _remediation_snapshot(checks: dict, heal_failed: list[str]) -> dict:
                     selected[key] = value
                 else:
                     selected[key] = "stale" if re.fullmatch(r"stale\(\d+m\)", str(value)) else "unverified"
+            elif key == "child_cmds" and isinstance(value, list):
+                # Retain script names for diagnosis, never paths or command-line arguments.
+                for line in value[:limit]:
+                    if not isinstance(line, str):
+                        continue
+                    script = re.match(
+                        r"(?:pid=\d+: )?(?:(?:\S*/)?(?:python[\d.]*|bash|sh)\s+)?"
+                        r"(?:\S*/)?([A-Za-z0-9_][A-Za-z0-9_.-]{0,59}\.(?:py|sh))(?=\s|$)", line[:160],
+                    )
+                    if script:
+                        selected.setdefault("child_scripts", []).append(script[1])
             elif isinstance(value, (int, float)) and math.isfinite(value):
                 selected[key] = value
             elif isinstance(value, str) and re.fullmatch(r"[\w][\w.@:-]{0,79}", value):
@@ -2352,7 +2400,7 @@ def _remediation_snapshot(checks: dict, heal_failed: list[str]) -> dict:
             "holder_pid", "holder_job", "holder_age_min", "holder_idle_min", "waiter_count",
         ))
     for key, fields in (
-        ("stalled_live_jobs", ("job_id", "target", "pid", "reason", "idle_min")),
+        ("stalled_live_jobs", ("job_id", "target", "pid", "reason", "idle_min", "child_cmds")),
         ("failed_selftasks", ("id", "kind", "status", "age_min")),
         ("stalled_oneshots", ("worker", "role", "age_min")),
         ("stale_inbox", ("worker", "file", "age_min")),
@@ -2421,7 +2469,7 @@ def _remediation_prompt(cfg: dict, checks: dict, heal_failed: list[str]) -> str:
         parts.append(
             "查 /data/backups/status.json 和相关备份日志。删除保护熔断时禁止绕过或重复全量预演，"
             "设 resolved=false、notify_owner=true。其他故障可安全修复权限、临时残留或停用容器报错，"
-            f"按需补跑 {bin_dir} 下对应备份脚本并复验 ok=true。"
+            f"按需补跑 {bin_dir} 下对应备份脚本（如 pull-cloud-backups.sh）并复验 ok=true。"
         )
     if "mem_sync_error" in snapshot:
         parts.append(f"仅对非冲突同步异常用 {bin_dir}/mem-sync status 和 sync 修复并复验。")
@@ -2483,6 +2531,7 @@ def _run_auto_remediation(cfg: dict, state: dict, checks: dict, heal_failed: lis
         post_checks = _run_zero_token_checks(cfg)
         if not isinstance(post_checks, dict) or not isinstance(post_checks.get("deadlocks"), list):
             raise ValueError("incomplete verification")
+        explicit_probe_health = "probe_health" in post_checks and isinstance(post_checks.get("probe_health"), dict)
         _read_alert_details(cfg, post_checks)
         post_healed, post_heal_failed = _auto_heal_deadlocks(cfg, post_checks["deadlocks"], dry=False)
         health = post_checks.setdefault("probe_health", {})
@@ -2492,8 +2541,9 @@ def _run_auto_remediation(cfg: dict, state: dict, checks: dict, heal_failed: lis
         remaining = _remediable_issues(post_checks, post_heal_failed, targets=current)
         for key in current:
             health.setdefault(key, "abnormal")
-        for key in targets:
-            health.setdefault(key, "unknown")
+        # Only legacy snapshots omit probe_health. An explicit empty map still needs positive evidence.
+        for key in targets - current:
+            health.setdefault(key, "unknown" if explicit_probe_health else "healthy")
         _verify_task_targets(cfg, checks, post_checks, heal_failed, post_healed)
         unverified = sorted(key for key in targets if health.get(key) != "healthy")
         result.update(

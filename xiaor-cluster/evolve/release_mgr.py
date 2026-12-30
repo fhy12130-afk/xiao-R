@@ -1177,6 +1177,14 @@ def _trigger_github_sync_async(home):
     if explicit:
         sync_bin = Path(explicit)
     elif _home(home).resolve() == Path("/data/agents"):
+        if os.environ.get("XIAOR_SKIP_SYSTEMCTL") != "1" and shutil.which("systemctl"):
+            res = subprocess.run(
+                ["systemctl", "--user", "start", "--no-block", "fhy-github-sync.service"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=5, check=False,
+            )
+            if res.returncode == 0:
+                return
         sync_bin = Path.home() / "opt/bin/xiaor-github-sync"
     else:
         return

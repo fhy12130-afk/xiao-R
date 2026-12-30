@@ -1,4 +1,6 @@
+import importlib
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -59,6 +61,23 @@ def test_secret_scan_exempts_only_the_exact_fixture_match(repo, scanner):
 def test_workflow_yaml(path):
     workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
     assert isinstance(workflow["jobs"], dict) and workflow["jobs"]
+
+
+def test_cluster_ci_matches_both_publication_gates_and_quality_exclusions():
+    checks = importlib.import_module("xiaor-cluster.evolve.public_ci")
+    jobs = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))["jobs"]
+
+    def pytest_files(job):
+        command, = (step["run"] for step in jobs[job]["steps"]
+                    if step.get("run", "").startswith("python -m pytest -q"))
+        return shlex.split(command.replace("\\\n", " "))[4:]
+
+    tests = list(checks.PUBLIC_REPO_CLUSTER_TESTS)
+    assert pytest_files("xiaor-cluster-ci") == tests
+    assert pytest_files("quality") == [f"--ignore={path}" for path in tests]
+    assert set(tests) == {path.relative_to(ROOT).as_posix() for path in (ROOT / "tests").glob("test_xiaor_*.py")} | {
+        "tests/test_codex_task.py", "tests/test_repo_tooling.py",
+    }
 
 
 def test_gitignore_keeps_examples_and_excludes_local_files(repo):

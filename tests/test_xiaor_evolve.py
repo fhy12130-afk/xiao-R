@@ -2802,6 +2802,84 @@ class AlertTests(IsolatedHome):
         self.assertEqual(status["latest_diff"], status["profile_diff"])
 
 
+class PublicRepoGateTests(IsolatedHome):
+    def setUp(self):
+        super().setUp()
+        self.repo = self.home / "public"
+        self.repo.mkdir()
+        runner.git(self.repo, "init", "-b", "main")
+        workflow = self.repo / ".github/workflows/ci.yml"
+        workflow.parent.mkdir(parents=True)
+        workflow.write_text("name: CI\n")
+        self.candidate = self.home / "candidate"
+        self.candidate.mkdir()
+        (self.candidate / "router_core.py").write_text(
+            'from pathlib import Path\nprint("pong", Path.cwd().name, "ok")\n'
+        )
+        os.environ.update(XIAOR_ALLOW_LOCAL_STAGING="1", XIAOR_PUBLIC_CI_REPO=str(self.repo),
+                          XIAOR_CI_PYTHON=sys.executable)
+
+    def commit_fixture(self):
+        runner.git(self.repo, "add", "-A")
+        runner.git(self.repo, "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                   "commit", "-m", "Fixture")
+
+    def test_top_level_contract_rejects_bad_candidate_and_accepts_revision(self):
+        core = self.repo / "xiaor-cluster/router-core"
+        (core / "tests").mkdir(parents=True)
+        (core / "obsolete.py").write_text("obsolete = True\n")
+        (core / "tests/manual.py").write_text("manual = True\n")
+        (self.repo / "scripts").mkdir()
+        (self.repo / "scripts/scan_secrets.py").write_text(
+            "import subprocess\n"
+            "files = subprocess.check_output(['git', 'ls-files'], text=True).splitlines()\n"
+            "assert 'xiaor-cluster/router-core/instructions.md' in files\n"
+            "assert 'xiaor-cluster/router-core/obsolete.py' not in files\n"
+        )
+        (self.repo / "tests").mkdir()
+        (self.repo / "tests/test_xiaor_cluster_core.py").write_text(
+            "import os\n"
+            "from pathlib import Path\n"
+            "def test_candidate_contract():\n"
+            "    core = Path('xiaor-cluster/router-core')\n"
+            "    assert os.environ['XIAOR_SKIP_PUBLIC_CI_GATE'] == '1'\n"
+            "    assert 'XIAOR_HOME' not in os.environ and 'XIAOR_CONFIG' not in os.environ\n"
+            "    assert not (core / 'obsolete.py').exists()\n"
+            "    assert (core / 'tests/manual.py').is_file()\n"
+            "    assert not (core / 'persona.md').exists()\n"
+            "    assert (core / 'instructions.md').read_text() == 'approved'\n"
+        )
+        self.commit_fixture()
+        (self.candidate / "persona.md").write_text("private")
+        rule = self.candidate / "instructions.md"
+        rule.write_text("broken")
+        bad = runner.test_candidate(self.candidate)
+        self.assertFalse(bad["ok"], bad["output"])
+        self.assertIn("Public Repo Full CI Contract Gate FAILED", bad["output"])
+        self.assertIn("test_candidate_contract", bad["output"])
+        self.assertIn("broken", bad["output"])
+        rule.write_text("approved")
+        good = runner.test_candidate(self.candidate)
+        self.assertTrue(good["ok"], good["output"])
+        self.assertIn("1 passed", good["output"])
+        self.assertEqual(runner.git(self.repo, "status", "--porcelain"), b"")
+        self.assertEqual(runner.git(self.repo, "worktree", "list", "--porcelain").count(b"worktree "), 1)
+
+    def test_gate_skips_nested_runs_but_requires_pytest_and_contracts(self):
+        self.commit_fixture()
+        with mock.patch.object(runner, "_find_ci_python", return_value="") as find_python:
+            with mock.patch.dict(os.environ, XIAOR_SKIP_PUBLIC_CI_GATE="1"):
+                self.assertTrue(runner.verify_public_repo_ci(self.candidate)["skipped"])
+            find_python.assert_not_called()
+            result = runner.verify_public_repo_ci(self.candidate)
+            self.assertFalse(result["ok"] or result["skipped"])
+            self.assertIn("no Python interpreter with pytest", result["output"])
+        result = runner.verify_public_repo_ci(self.candidate)
+        self.assertFalse(result["ok"] or result["skipped"])
+        self.assertIn("Public Repo Full CI Contract Gate FAILED", result["output"])
+        self.assertIn("no cluster contract tests found", result["output"])
+
+
 class GitHubAutoSyncTests(IsolatedHome):
     def _load_sync_mod(self):
         sync_path = ROOT / "xiaor-cluster/control-plane/xiaor-github-sync"

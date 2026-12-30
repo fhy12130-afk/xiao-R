@@ -54,13 +54,20 @@ class WechatPartsTests(unittest.TestCase):
         self.assertEqual(list(alwayson._wechat_text_parts(exact + " github_sync")),
                          [(0, exact), (len(exact) + 1, "github_sync")])
         self.assertEqual(list(alwayson._wechat_text_parts(" \n\t")), [])
-        for run in ("github_sync" * 200, "睡眠" * 251, "睡眠，进度：更新" * 80):
-            text = run + "；后文完整。"
-            self.assertEqual(list(alwayson._wechat_text_parts(text)),
-                             [(0, alwayson._WECHAT_OVERSIZE), (len(run) + 1, "后文完整。")])
-            self.assertEqual(alwayson.limit_wechat_reply(text), alwayson._WECHAT_OVERSIZE + "\n后文完整。")
+        for text in ("github_sync" * 200, "睡眠" * 251, "睡眠，进度：更新" * 80 + "；后文完整。",
+                     "A" * 1499 + "🌱中文" * 380, "甲" * 499 + "🌱" * 375 + "乙" * 50):
+            with self.subTest(prefix=text[:10]):
+                parts = list(alwayson._wechat_text_parts(text))
+                self.assertEqual("".join(part for _, part in parts), text)
+                self.assertEqual(alwayson.limit_wechat_reply(text), text)
+                for offset, part in parts:
+                    self.assertTrue(text.startswith(part, offset))
+                    self.assertTrue(0 < len(part.encode()) <= 1500)
+                    end = offset + len(part)
+                    if end < len(text):
+                        self.assertGreater(len((part + text[end]).encode()), 1500)
 
-    def test_sticker_separator_counts_once_at_character_limit(self):
+    def test_sticker_separator_is_idempotent_for_long_replies(self):
         tail = "\n\n[STICKER:wave]"
         prefix = "睡眠。" * 490
         for size in (1499, 1500, 1501):
@@ -70,25 +77,15 @@ class WechatPartsTests(unittest.TestCase):
                 self.assertEqual(len(text), size)
                 self.assertGreater(len(text.encode()), 1500)
                 limited = alwayson.limit_wechat_reply(text)
-                if size <= 1500:
-                    self.assertEqual(limited, text)
-                    self.assertEqual(alwayson.limit_wechat_reply(" \t" + text + " \n"), text)
-                else:
-                    self.assertTrue(limited.endswith(alwayson._WECHAT_TRUNCATED + tail))
-                    self.assertLessEqual(len(limited), 1500)
+                self.assertEqual(limited, text)
+                self.assertEqual(alwayson.limit_wechat_reply(" \t" + text + " \n"), text)
                 self.assertEqual(alwayson.limit_wechat_reply(limited), limited)
 
-    def test_total_limit_does_not_clip_an_identifier_or_sticker(self):
+    def test_sticker_normalization_preserves_the_entire_body(self):
         sticker = "[STICKER:wave]"
-        text = "结论。\n" + "睡眠 github_sync " * 200 + sticker
-        limited = alwayson.limit_wechat_reply(text)
-        self.assertLessEqual(len(limited), alwayson.WECHAT_REPLY_CHARS)
-        heading, body, notice, _, tag = limited.splitlines()
-        self.assertEqual(heading, "结论。")
-        self.assertIn(body.split()[-1], ("睡眠", "github_sync"))
-        self.assertEqual(notice, alwayson._WECHAT_TRUNCATED)
-        self.assertEqual(tag, sticker)
-        self.assertEqual(alwayson.limit_wechat_reply(limited), limited)
+        body = "结论。\n" + "睡眠 github_sync " * 200
+        self.assertEqual(alwayson.limit_wechat_reply(body + sticker), body.rstrip() + "\n\n" + sticker)
+        self.assertEqual(alwayson.limit_wechat_reply(sticker), sticker)
 
 
 class WechatDeliveryTests(unittest.TestCase):
@@ -223,7 +220,8 @@ class WechatDeliveryTests(unittest.TestCase):
 
     def test_failed_part_retries_from_original_offset_with_sticker(self):
         first = "甲" * 498 + "；"
-        tail = "睡眠 github_sync 已完成。\n\n[STICKER:wave]"
+        body = "睡眠 github_sync  \n\n\n已完成。"
+        tail = body + "\n\n[STICKER:wave]"
         path = self.queue / "processing" / "one.json"
         item = {"id": "one", "reply": first + " " + tail, "status": "ok"}
 
@@ -238,40 +236,38 @@ class WechatDeliveryTests(unittest.TestCase):
         self.assertEqual(saved["reply"], tail)
         with patch("urllib.request.urlopen", side_effect=self.gateway):
             self.assertTrue(router._deliver_wechat_reply(path, saved))
-        self.assertEqual(self.sent, [first, "睡眠 github_sync 已完成。", "wave.png"])
+        self.assertEqual(self.sent, [first, body, "wave.png"])
 
-    def test_queued_report_records_only_the_delivered_text(self):
+    def test_queued_report_records_the_full_delivered_question(self):
         conn = router.db()
         self.addCleanup(conn.close)
         report = "进度。" + "甲" * 501 + "是否继续？睡眠方案已完成。"
-        expected = "进度。" + alwayson._WECHAT_OVERSIZE + "\n睡眠方案已完成。"
         with patch("alwayson._quiet_now", return_value=True):
             self.assertEqual(alwayson.queue_or_push(conn, report, selftask=True), "queued")
-        self.assertEqual(conn.execute("select text from pending_messages").fetchone()[0], expected)
+        self.assertEqual(conn.execute("select text from pending_messages").fetchone()[0], report)
         with patch("alwayson._quiet_now", return_value=False), \
                 patch("alwayson._wechat_window_blocked", return_value=False), \
                 patch("alwayson._clear_wechat_window_block"), \
                 patch("urllib.request.urlopen", side_effect=self.gateway):
             alwayson.flush_pending(conn)
-        self.assertEqual(self.sent, [expected])
+        self.assertEqual(self.sent, ["进度。", "甲" * 500, "甲是否继续？睡眠方案已完成。"])
         event, = conn.execute("select kind,body from wechat_chat_events")
-        self.assertEqual(tuple(event), ("selftask", expected))
+        self.assertEqual(tuple(event), ("question", report))
 
-    def test_deferred_sync_and_direct_replies_share_a_total_budget(self):
+    def test_deferred_sync_and_direct_replies_preserve_the_full_body(self):
         text = "睡眠和传感器方案 github_sync 已完成。" * 120
-        limited = alwayson.limit_wechat_reply(text)
         path = self.queue / "processing" / "two.json"
         item = {"id": "two", "reply": text, "status": "ok"}
         self.assertFalse(router._deliver_wechat_reply(path, item, allow_send=False))
-        self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["reply"], limited)
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["reply"], text)
         with patch("urllib.request.urlopen", side_effect=self.gateway):
             alwayson._push_wechat(text)
         self.assertGreater(len(self.sent), 1)
-        self.assertLessEqual(sum(map(len, self.sent)), alwayson.WECHAT_REPLY_CHARS)
-        self.assertTrue(self.sent[-1].endswith(alwayson._WECHAT_TRUNCATED))
+        self.assertTrue(all(0 < len(part.encode()) <= 1500 for part in self.sent))
+        self.assertEqual("".join(self.sent), text)
         with patch("sys.argv", ["router", "wechat", "进度"]), \
                 patch("router_core.wechat_deferred_enabled", return_value=False), \
                 patch("router_core.db"), patch("router_core.save"), \
                 patch("router_core.handle", return_value=text), patch("builtins.print") as output:
             router.main()
-        output.assert_called_once_with(limited, flush=True)
+        output.assert_called_once_with(text, flush=True)

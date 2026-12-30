@@ -1,0 +1,131 @@
+"""Shared public-repo checks for staging and GitHub sync (also sent to the Mac via SSH)."""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+PUBLIC_REPO_CLUSTER_TESTS = (
+    "tests/test_codex_task.py",
+    "tests/test_xiaor_agy_task.py",
+    "tests/test_xiaor_tunables.py",
+    "tests/test_xiaor_agy_guard.py",
+    "tests/test_xiaor_cluster_core.py",
+    "tests/test_xiaor_workbench_sync.py",
+    "tests/test_xiaor_evolve.py",
+    "tests/test_repo_tooling.py",
+    "tests/test_xiaor_github_sync.py",
+    "tests/test_xiaor_perf_and_models.py",
+    "tests/test_xiaor_rag_episodes_evolve.py",
+)
+PUBLIC_SYNC_FILE_RE = re.compile(
+    r"^(?:instructions\.md|[A-Za-z0-9_][A-Za-z0-9_.-]*\.py|tests/(?:__init__|test_[A-Za-z0-9_]+)\.py)\Z"
+)
+ROUTER_CORE = "xiaor-cluster/router-core"
+NO_PYTEST = "Public CI gate failed-closed: no Python interpreter with pytest available"
+
+
+def _ci_env(tmp: str, python: str) -> dict[str, str]:
+    # Include the CI venv for python3 and the standard macOS/Linux Node locations.
+    return {
+        "PATH": os.pathsep.join((str(Path(python).parent), os.defpath, "/usr/local/bin", "/opt/homebrew/bin")),
+        "HOME": tmp,
+        "TMPDIR": tmp,
+        "XIAOR_SKIP_PUBLIC_CI_GATE": "1",
+        "PYTHONNOUSERSITE": "1",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONIOENCODING": "utf-8",
+    }
+
+
+def find_ci_python(home: Path, repo: Path) -> str:
+    """Probe outside the checkout so a local pytest.py cannot satisfy the import."""
+    candidates = (
+        os.environ.get("XIAOR_CI_PYTHON", "").strip(),
+        home / "router/evolve/ci-venv/bin/python",
+        "/data/agents/router/evolve/ci-venv/bin/python",
+        "/data/agents/workbench/.venv/bin/python",
+        repo / ".venv/bin/python",
+        sys.executable,
+    )
+    with tempfile.TemporaryDirectory(prefix="xiaor-ci-probe-") as tmp:
+        for candidate in candidates:
+            if not candidate:
+                continue
+            python = shutil.which(os.path.expanduser(candidate))
+            if not python:
+                continue
+            # Resolving the symlink would lose a virtualenv's interpreter identity.
+            python = os.path.abspath(python)
+            try:
+                probe = subprocess.run(
+                    [python, "-c", "import pytest"], cwd=tmp, env=_ci_env(tmp, python),
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    timeout=15, check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            if probe.returncode == 0:
+                return python
+    return ""
+
+
+def _bounded_output(output: str) -> str:
+    if len(output) <= 10000:
+        return output
+    return output[:5000] + "\n... [truncated] ...\n" + output[-5000:]
+
+
+def run_contracts(wt: Path, ci_py: str, *, ruff_bin: str, stage_overlay: bool = False) -> dict:
+    """Staging already ran companion tests. Sync rechecks them on the actual commit."""
+    tests = [path for path in PUBLIC_REPO_CLUSTER_TESTS if (wt / path).is_file()]
+    if not tests:
+        return {"ok": False, "output": "Public CI gate failed-closed: no cluster contract tests found"}
+    steps = []
+    if (wt / "scripts/scan_secrets.py").is_file():
+        if stage_overlay:
+            steps.append(("git add", ["git", "-C", str(wt), "add", "-A", "--", ROUTER_CORE], 60))
+        steps.append(("scan_secrets", [ci_py, "-B", "scripts/scan_secrets.py"], 90))
+    if ruff_bin:
+        steps.append(("ruff", [ruff_bin, "check", "--select", "F", "--no-cache", ROUTER_CORE], 60))
+    if not stage_overlay and (wt / ROUTER_CORE / "tests").is_dir():
+        steps.append(("unittest", [ci_py, "-m", "unittest", "discover", "-s", f"{ROUTER_CORE}/tests"], 300))
+    steps.append(("pytest", [ci_py, "-m", "pytest", "-q", *tests], 900))
+
+    with tempfile.TemporaryDirectory(prefix="xiaor-ci-home-") as tmp:
+        env = _ci_env(tmp, ci_py)
+        for name, command, timeout in steps:
+            try:
+                proc = subprocess.run(
+                    command, cwd=wt, env={**env, "PYTHONPATH": ROUTER_CORE} if name == "unittest" else env,
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, encoding="utf-8", errors="replace", timeout=timeout, check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                return {"ok": False, "output": f"{name}: {_bounded_output(str(exc))}"}
+            if proc.returncode:
+                return {"ok": False, "output": f"{name} failed ({proc.returncode})\n{_bounded_output(proc.stdout)}"}
+    return {"ok": True, "output": _bounded_output(proc.stdout)}
+
+
+def run_pre_push_ci(wt: Path, home: Path | None = None) -> dict:
+    """A gate error is terminal for this queued release, including setup failures."""
+    try:
+        if home is None:
+            home = Path(os.environ.get("XIAOR_HOME") or "~/.xiaor").expanduser()
+        ci_py = find_ci_python(home, wt)
+        if not ci_py:
+            return {"ok": False, "blocked_ci": True, "reason": NO_PYTEST}
+        ruff = (shutil.which("ruff") or shutil.which(str(Path.home() / "opt/bin/ruff"))
+                or shutil.which(str(Path(ci_py).with_name("ruff"))) or "")
+        result = run_contracts(wt, ci_py, ruff_bin=ruff)
+        if result["ok"]:
+            return {"ok": True}
+        reason = result["output"]
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        reason = str(exc)
+    return {"ok": False, "blocked_ci": True, "reason": _bounded_output(reason)}

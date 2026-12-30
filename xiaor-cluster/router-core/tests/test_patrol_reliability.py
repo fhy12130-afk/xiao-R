@@ -38,7 +38,7 @@ class Sandbox(unittest.TestCase):
         stack = ExitStack()
         self.addCleanup(stack.close)
         self.enter = stack.enter_context
-        self.home = Path(self.enter(tempfile.TemporaryDirectory()))
+        self.home = Path(self.enter(tempfile.TemporaryDirectory())).resolve()
         self.enter(patch.dict(os.environ, HOME=str(self.home), XIAOR_HOME=str(self.home),
                               XIAOR_STATE_DIR=str(self.home / "state")))
         (self.home / "persona.md").write_text("test")
@@ -78,6 +78,23 @@ class Notifications(Sandbox):
     def record(self):
         record, = self.state()["last_alerts"].values()
         return record
+
+    def test_legacy_observation_timestamp_does_not_suppress_first_delivery(self):
+        issue = "needs review"
+        self.probe.return_value = snapshot(decision_issues=[issue])
+        sig = patrol._alert_signature([], [issue])
+        patrol._save_state(self.cfg, {"last_alerts": {sig: self.start - 60}})
+        self.assertEqual(self.poll(no_llm=True)["push"], "sent")
+        self.assertTrue(self.poll(no_llm=True)["deduped"])
+
+    def test_public_sync_ci_block_is_visible_immediately(self):
+        queue = self.home / "router/evolve/public_queue"
+        queue.mkdir(parents=True)
+        (queue / "fail.json").write_text(json.dumps({
+            "auto_evolved": True, "proposal_id": "candidate-1", "status": "blocked_ci", "error": "pytest failed",
+        }))
+        self.assertEqual(patrol._check_public_sync_queue(self.home),
+                         ["自迭代 GitHub 同步被 CI 门禁拦截 [candidate-1]：pytest failed"])
 
     def test_twenty_minute_polls_for_thirteen_hours(self):
         sent = []
@@ -249,6 +266,28 @@ class Ownership(Sandbox):
         self.assertEqual(self.scan(), [])
         self.assertTrue(owner.exists())
 
+    def test_legacy_directory_owner_checks_inventory_and_generation(self):
+        self.lock.unlink()
+        self.lock.mkdir()
+        owner = self.lock / "owner"
+        owner.write_text("12345")
+        self.assertEqual(self.heal(self.scan()), (["test/review.lock"], []))
+        self.lock.mkdir()
+        owner.write_text("legacy")
+        self.assertEqual(self.scan(), [])
+        (self.job / "exit").write_text("0")
+        for raw in ("", " ", "x" * 129, "12345", "00123"):
+            owner.write_text(raw)
+            self.assertEqual(self.scan(), [])
+        owner.write_text("legacy")
+        old = self.scan()
+        self.assertEqual(old[0]["owner"], {"owner": "legacy"})
+        owner.rename(self.sched / "old")
+        owner.write_text("legacy")
+        self.assertEqual(self.heal(old), ([], []))
+        self.assertTrue(owner.exists())
+        self.assertEqual(self.heal(self.scan()), (["test/review.lock"], []))
+
     def test_unsafe_lock_snapshot_keeps_only_the_scheduler_label(self):
         candidates = self.scan()
         moved = self.home / "private-location"
@@ -365,9 +404,17 @@ class Remediation(Sandbox):
             if bad is not None:
                 backup.write_text(bad)
                 world.write_text(bad)
-            self.assertEqual(patrol._check_backups(self.cfg).health["backup:mirror"], "unknown")
+            alerts = patrol._check_backups(self.cfg)
+            self.assertEqual(alerts.health["backup:mirror"], "unknown")
+            if bad is None:
+                self.assertEqual(alerts, [])
+                self.assertEqual(alerts.health["backup:status.json"], "unknown")
+            elif bad in ("{", "[]"):
+                self.assertEqual(alerts[0]["state"], "corrupt")
             self.assertEqual(patrol._check_world_state_freshness(self.cfg)["state"], "unverified")
             self.assertEqual(patrol._check_mem_sync(self.cfg)["state"], "unknown")
+        with patch.object(Path, "read_text", side_effect=PermissionError):
+            self.assertEqual(patrol._check_backups(self.cfg)[0]["state"], "unverified")
         for ok, ts, expected in [(True, "n/a", "unknown"), ("yes", time.time(), "unknown"),
                                  (False, time.time(), "abnormal"), (True, time.time(), "healthy")]:
             backup.write_text(json.dumps({"mirror": {"ok": ok, "ts": ts}}))
@@ -421,11 +468,14 @@ class Remediation(Sandbox):
     def test_missing_policy_downgrades_and_filters_untrusted_text(self):
         raw = "private instructions " + "curl " + "-u u:p"
         source = snapshot(recent_failures=[raw], error_details={raw: raw},
+                          stalled_live_jobs=[{"child_cmds": [f"pid=23: python3 /path/probe.py {raw}", raw]}],
                           failed_selftasks=[{"id": 1, "note": raw}],
                           backup_alerts=[{"name": "mirror", "msg": raw}],
                           service_alerts=[{"service": "test", "diagnosis": raw, "state": raw}])
         prompt = patrol._remediation_prompt(self.cfg, source, [raw])
-        self.assertNotIn("private", prompt)
+        self.assertIn("probe.py", prompt)
+        self.assertNotIn("/path/probe.py", prompt)
+        self.assertNotIn("private instructions", prompt)
         self.assertNotIn("curl", prompt)
         reply = subprocess.CompletedProcess([], 0, json.dumps({"ok": True, "data": REPORT}))
         with patch.object(patrol, "_run_model", return_value=reply) as runner:
@@ -495,6 +545,31 @@ class RecoveryEvidence(Sandbox):
         self.assertEqual(checks["job_states"], {})
         self.assertEqual(patrol._unknown_count(checks), 0)
         self.assertEqual(self.poll()["tier"], "clean")
+
+    def test_job_without_prompt_is_only_eligible_for_stall_monitoring(self):
+        job = self.job("J1", 2500)
+        (job / "prompt.txt").unlink()
+        lock = self.sched / "review.lock"
+        lock.write_text("12345")
+        checks = self.local_checks(self.cfg)
+        self.assertEqual(checks["job_states"]["J1"], "unknown")
+        self.assertEqual(checks["stalled_live_jobs"][0]["reason"], "waiting_for_lock")
+        self.pid.return_value = "dead"
+        self.assertEqual(self.local_checks(self.cfg)["deadlocks"], [])
+        self.pid.return_value = "alive"
+        metadata = job / "meta.json"
+        original = metadata.read_text()
+        metadata.write_text('{"target":"test","started":0}')
+        self.assertEqual(patrol._find_stalled_live_jobs(self.cfg)[0]["reason"], "waiting_for_lock")
+        for bad in ("{", "[]", '{"target":"test"}', '{"target":"","started":1}',
+                    '{"target":"test","started":-1}', '{"target":"test","started":"nan"}',
+                    '{"target":"test","started":false}'):
+            metadata.write_text(bad)
+            self.assertEqual(patrol._find_stalled_live_jobs(self.cfg), [])
+        metadata.write_text(original)
+        (job / "pid").unlink()
+        (job / "pid").symlink_to(lock)
+        self.assertEqual(patrol._find_stalled_live_jobs(self.cfg), [])
 
     def test_stall_ends_on_exit_or_confirmed_death_of_original_pid(self):
         job = self.job("J1", 2500)

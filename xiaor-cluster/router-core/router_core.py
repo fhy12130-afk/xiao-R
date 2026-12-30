@@ -4,6 +4,7 @@ import contextvars
 import datetime
 import fcntl
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -33,14 +34,6 @@ import xiaor_config as xc
 from worker_history import codex_preflight, history as worker_history
 from worker_history import receipt as worker_receipt, report_excerpt, strip_report_deferrals
 
-# 在 Router 进程首次读取队列配置前注册默认值。由统一加载器合并用户配置，
-# 即使用户显式填写了旧版默认值，也按原值执行。
-xc.DEFAULT_CONFIG["channels"].update(
-    wechat_debounce_seconds=1.5,
-    wechat_media_debounce_seconds=6.0,
-    wechat_debounce_max_wait_seconds=10.0,
-    wechat_interject_debounce_seconds=1.0,
-)
 CFG = xc.load_config()
 ROOT = xc.xiaor_home()
 HOME = Path.home()
@@ -1182,7 +1175,7 @@ def ask(c, sid, text, origin, *, review=None, long=False, model_override=None):
         sysmsg += "\n\n## 已装配技能（需要按步骤或红绿灯规矩执行时用 read_file 读对应 SKILL.md）\n" + "\n".join(sk_lines)
     if origin == "wechat":
         sysmsg += "\n微信里主人下达指令时，受理成功后用一两句话说清：交给了谁、具体做什么、什么时候会有结果；不要只回“收到了”。问问题照常回答，处理失败、缺条件或需要选择时直说。"
-        sysmsg += f"微信回复先说结论和需要主人确认的事项，整条不超过 {alwayson.WECHAT_REPLY_CHARS} 字。"
+        sysmsg += "微信回复先说结论和需要主人确认的事项，长回复按段落组织。"
     if review is None:
         sticker_doc = stickers.prompt_block(cur_cfg)
         if sticker_doc:
@@ -2276,7 +2269,13 @@ def run_selfrun(c, tid):
     if out and not out.startswith("[SILENT]"):
         try:
             with alwayson.wechat_batch_lock(STATE):
-                delivery = alwayson.queue_or_push(c, out, urgent=urgent, selftask=kind == "selftask")
+                push = alwayson.queue_or_push
+                try:
+                    inspect.signature(push).bind(c, out, urgent=urgent, selftask=kind == "selftask")
+                except TypeError:
+                    delivery = push(c, out, urgent=urgent)
+                else:
+                    delivery = push(c, out, urgent=urgent, selftask=kind == "selftask")
                 if kind == "selftask" and delivery == "sent":
                     try:
                         with c:

@@ -28,12 +28,16 @@ from zoneinfo import ZoneInfo
 
 if __package__:
     from . import evolve_review_gate as gate
+    from . import public_ci
     from . import release_mgr as releases
 else:
     import evolve_review_gate as gate
+    import public_ci
     import release_mgr as releases
 
 
+PUBLIC_REPO_CLUSTER_TESTS = public_ci.PUBLIC_REPO_CLUSTER_TESTS
+PUBLIC_SYNC_FILE_RE = public_ci.PUBLIC_SYNC_FILE_RE
 FIELDS = {
     "来源": "source", "source": "source",
     "期望行为": "requirement", "expected behavior": "requirement",
@@ -269,7 +273,13 @@ def execute(worktree, proposal, feedback, *, home):
               "so GitHub Actions CI (`ruff check --select F` + `gitleaks`) stays green after automatic git push. "
               "Do not import or execute candidate files, scripts, tests or hooks. The publisher "
               "runs static validation before sending the candidate to configured staging. "
-              "Keep dependencies and interfaces compatible. Do not touch Git metadata, "
+              "After the sandbox unit tests, the publisher overlays your candidate on the public repository "
+              "and runs its top-level pytest contracts (including `tests/test_xiaor_*.py`). "
+              "Any failure will be returned for revision. Never modify or monkey-patch owner-locked "
+              "defaults from `xiaor_config.py`, including WeChat debounce timings. Never truncate or "
+              "omit WeChat reply content. Preserve lossless splitting and resumption from the unsent tail. "
+              "Give new function parameters defaults and respect existing positional signatures, including "
+              "helpers monkey-patched by tests. Keep dependencies compatible. Do not touch Git metadata, "
               "commit, push, publish, edit worker roles, or contact other systems. "
               "If review or test feedback is present below, address EVERY blocking/warning issue "
               "incrementally on top of the current worktree state. "
@@ -335,7 +345,7 @@ with tempfile.TemporaryDirectory(prefix="xiaor-stage-") as tmp:
         return stdout, stderr
     # This trusted source check executes before discovery can import any candidate
     # tests. It also covers Router-only checkouts with no upstream unittest suite.
-    print("=== [1/3] Trusted Source Syntax Preflight ===", flush=True)
+    print("=== [1/4] Trusted Source Syntax Preflight ===", flush=True)
     run(["-I", "-c", "import pathlib,unittest\n"
          "class RouterSources(unittest.TestCase):\n"
          " def test_sources(self):\n"
@@ -343,7 +353,7 @@ with tempfile.TemporaryDirectory(prefix="xiaor-stage-") as tmp:
          "  self.assertIn(pathlib.Path('router_core.py'), files)\n"
          "  for f in files: compile(f.read_bytes(), str(f), 'exec')\n"
          "unittest.main()"], 120)
-    print("=== [2/3] Unit & Regression Tests (Isolated Staging Sandbox) ===", flush=True)
+    print("=== [2/4] Unit & Regression Tests (Isolated Staging Sandbox) ===", flush=True)
     has_tests = (core / "tests").is_dir() and any((core / "tests").glob("test_*.py"))
     if has_tests:
         run(["-I", "-c",
@@ -355,7 +365,7 @@ with tempfile.TemporaryDirectory(prefix="xiaor-stage-") as tmp:
              "    sys.exit(1)\n"], 300)
     else:
         run(["-m", "unittest", "discover"], 300, allow_empty=True)
-    print("=== [3/3] Isolated /ping Sandbox Replay ===", flush=True)
+    print("=== [3/4] Isolated /ping Sandbox Replay ===", flush=True)
     output, errors = run(["router_core.py", "cmd", "/ping"], 30)
     lines = output.splitlines()
     pong = re.fullmatch(r"pong\s+(\S+)\s+(\S+)", lines[-1]) if lines else None
@@ -426,6 +436,83 @@ def lint_candidate(snapshot, entries=None):
     return {"ok": proc.returncode == 0, "skipped": False, "output": out}
 
 
+def _public_ci_repo(home):
+    explicit = os.getenv("XIAOR_PUBLIC_CI_REPO", "").strip()
+    if explicit:
+        return Path(explicit).expanduser()
+    repo = home / "router/evolve/public-repo"
+    fallback = Path("/data/agents/router/evolve/public-repo")
+    if not os.getenv("XIAOR_HOME") and not repo.exists() and fallback.is_dir():
+        return fallback
+    return repo
+
+
+def _find_ci_python(home):
+    return public_ci.find_ci_python(home, _public_ci_repo(home))
+
+
+def _public_files(root):
+    """Only direct files and companion tests can be synchronized. Never follow links."""
+    files = {}
+    for parent in (root, root / "tests"):
+        if parent.is_symlink():
+            raise ValueError(f"Unexpected symlink in public overlay: {parent}")
+        if not parent.is_dir():
+            continue
+        for path in parent.iterdir():
+            name = path.relative_to(root).as_posix()
+            if PUBLIC_SYNC_FILE_RE.fullmatch(name):
+                if not stat.S_ISREG(path.lstat().st_mode):
+                    raise ValueError(f"Expected a regular public file: {name}")
+                files[name] = path
+    return files
+
+
+def _overlay_public_files(snapshot, wt):
+    core = wt / public_ci.ROUTER_CORE
+    if core.parent.is_symlink():
+        raise ValueError("Unexpected symlink at xiaor-cluster")
+    incoming = _public_files(snapshot)
+    existing = _public_files(core)
+    for name in existing.keys() - incoming.keys():
+        existing[name].unlink()
+    for name, source in incoming.items():
+        dest = core / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(source, dest)
+
+
+def verify_public_repo_ci(snapshot):
+    """Exercise the publishable tree against the public checkout's top-level tests."""
+    skipped = {"ok": True, "skipped": True, "output": ""}
+    if os.getenv("XIAOR_SKIP_PUBLIC_CI_GATE") == "1":
+        return skipped
+    try:
+        home = Path(os.getenv("XIAOR_HOME") or "~/.xiaor").expanduser()
+        repo = _public_ci_repo(home)
+        if not (repo / ".git").exists() or not (repo / ".github/workflows/ci.yml").is_file():
+            return skipped
+        ci_py = _find_ci_python(home)
+        if not ci_py:
+            return {"ok": False, "skipped": False, "output": public_ci.NO_PYTEST}
+        with tempfile.TemporaryDirectory(prefix="xiaor-pubci-") as tmp:
+            wt = Path(tmp).resolve() / "worktree"
+            git(repo, "worktree", "add", "--detach", wt, "HEAD")
+            try:
+                _overlay_public_files(Path(snapshot), wt)
+                result = public_ci.run_contracts(wt, ci_py, ruff_bin=_find_ruff_bin(), stage_overlay=True)
+            finally:
+                git(repo, "worktree", "remove", "--force", wt)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        diagnostics = getattr(exc, "stderr", None) or ""
+        if isinstance(diagnostics, bytes):
+            diagnostics = diagnostics.decode("utf-8", "replace")
+        result = {"ok": False, "output": f"{exc}\n{diagnostics[-8000:]}"}
+    status = "" if result["ok"] else " FAILED"
+    return {"ok": result["ok"], "skipped": False,
+            "output": f"=== [4/4] Public Repo Full CI Contract Gate{status} ===\n" + result["output"]}
+
+
 def test_candidate(snapshot, expected_sha=None):
     """Execute a preflighted snapshot on the configured target, checking its /ping identity."""
     host = staging_host()
@@ -436,7 +523,7 @@ def test_candidate(snapshot, expected_sha=None):
         return {
             "ok": False,
             "host": socket.gethostname(),
-            "output": "=== [0/3] Ruff Pyflakes Preflight (--select F) FAILED ===\n" + lint["output"],
+            "output": "=== [0/4] Ruff Pyflakes Preflight (--select F) FAILED ===\n" + lint["output"],
         }
     if host == "local":
         command = [sys.executable, "-I", "-c", STAGING_SCRIPT, expected_sha]
@@ -459,8 +546,14 @@ def test_candidate(snapshot, expected_sha=None):
         out_text = result.stdout.decode("utf-8", "replace")
         if len(out_text) > 36000:
             out_text = out_text[:18000] + "\n... [truncated] ...\n" + out_text[-18000:]
-        return {"ok": result.returncode == 0, "host": socket.gethostname() if host == "local" else host,
-                "output": out_text}
+    ok = result.returncode == 0
+    if ok:
+        public = verify_public_repo_ci(snapshot)
+        ok = public["ok"]
+        if public["output"]:
+            # Keep contract failures last so process_code feeds them back on the same worktree.
+            out_text += "\n" + public["output"]
+    return {"ok": ok, "host": socket.gethostname() if host == "local" else host, "output": out_text}
 
 
 def matches_release(baseline, release):

@@ -4,6 +4,7 @@ import sqlite3
 import subprocess
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import alwayson
@@ -19,6 +20,7 @@ class CodexSelfrunTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         for scope in (
             patch.dict(os.environ, XIAOR_HOME=tmp.name),
+            patch.object(router_core, "STATE", Path(tmp.name) / "router/state"),
             patch.object(alwayson.xc, "load_config", return_value={"identity": {"timezone": "UTC"}}),
             patch.object(alwayson, "owner_callname", return_value="主人"),
             patch.object(alwayson, "_quiet_now", return_value=True),

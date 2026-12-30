@@ -28,6 +28,14 @@
 4. **四层混合唤醒**：事件触发 + 0-token 告警预检 + 自主 `self` 闹钟（含最小间隔与防嵌套护栏）+ 低频保底巡查。
 5. **多端共享记忆同步**：中心裸库常驻 24/7 内网中枢，Mac/服务器/其他客户端经 `mem-sync` 定时增量同步，兼容 Markdown 与本地 `memory-manager`。
 
+## 自迭代的公开仓契约检查
+
+将 `evolve/public_ci.py` 与 `evolver_runner.py` 一起部署至 `$XIAOR_HOME/router/protected/`，同时更新 `xiaor-github-sync`。SSH 同步会把这份检查程序一并传到 Mac。执行检查的主机需要 Git、Node.js 和安装了 `pytest`、`ruff` 及 `workbench/requirements.txt` 依赖的 Python 环境。可使用 `$XIAOR_HOME/router/evolve/ci-venv/bin/python` 或设置 `XIAOR_CI_PYTHON`。
+
+候选沙箱通过后，编排器把白名单文件叠加到公开仓 HEAD 的临时工作树，运行与 `xiaor-cluster-ci` 相同的顶层 pytest 契约。默认仓库为 `$XIAOR_HOME/router/evolve/public-repo`，可用 `XIAOR_PUBLIC_CI_REPO` 指定。未配置 Git 仓库或缺少 `.github/workflows/ci.yml` 时跳过这一步。检查失败时将诊断交还当前工作树返工。
+
+同步脚本会在实际推送的临时提交上重新检查，并重跑 Router 单测。缺少可用的 pytest、找不到任何契约文件或检查失败时停止推送。巡检会报告 `public_queue/*.json` 中的 `blocked_ci` 及原因。修复后由维护者确认是否重新排队，定时同步只处理 `pending`。
+
 ## 从旧版升级至 v1.1.0（原子发布 + 画像 + 独立告警）
 
 完整升级与回退步骤见根目录 [CHANGELOG.md](../CHANGELOG.md#v1102026-12-11小r-受控自迭代用户画像蒸馏与独立告警)。核心步骤为：停写备份旧 `router/core` → 部署 `evolve/` 至 `router/protected/` → 运行 `release_mgr.py init` 迁移 `router/state` 并切换 `current`/`lkg`/`core` 软链 → 挂载 `OnFailure=fhy-router-rollback.service` 与观察定时器 → 重编安装 macOS `Router.app` v2.1.0。

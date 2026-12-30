@@ -12,6 +12,7 @@ import contextlib
 import contextvars
 import fcntl
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -360,9 +361,6 @@ _WECHAT_PENDING_TTL_HOURS = 36
 _WECHAT_BARE_SEND_FAILED_MIN_TOKEN_AGE_SECONDS = 20 * 3600
 _WECHAT_URGENT_HASH_MAX = 64
 _WECHAT_TEXT_BYTES = 1500
-WECHAT_REPLY_CHARS = 1500
-_WECHAT_TRUNCATED = "（后续内容已省略）"
-_WECHAT_OVERSIZE = "（超长连续内容已省略）"
 _WECHAT_BREAK = re.compile(r"\s+|[。！？；!?;]|\.(?![a-zA-Z0-9_.])")
 
 
@@ -749,73 +747,50 @@ def _push_wechat_media(media_url, *, cfg=None, owner=None):
     return result
 
 
-def _wechat_cut(text, start, limit, *, prioritize=True):
+def _wechat_cut(text, start, limit):
     """Return a character offset. Leave punctuation attached to its sentence."""
     space = sentence = paragraph = None
-    for match in _WECHAT_BREAK.finditer(text, start):
+    # Include separators immediately after a full window, without scanning
+    # the rest of a long unbroken message again for every part.
+    for match in _WECHAT_BREAK.finditer(text, start, limit + 2):
         sep = match.group()
         end = match.start() if sep.isspace() else match.end()
         if end > limit:
             break
-        if not prioritize:
-            space = end
-        elif sep.count("\n") >= 2:
+        if sep.count("\n") >= 2:
             paragraph = end
         elif not sep.isspace() or "\n" in sep or "\r" in sep:
             sentence = end
         else:
             space = end
-    return paragraph or sentence or space or start
+    return paragraph or sentence or space or limit
 
 
-def _wechat_spans(text):
-    """Yield character ranges and flag indivisible spans over the UTF-8 wire limit."""
+def _wechat_text_parts(text):
+    """Yield UTF-8 sized parts with exact character offsets for partial retries."""
     start = 0
     while start < len(text):
         if text[start].isspace():
             start += 1
             continue
         window = text[start:start + _WECHAT_TEXT_BYTES].encode("utf-8")
+        # Only a partial code point at the window edge is excluded from the
+        # count. Slice the original string so the next part still includes it.
         limit = start + len(window[:_WECHAT_TEXT_BYTES].decode("utf-8", "ignore"))
         end = len(text) if limit == len(text) else _wechat_cut(text, start, limit)
-        if end == start:
-            # Commas and colons are not sentence boundaries. If no legal cut
-            # fits, omit only this run and resume at the next safe boundary.
-            boundary = _WECHAT_BREAK.search(text, start)
-            end = boundary.end() if boundary else len(text)
-        yield start, end, end > limit
+        yield start, text[start:end]
         start = end
 
 
-def _wechat_text_parts(text):
-    """Keep original offsets for partial delivery retries and history matching."""
-    for start, end, oversized in _wechat_spans(text):
-        yield start, _WECHAT_OVERSIZE if oversized else text[start:end]
-
-
 def limit_wechat_reply(text):
-    """Bound the receipt before saving it for retries or recording a delivered question."""
-    if len(text) <= WECHAT_REPLY_CHARS and len(text.encode("utf-8")) <= _WECHAT_TEXT_BYTES:
-        return text
+    """Normalize the optional sticker tail. Only individual wire parts are bounded."""
+    text = text.strip()
     sticker = stickers.STICKER_TOKEN_RE.search(text)
-    tail = f"\n\n[STICKER:{sticker[1]}]" if sticker else ""
-    body = stickers.ANY_STICKER_TOKEN_RE.sub("", text)
-    # A retry or confirmation must never refer to text the gateway could not send.
-    kept = []
-    cursor = 0
-    for start, end, oversized in _wechat_spans(body):
-        if oversized:
-            kept.extend((body[cursor:start], _WECHAT_OVERSIZE + "\n"))
-            cursor = end
-    if kept:
-        body = "".join(kept) + body[cursor:]
-    # The canonical sticker tail already includes its separating blank line.
-    body = body.strip()
-    limit = WECHAT_REPLY_CHARS - len(tail)
-    if len(body) > limit:
-        end = _wechat_cut(body, 0, limit - len(_WECHAT_TRUNCATED) - 1, prioritize=False)
-        body = body[:end].rstrip() + "\n" + _WECHAT_TRUNCATED
-    return body.strip() + tail
+    if not sticker or sticker.end() != len(text):
+        return text
+    body = text[:sticker.start()].rstrip()
+    tag = f"[STICKER:{sticker[1]}]"
+    return body + "\n\n" + tag if body else tag
 
 
 @wechat_batch_lock()
@@ -826,9 +801,14 @@ def _push_wechat(text):
     weclaw_dir = xc.resolve_path(cfg, "weclaw_dir", "~/.weclaw")
     owner = json.loads((weclaw_dir / "router-owner.json").read_text(encoding="utf-8"))
     _, token_age = _wechat_context_token_info(cfg)
-    clean_text, sticker_items = stickers.extract_stickers(text or "", cfg=cfg, max_count=1)
-    clean_text = limit_wechat_reply(clean_text)
-    if not clean_text.strip() and not sticker_items:
+    # extract_stickers also collapses whitespace. Preserve the body verbatim
+    # so offsets and saved retry tails refer to the original message.
+    clean_text = (text or "").strip()
+    sticker_items = []
+    if stickers.ANY_STICKER_TOKEN_RE.search(clean_text):
+        _, sticker_items = stickers.extract_stickers(clean_text, cfg=cfg, max_count=1)
+        clean_text = stickers.ANY_STICKER_TOKEN_RE.sub("", clean_text).strip()
+    if not clean_text and not sticker_items:
         raise EmptyWeChatPayloadError("empty WeChat message payload")
     api_url = xc.get_wechat_api(cfg)
     sent_text = False
@@ -2254,7 +2234,7 @@ def _compact_context_pack(c, workers_list, tz=None, *, wechat=False, background=
             live_snap = live_state("all", fresh=False)[:1500]
         except Exception as e:  # noqa: BLE001 - 实况服务失败不应阻断聊天
             live_snap = f"(live_state 暂不可用: {e})"
-        sections.append(f"=== 实况摘要（节选，缺项不代表不存在） ===\n{live_snap}")
+        sections.append(f"=== 实况摘要（节选，缺项不代表不存在；完整明细调 live_state(scope, fresh=True) 或 agentctl progress） ===\n{live_snap}")
     facts = []
     with contextlib.suppress(Exception):
         now_ep = time.time()
@@ -3014,7 +2994,20 @@ def chat_with_gemini(c, sid, text, origin, *, review=None, sysmsg, messages, ava
         available_tools = [t for t in available_tools if t["name"] in _READ_ONLY_TOOLS]
     allowed_names = {t["name"] for t in available_tools}
 
-    base_ctx_pack = _compact_context_pack(c, workers_list, cur_tz, wechat=interactive_wechat, background=background)
+    # Bind first to support legacy context providers without catching errors
+    # raised by the provider itself.
+    pack_sig = inspect.signature(_compact_context_pack)
+    pack_args = (c, workers_list, cur_tz)
+    pack_kwargs = {"wechat": interactive_wechat, "background": background}
+    try:
+        pack_sig.bind(*pack_args, **pack_kwargs)
+    except TypeError:
+        pack_kwargs = {}
+        try:
+            pack_sig.bind(*pack_args)
+        except TypeError:
+            pack_args = (c, workers_list)
+    base_ctx_pack = _compact_context_pack(*pack_args, **pack_kwargs)
     user_turn = messages[-1]["content"] if messages else text
     # 分离干净用户原文（用于持久化/回退/插话拼接）与模型输入（可能附加 review 原清单）
     current_user_turn = (

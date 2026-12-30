@@ -183,6 +183,19 @@ class WechatChatTests(WechatFixture):
         cmd = self.commands[index]
         return cmd[cmd.index(name) + 1]
 
+    def test_context_providers_accept_legacy_signatures_without_masking_type_errors(self):
+        for provider in (lambda c, workers: "旧版上下文", lambda c, workers, tz: "旧版上下文"):
+            with patch("alwayson._compact_context_pack", provider):
+                self.ask(plan("答复"))
+                self.assertIn("旧版上下文", self.prompts[0])
+
+        provider = Mock(side_effect=TypeError("context unavailable"))
+        with patch("alwayson._compact_context_pack", provider), self.assertRaisesRegex(TypeError, "context unavailable"):
+            alwayson.chat_with_gemini(self.db, "owner", "问题", "wechat", sysmsg="", messages=[],
+                                      available_tools=[], tool_fn=None, workers_list=[])
+        provider.assert_called_once()
+        self.assertEqual(provider.call_args.kwargs, {"wechat": True, "background": False})
+
     def test_lean_prompt_keeps_recent_turns_receipts_and_query(self):
         question = "本次原文" + "甲" * 6000 + "末尾限定"
         self.history.return_value = [
@@ -754,22 +767,25 @@ class WechatQueueTests(WechatFixture):
 
     def test_text_media_and_interjection_windows(self):
         self.enqueue("1", "[微信收到图片] photo")
-        self.assertEqual(self.collect()[1], 6.0)
+        self.assertEqual(self.collect()[1], 15.0)
         self.enqueue("2", "看一下")
-        self.assertEqual(self.collect(), (["[微信收到图片] photo", "看一下"], 1.5))
+        self.assertEqual(self.collect(), (["[微信收到图片] photo", "看一下"], 8.0))
+        # Simulate the runner claiming the previous batch before a new interjection.
+        for path in self.pending.glob("*.json"):
+            path.unlink()
         self.enqueue("3", "补充")
         cfg = router.wechat_coalesce_config()
-        self.assertEqual(self.collect(debounce_override=cfg["interject_debounce"])[1], 1.0)
+        self.assertEqual(self.collect(debounce_override=cfg["interject_debounce"])[1], 4.0)
 
     def test_shared_config_defaults_and_partial_override(self):
         self.config.write_text("channels:\n  wechat_interject_enabled: false\n", encoding="utf-8")
         channels = router.xc.load_config()["channels"]
         cfg = router.wechat_coalesce_config()
         self.assertFalse(cfg["interject_enabled"])
-        for field, key, value in (("debounce", "wechat_debounce_seconds", 1.5),
-                                  ("media_debounce", "wechat_media_debounce_seconds", 6.0),
-                                  ("max_wait", "wechat_debounce_max_wait_seconds", 10.0),
-                                  ("interject_debounce", "wechat_interject_debounce_seconds", 1.0)):
+        for field, key, value in (("debounce", "wechat_debounce_seconds", 8.0),
+                                  ("media_debounce", "wechat_media_debounce_seconds", 15.0),
+                                  ("max_wait", "wechat_debounce_max_wait_seconds", 40.0),
+                                  ("interject_debounce", "wechat_interject_debounce_seconds", 4.0)):
             self.assertEqual(channels[key], value)
             self.assertEqual(cfg[field], value)
 
@@ -791,12 +807,12 @@ class WechatQueueTests(WechatFixture):
         for channels in (["invalid"], invalid):
             with self.subTest(channels=channels), patch.object(router.xc, "load_config", return_value={"channels": channels}):
                 cfg = router.wechat_coalesce_config()
-                self.assertEqual((cfg["debounce"], cfg["media_debounce"], cfg["interject_max_rounds"]), (1.5, 6, 3))
+                self.assertEqual((cfg["debounce"], cfg["media_debounce"], cfg["interject_max_rounds"]), (8.0, 15.0, 3))
                 self.enqueue("1", "正文")
-                self.assertEqual(self.collect(), (["正文"], 1.5))
+                self.assertEqual(self.collect(), (["正文"], 8.0))
 
     def test_backlog_and_full_batch_do_not_restart_wait(self):
-        self.enqueue("01", "之前", age=11)
+        self.enqueue("01", "之前", age=41)
         self.enqueue("02", "刚到")
         self.assertEqual(self.collect(), (["之前", "刚到"], 0.0))
         for i in range(router.WECHAT_MAX_BATCH_ITEMS):
@@ -806,7 +822,7 @@ class WechatQueueTests(WechatFixture):
         self.assertEqual(waited, 0.0)
 
     def test_new_fragment_extends_quiet_window_only_to_first_arrival_cap(self):
-        self.enqueue("1", "开头", age=8)
+        self.enqueue("1", "开头", age=38)
         self.enqueue("2", "继续")
 
         def advance(delta):

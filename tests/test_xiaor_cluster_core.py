@@ -4316,7 +4316,8 @@ def test_patrol_backup_world_state_and_broad_auto_remediate(tmp_path, monkeypatc
     board = tmp_path / "board"
     board.mkdir()
     ls_p = board / "LIVE-STATE.json"
-    ls_p.write_text("{}", encoding="utf-8")
+    # Use a valid snapshot so this checks freshness, independent of empty-state rejection.
+    ls_p.write_text(json.dumps({"infra": {"mem_sync": {"state": "synced"}}}), encoding="utf-8")
     old_ts = now - 25 * 60
     os.utime(ls_p, (old_ts, old_ts))
     ws_cfg = {"paths": {"board_dir": str(board)}, "patrol": {"checks": {"world_state_max_age_minutes": 15}}}
@@ -4371,7 +4372,9 @@ def test_patrol_backup_world_state_and_broad_auto_remediate(tmp_path, monkeypatc
 
     deduped_decision = ["演进告警待查看：2 条"]
     dec_sig = patrol._alert_signature([], deduped_decision)
-    patrol._save_state(cfg, {"last_patrol_ts": 0, "last_alerts": {dec_sig: now - 60}, "briefings_sent": {}})
+    # A last_seen timestamp alone does not prove a prior notification.
+    notified = {"last_seen": now - 60, "last_notified": now - 60, "notified_tier": "decision"}
+    patrol._save_state(cfg, {"last_patrol_ts": 0, "last_alerts": {dec_sig: notified}, "briefings_sent": {}})
 
     broken = {
         "live_jobs_count": 0, "deadlocks": [], "stalled_live_jobs": [], "agy_lock_jam": None,
@@ -4418,8 +4421,11 @@ def test_call_agy_remediate_prefers_xiaor_bg_and_fallbacks_to_interactive(tmp_pa
     agy_bin = bin_dir / "agy-task"
     agy_bin.write_text("#!/bin/sh\n", encoding="utf-8")
     ws = tmp_path / "ws"
+    # Missing policies force diagnostics-only mode, which cannot claim a repair.
+    policy = tmp_path / "policy.json"
+    policy.write_text(json.dumps({"tools": ["diagnose"]}), encoding="utf-8")
     cfg = {
-        "paths": {"bin_dir": str(bin_dir), "workspace": str(ws), "exec_settings": str(tmp_path / "none.json")},
+        "paths": {"bin_dir": str(bin_dir), "workspace": str(ws), "exec_settings": str(policy)},
         "patrol": {"auto_remediate": {"enabled": True, "model": "gemini-4-neon-medium", "lane": "xiaor-bg"}},
     }
     seen_lanes = []

@@ -14,6 +14,7 @@
      - 若设置 `XIAOR_PUBLIC_GIT_DIR`（本地克隆或单测模式），在隔离临时 worktree 中提交并推送；
      - 默认通过免密 SSH 连接 `XIAOR_MAC_HOST`（默认 `fhy-mac`），在 Mac 端从 `origin/main` 建隔离临时 worktree 提交并推送，
        绝不碰主人正在开发的主工作树；Mac 离线时条目留在队列，由定时任务自动补推。
+  6. 有公开仓 CI 的版本在临时提交后重跑契约检查，失败标记 blocked_ci，等待人工处理。
 """
 from __future__ import annotations
 
@@ -25,15 +26,13 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import runpy
 import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
 
-ALLOWED_PUBLIC_RE = re.compile(
-    r"^(?:instructions\.md|[A-Za-z0-9_][A-Za-z0-9_.-]*\.py|tests/(?:__init__|test_[A-Za-z0-9_]+)\.py)\Z"
-)
 FORBIDDEN_NAMES = frozenset({
     "persona.md", "xiaor.yaml", ".env", ".release_meta.json",
 })
@@ -58,6 +57,27 @@ def _default_home() -> Path:
     if Path("/data/agents/router/evolve").is_dir():
         return Path("/data/agents")
     return Path("~/.xiaor").expanduser().resolve()
+
+
+def _parse_args(argv=None):
+    p = argparse.ArgumentParser(description="将小r 自主迭代晋升版本脱敏自动同步至公开 GitHub 仓库")
+    p.add_argument("--home", default="", help="XIAOR_HOME 路径")
+    p.add_argument("--dry-run", action="store_true", help="仅验证脱敏与本地模拟提交，不执行 push")
+    p.add_argument("--quiet", action="store_true", help="无待同步任务时静默退出")
+    args = p.parse_args(argv)
+    args.home = Path(args.home).expanduser().resolve() if args.home else _default_home()
+    return args
+
+
+# Load the publisher's trusted checks, never code from a release or the push worktree.
+_CLI = _parse_args() if __name__ == "__main__" else None
+_CI_MODULE = Path(__file__).resolve().parents[1] / "evolve/public_ci.py"
+if not _CI_MODULE.is_file():
+    _CI_MODULE = (_CLI.home if _CLI else _default_home()) / "router/protected/public_ci.py"
+_ci = runpy.run_path(str(_CI_MODULE))
+ALLOWED_PUBLIC_RE = _ci["PUBLIC_SYNC_FILE_RE"]
+PUBLIC_REPO_CLUSTER_TESTS = _ci["PUBLIC_REPO_CLUSTER_TESTS"]
+_run_pre_push_ci = _ci["run_pre_push_ci"]
 
 
 def _atomic_json(path: Path, data: dict) -> None:
@@ -178,7 +198,7 @@ def collect_bundle(home: Path, item: dict) -> tuple[dict[str, str], list[str], s
     return files_map, deleted_files, report_rel, commit_msg
 
 
-def _apply_and_push_local_repo(repo_dir: Path, payload: dict) -> dict:
+def _apply_and_push_local_repo(repo_dir: Path, payload: dict, *, home: Path | None = None) -> dict:
     """Apply files in an isolated temporary git worktree off origin/main and push."""
     branch = str(payload.get("branch") or "main")
     remote = str(payload.get("remote") or "origin")
@@ -253,8 +273,12 @@ def _apply_and_push_local_repo(repo_dir: Path, payload: dict) -> dict:
             }
             git("commit", "-m", commit_msg, cwd=wt, env=env)
             new_sha = git("rev-parse", "HEAD", cwd=wt).stdout.strip()
+            if (wt / ".github/workflows/ci.yml").is_file() and os.environ.get("XIAOR_GITHUB_SYNC_SKIP_CI") != "1":
+                gate = _run_pre_push_ci(wt, home or _default_home())
+                if not gate["ok"]:
+                    return gate
             if not dry_run:
-                git("push", remote, f"HEAD:refs/heads/{branch}", cwd=wt)
+                git("push", remote, f"{new_sha}:refs/heads/{branch}", cwd=wt)
                 # Fast-forward main worktree only if clean and currently on target branch.
                 cur_branch = git("rev-parse", "--abbrev-ref", "HEAD", check=False).stdout.strip()
                 dirty = git("status", "--porcelain", check=False).stdout.strip()
@@ -265,7 +289,8 @@ def _apply_and_push_local_repo(repo_dir: Path, payload: dict) -> dict:
             git("worktree", "remove", "--force", str(wt), check=False)
 
 
-REMOTE_APPLY_SCRIPT = r"""
+# Send exactly the same checks over SSH, even if the Mac checkout predates this gate.
+REMOTE_APPLY_SCRIPT = _CI_MODULE.read_text(encoding="utf-8") + r"""
 import base64, json, os, subprocess, sys, tempfile
 from pathlib import Path
 
@@ -312,8 +337,13 @@ with tempfile.TemporaryDirectory(prefix="xiaor-public-sync-") as tmp:
                "GIT_COMMITTER_NAME": bot_name, "GIT_COMMITTER_EMAIL": bot_email}
         git("commit", "-m", commit_msg, cwd=wt, env=env)
         new_sha = git("rev-parse", "HEAD", cwd=wt).stdout.strip()
+        if (wt / ".github/workflows/ci.yml").is_file() and os.environ.get("XIAOR_GITHUB_SYNC_SKIP_CI") != "1":
+            gate = run_pre_push_ci(wt)
+            if not gate["ok"]:
+                print(json.dumps(gate))
+                sys.exit(0)
         if not dry_run:
-            git("push", remote, f"HEAD:refs/heads/{branch}", cwd=wt)
+            git("push", remote, f"{new_sha}:refs/heads/{branch}", cwd=wt)
             cur_branch = git("rev-parse", "--abbrev-ref", "HEAD", check=False).stdout.strip()
             dirty = git("status", "--porcelain", check=False).stdout.strip()
             if cur_branch == branch and not dirty:
@@ -341,7 +371,8 @@ def _push_via_mac(mac_host: str, mac_repo: str, payload: dict) -> dict:
         input=wire,
         capture_output=True,
         text=True,
-        timeout=180,
+        # Allow the remote unittest (300s), pytest (420s), setup and Git operations to finish.
+        timeout=1500,
     )
     if proc.returncode != 0:
         return {"ok": False, "deferred": False, "reason": (proc.stderr or proc.stdout).strip()[:300]}
@@ -404,7 +435,7 @@ def sync_queue(home: Path, *, dry_run: bool = False) -> dict:
             }
             if local_git:
                 try:
-                    res = _apply_and_push_local_repo(Path(local_git).expanduser().resolve(), payload)
+                    res = _apply_and_push_local_repo(Path(local_git).expanduser().resolve(), payload, home=home)
                 except Exception as exc:
                     res = {"ok": False, "reason": str(exc)[:300]}
             else:
@@ -425,6 +456,13 @@ def sync_queue(home: Path, *, dry_run: bool = False) -> dict:
                     "commit": res.get("commit", ""),
                     "report": report_rel,
                 })
+            elif res.get("blocked_ci"):
+                reason = res.get("reason", "")
+                item.update(status="blocked_ci", error=reason,
+                            updated_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+                if not dry_run:
+                    _atomic_json(qpath, item)
+                results.append({"sha": item.get("sha"), "status": "blocked_ci", "reason": reason})
             elif res.get("deferred"):
                 results.append({"sha": item.get("sha"), "status": "deferred", "reason": res.get("reason", "")})
                 break
@@ -442,13 +480,8 @@ def sync_queue(home: Path, *, dry_run: bool = False) -> dict:
 
 
 def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(description="将小r 自主迭代晋升版本脱敏自动同步至公开 GitHub 仓库")
-    p.add_argument("--home", default="", help="XIAOR_HOME 路径")
-    p.add_argument("--dry-run", action="store_true", help="仅验证脱敏与本地模拟提交，不执行 push")
-    p.add_argument("--quiet", action="store_true", help="无待同步任务时静默退出")
-    args = p.parse_args(argv)
-    home = Path(args.home).expanduser().resolve() if args.home else _default_home()
-    out = sync_queue(home, dry_run=args.dry_run)
+    args = _CLI if _CLI is not None and argv is None else _parse_args(argv)
+    out = sync_queue(args.home, dry_run=args.dry_run)
     if not (args.quiet and not out["processed"]):
         print(json.dumps(out, ensure_ascii=False))
     return 0
