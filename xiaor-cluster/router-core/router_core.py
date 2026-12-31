@@ -1308,6 +1308,9 @@ def ask(c, sid, text, origin, *, review=None, long=False, model_override=None):
                    "明确决定用 phone_decisions，不再重复 assign。同一句还有问题就继续答。"
                    "只有授权对象或范围确实分不清时才问，并说明差在哪。")
     if origin == "wechat":
+        from patrol import CHANNEL_REPORT_RULE
+
+        sysmsg += "\n" + CHANNEL_REPORT_RULE
         sysmsg += ("凡是涉及现状查询（云卡空没空、队列排了啥、硬盘满没满、工位算没算、谁在干活、服务挂没挂、模型健康度），说话前必须先调 live_state 看此刻六维实时实况，不要拿几小时前的 SUMMARY 老黄历去猜或催用户。"
                    f"按人设的语气说话，称呼用户为“{alwayson.owner_callname(PERSONA)}”。不要满嘴系统内部黑话（不许说复核池/落盘/消单/门禁/按口径结案/走手续），不要逼用户照抄固定口令，用户随便回行/算了/停吧都能接住办好。"
                    "涉及 ml-train 实验必须自然带上 Idea 编号和一句话大白话（如 Idea 28a 止血三件套那版）。问用户做决定前，先直白讲清选每种做法实际会发生什么（跑什么、停什么、花不花钱）。"
@@ -1396,6 +1399,10 @@ def ask(c, sid, text, origin, *, review=None, long=False, model_override=None):
         # Self-tasks may inspect reports, but must write their own task-specific summary.
         if not background:
             reply = guard_report_reply(reply, reports, question)
+            if reports or origin == "wechat":
+                from patrol import plain_channel_report
+
+                reply = plain_channel_report(reply, (report for _, report in reports))
         if patrol_history:
             import patrol
             reply = patrol.guard_status_reply(reply, patrol_history, question)

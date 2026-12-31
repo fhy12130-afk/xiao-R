@@ -51,6 +51,17 @@ class BriefingTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         return json.loads(out.getvalue())
 
+    def assert_delivery_budget(self, result):
+        text = result["wechat_text"]
+        self.assertEqual(result["wechat_bytes"], len(text.encode()))
+        with patch.object(alwayson, "wechat_batch_lock"), \
+                patch.object(alwayson, "queue_or_push", return_value="sent") as push:
+            limit = self.cfg["patrol"]["max_wechat_bytes"]
+            self.assertEqual(patrol._queue_patrol_parts(None, text, limit=limit), "sent")
+        parts = [call.args[1] for call in push.call_args_list]
+        self.assertTrue(all(0 < len(part.encode()) <= limit for part in parts))
+        self.assertEqual("".join(parts), text)
+
     def test_missing_checks_mark_health_unknown_in_preview_and_prompt(self):
         self.snap.pop("checks")
         for extra in ({}, {"checks": None}, {"checks": {}}, {"checks": ["invalid"]}):
@@ -59,7 +70,7 @@ class BriefingTests(unittest.TestCase):
                 with self.subTest(extra=extra, no_llm=True):
                     result = self.preview(no_llm=True)
                     model.assert_not_called()
-                    self.assertLessEqual(result["wechat_bytes"], 96)
+                    self.assert_delivery_budget(result)
                     for field in ("headline", "wechat_text", "summary_md_preview"):
                         self.assertIn("未获取巡检数据", result[field])
                         self.assertNotIn("整体平稳", result[field])
@@ -80,7 +91,7 @@ class BriefingTests(unittest.TestCase):
         self.assertFalse(result["used_llm"])
         self.assertIn("未获取巡检数据", result["wechat_text"])
         self.assertIn("昨晚的变化", result["wechat_text"])
-        self.assertLessEqual(result["wechat_bytes"], 96)
+        self.assert_delivery_budget(result)
         self.assertIn(diff, result["summary_md_preview"])
 
     def test_missing_high_issues_with_no_decisions_is_incomplete(self):
@@ -100,9 +111,59 @@ class BriefingTests(unittest.TestCase):
                 result = self.preview(no_llm=no_llm)
                 self.assertEqual(result["used_llm"], not no_llm)
                 self.assertEqual(result["wechat_text"].count(alert), 1)
-                self.assertLessEqual(result["wechat_bytes"], 96)
+                self.assert_delivery_budget(result)
                 if not no_llm:
                     self.assertIn(alert, model.call_args.args[3])
+                    self.assertTrue(result["wechat_text"].endswith("简报" + "好" * 80))
+
+    def test_briefing_keeps_alerts_diagnostics_and_full_rewritten_draft(self):
+        alerts = ["#32 当日已连续 2 轮采样异常", "#33 当日已连续 3 轮采样异常"]
+        self.snap["checks"].update(sampling_alerts=alerts, failure_details={"接口": "连接失败"},
+                                    high_issues=["今天巡检发现只有东区分组下的 #65 小号 0/2 满 45s 无首字超时"])
+        tail = "复核🌱" * 30 + "最后一行。"
+        self.result["wechat_text"] = "五个同名账号中，#65 掉样了。" + tail
+        with patch.object(patrol, "_call_agy", return_value=self.result):
+            result = self.preview()
+        text = result["wechat_text"]
+        self.assertTrue(text.startswith("东区分组下的 #65 小号"), text)
+        for alert in alerts:
+            self.assertEqual(text.count(alert), 1)
+        self.assertIn("接口：连接失败", text)
+        self.assertIn("2次采样均在45秒内没收到回复的第一个字，已超时", text)
+        self.assertNotIn("掉样", text)
+        self.assertTrue(text.endswith(tail))
+        self.assert_delivery_budget(result)
+
+    def test_runaway_briefing_draft_uses_local_report_with_morning_changes(self):
+        self.snap["slot"] = "11:50"
+        self.result["wechat_text"] = "🌱" * 451
+        with patch.object(patrol.evolve_client, "format_morning_diff", return_value="昨晚修好了同步。"), \
+                patch("memory_dream.morning_summary", return_value=""), \
+                patch.object(patrol, "_call_agy", return_value=self.result):
+            result = self.preview()
+        self.assertFalse(result["used_llm"])
+        self.assertIn("午间简报", result["wechat_text"])
+        self.assertNotIn("🌱", result["wechat_text"])
+        self.assertTrue(result["wechat_text"].endswith("昨晚修好了同步。"))
+        self.assert_delivery_budget(result)
+
+    def test_oversize_enriched_briefing_is_not_sent_or_marked_complete(self):
+        self.cfg["channels"] = {"wechat_enabled": True}
+        self.cfg["patrol"]["update_summary_md"] = False
+        self.snap["checks"]["failure_details"] = {"接口": "大" * 2000}
+        with patch.object(patrol, "_collect_briefing_snapshot", return_value=self.snap), \
+                patch.object(patrol, "_call_agy", return_value=self.result), \
+                patch.object(alwayson, "queue_or_push") as push, \
+                patch.object(alwayson, "_enqueue_pending_message") as enqueue, \
+                patch("session_history.record_proactive_turn") as record, \
+                redirect_stdout(io.StringIO()) as out:
+            rc = patrol.run_briefing(self.cfg, slot=self.snap["slot"], as_json=True)
+        self.assertEqual(rc, 1)
+        self.assertEqual(json.loads(out.getvalue())["push"], "error:oversize")
+        self.assertFalse(patrol._load_state(self.cfg)["briefings_sent"])
+        push.assert_not_called()
+        enqueue.assert_not_called()
+        record.assert_not_called()
 
     def test_partial_checks_do_not_imply_healthy_or_hide_valid_alerts(self):
         self.snap["checks"] = {"high_issues": [], "sampling_alerts": [None]}
@@ -156,7 +217,8 @@ class BriefingTests(unittest.TestCase):
                 self.assertIn(rule, prompt)
         self.assertTrue(result["used_llm"])
         self.assertTrue(result["wechat_text"].startswith("简报"))
-        self.assertLessEqual(len(result["wechat_text"].encode()), 96)
+        self.assertEqual(result["wechat_text"], "简报" + "好" * 80)
+        self.assert_delivery_budget(result)
         self.assertIn(self.result["summary_md"], result["summary_md_preview"])
 
     def test_explicit_tier_and_other_patrol_calls_keep_their_routing(self):
@@ -212,7 +274,7 @@ class BriefingTests(unittest.TestCase):
         self.assertIn("昨夜修复", prompt)
         self.assertNotIn("完整清单末尾", prompt)
         self.assertIn(diff + "\n记忆已整理", result["summary_md_preview"])
-        self.assertLessEqual(result["wechat_bytes"], 96)
+        self.assert_delivery_budget(result)
 
     def test_no_llm_and_failed_model_use_the_same_full_snapshot(self):
         self.snap["live_md"] = "行" * 1300 + "快照末尾"

@@ -201,6 +201,15 @@ class ReportReadbackTests(InboxFixture):
         answered = "GPU 为 85%。"
         self.assertEqual(router_core.guard_report_reply(answered, reports, "gpu 多少？"), answered)
 
+    def test_router_explains_worker_measurements_before_saving_reply(self):
+        report = "#91 是南区分组下的主号。#91 0/2 满 37s 无首字超时。"
+        with patch.object(router_core, "_referenced_reports", return_value=[("shop-ops", report)]):
+            reply = self.ask_gemini("巡检怎么了？", plan("#91 掉样了。其余都正常。"))
+        self.assertTrue(reply.startswith("南区分组下的 #91 主号"), reply)
+        self.assertIn("2次采样均在37秒内没收到回复的第一个字，已超时", reply)
+        self.assertNotIn("掉样", reply)
+        self.assertTrue(reply.endswith("其余都正常。"))
+
     def test_claude_guard_preserves_completed_work_and_removes_split_deferrals(self):
         event = self.event("job:probe", "paper 任务 probe 结束。\n测完了")
         self.path.write_text(json.dumps({"type": "result", "result": DETAIL}))
@@ -408,6 +417,9 @@ class ReportReadbackTests(InboxFixture):
         self.assertIn("17.2 GB", text)
         self.assertNotIn("截断", text)
         self.assertLessEqual(len(text.encode()), 1800)
+        self.assertIn("paper", text)
+        self.assertTrue(text.endswith("前" * 590))
+        self.assertEqual(self.c.execute("select message from inbox_batch").fetchone()[0], text)
 
     def test_symlink_root_accepts_both_prefixes_but_rejects_linked_children_and_traversal(self):
         data = self.root / "data"

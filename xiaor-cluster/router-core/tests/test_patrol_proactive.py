@@ -5,6 +5,7 @@ import os
 import sqlite3
 import tempfile
 import unittest
+import urllib.error
 from contextlib import closing, redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,6 +20,147 @@ import session_history
 
 
 class PatrolDeliveryTests(unittest.TestCase):
+    def test_unconfirmed_part_stops_delivery_without_orphaned_fragments(self):
+        for status in ("unknown", "failed", "silent"):
+            for sent in (0, 1):
+                with self.subTest(status=status, sent=sent), \
+                        patch.object(alwayson, "wechat_batch_lock"), \
+                        patch.object(alwayson, "queue_or_push", side_effect=["sent"] * sent + [status]) as push, \
+                        patch.object(alwayson, "_enqueue_pending_message") as enqueue:
+                    result = patrol._queue_patrol_parts(None, "AAAABBBBCCCC", limit=4)
+                    self.assertEqual(result, status)
+                    self.assertEqual([call.args[1] for call in push.call_args_list], ["AAAA", "BBBB"][:sent + 1])
+                    enqueue.assert_not_called()
+
+    def test_unhandled_delivery_errors_never_authorize_a_retry_or_tail(self):
+        for failure in (urllib.error.HTTPError("offline", 400, "rejected", {}, None),
+                        alwayson.WeChatDeliveryError("unknown"), ValueError("invalid"), TimeoutError()):
+            with self.subTest(failure=failure), patch.object(alwayson, "wechat_batch_lock"), \
+                    patch.object(alwayson, "queue_or_push", side_effect=["sent", failure]) as push, \
+                    patch.object(alwayson, "_enqueue_pending_message") as enqueue:
+                with self.assertRaises(type(failure)):
+                    patrol._queue_patrol_parts(None, "AAAABBBBCCCC", limit=4)
+                self.assertEqual(push.call_count, 2)
+                enqueue.assert_not_called()
+
+    def test_only_a_nonempty_sent_part_changes_deferral_to_partial(self):
+        for status in ("queued", "deferred_retry", "deferred_window", "partial_queued"):
+            for prefix in ("    ", "AAAA"):
+                sent = bool(prefix.strip())
+                outcomes = ["sent", status] if sent else [status]
+                with self.subTest(status=status, prefix=prefix), patch.object(alwayson, "wechat_batch_lock"), \
+                        patch.object(alwayson, "queue_or_push", side_effect=outcomes) as push, \
+                        patch.object(alwayson, "_enqueue_pending_message") as enqueue:
+                    result = patrol._queue_patrol_parts(None, prefix + "BBBBCCCCDDDD", limit=4)
+                    self.assertEqual(result, "partial_queued" if sent else status)
+                    self.assertEqual(push.call_args.args[1], "BBBB")
+                    self.assertEqual([call.args[1] for call in enqueue.call_args_list], ["CCCC", "DDDD"])
+
+    def test_timeout_whitespace_is_consumed_only_with_its_marker(self):
+        spaces = " " * 4000
+        for raw in ("1次" + spaces + "x", "0/2 次 采样 均 在 45 秒" + spaces + "x"):
+            self.assertEqual(patrol.plain_channel_report(raw), raw)
+        raw = "0/2 次" + spaces + "采样 均 满 45 秒 后 无首字 超时"
+        self.assertEqual(patrol.plain_channel_report(raw), "2次采样均在45秒内没收到回复的第一个字，已超时")
+
+    def test_chinese_group_labels_exclude_same_clause_prose(self):
+        draft = "五个同名账号中，#65 超时。"
+        for prefix, group in (("今天巡检发现只有", "东区分组"), ("确认是", "北区分组"),
+                              ("刚才核对了", "华南特价号"), ("", "华北正价号")):
+            with self.subTest(prefix=prefix):
+                source = prefix + group + "下的 #65 小号超时"
+                expected = group + "下的 #65 小号：\n" + draft
+                self.assertEqual(patrol.plain_channel_report(draft, [source]), expected)
+                self.assertEqual(patrol.plain_channel_report(expected, [source]), expected)
+
+    def test_list_and_log_prefixes_are_never_part_of_account_groups(self):
+        draft = "查了五个同名账号，#65 掉样了。"
+        for label in ("东区分组下的 #65 小号", "kiro 正价号 #22 下的 #65 小号",
+                      "kiro 正价分组下的 #65 小号"):
+            for prefix in ("1. ", "14:28 ", "12/25 ", "- ", "1个", "5 个 ", "5 个"):
+                with self.subTest(label=label, prefix=prefix):
+                    issue = label + " 0/2 满 45s 无首字超时。"
+                    source = prefix + issue
+                    report = patrol.plain_channel_report(draft, [source])
+                    self.assertTrue(report.startswith(label + "：\n"), report)
+                    self.assertIn("2次采样均在45秒内", report)
+                    self.assertNotIn("掉样", report)
+                    # The numbered fallback and the unnumbered finding must agree.
+                    body = "巡检发现异常。\n" + prefix + patrol._readable_issue(issue)
+                    expected = label + "：\n" + body
+                    self.assertEqual(patrol.plain_channel_report(body), expected)
+                    self.assertEqual(patrol.plain_channel_report(body, [issue]), expected)
+                    self.assertEqual(patrol.plain_channel_report(expected, [source]), expected)
+
+    def test_report_budget_is_atomic_for_bytes_and_number_of_parts(self):
+        exact = "🌱" * (patrol._PATROL_REPORT_BYTES // 4)
+        with patch.object(alwayson, "wechat_batch_lock"), \
+                patch.object(alwayson, "queue_or_push", return_value="queued") as push, \
+                patch.object(alwayson, "_enqueue_pending_message") as enqueue, \
+                patch.object(session_history, "record_proactive_turn") as record, \
+                patch.object(router_core, "db") as db:
+            for text, limit in ((exact + "a", 1500), ("abcd" * (patrol._PATROL_MAX_PARTS + 1), 4)):
+                with self.subTest(limit=limit):
+                    cfg = {"patrol": {"max_wechat_bytes": limit}}
+                    self.assertEqual(patrol._push_via_alwayson(cfg, text), "error:oversize")
+                    self.assertEqual(patrol._queue_patrol_parts(None, text, limit=limit), "error:oversize")
+            push.assert_not_called()
+            enqueue.assert_not_called()
+            record.assert_not_called()
+            self.assertEqual(patrol._push_via_alwayson({}, exact), "queued")
+            parts = [push.call_args.args[1], *(call.args[1] for call in enqueue.call_args_list)]
+            self.assertEqual("".join(parts), exact)
+            self.assertEqual(len(parts), 4)
+            record.assert_called_once_with(db.return_value, exact, delivered=False)
+
+    def test_default_wire_limit_matches_briefing_budget(self):
+        text = "甲" * 500
+        with patch.object(router_core, "db"), patch.object(session_history, "record_proactive_turn"), \
+                patch.object(alwayson, "queue_or_push", return_value="sent") as send:
+            self.assertEqual(patrol._push_via_alwayson({}, text), "sent")
+            self.assertEqual([call.args[1] for call in send.call_args_list], [text])
+
+    def test_diagnostics_and_full_draft_fit_bounded_pushes_without_clipping(self):
+        checks = {"error_details": {f"T{i}": f"{i} 秒超时" for i in range(90)}}
+        draft = "#65 2次采样均在45秒内无响应超时。" + "复核🌱" * 60 + "最后的决定。"
+        text = patrol.plain_channel_report(patrol._with_error_details(draft, checks),
+                                           ["#65 是北区分组下的小号"])
+        self.assertTrue(text.startswith("北区分组下的 #65 小号"))
+        self.assertIn("T89：89 秒超时", text)
+        self.assertTrue(text.endswith("复核🌱" * 60 + "最后的决定。"))
+        with tempfile.TemporaryDirectory() as folder, patch.object(router_core, "STATE", Path(folder)), \
+                patch.dict(os.environ, XIAOR_STATE_DIR=folder), \
+                patch.object(alwayson, "queue_or_push", return_value="sent") as push:
+            for configured, limit in ((1500, 1500), (96, 96)):
+                with self.subTest(configured=configured):
+                    push.reset_mock()
+                    cfg = {"patrol": {"max_wechat_bytes": configured}}
+                    self.assertEqual(patrol._push_via_alwayson(cfg, text, urgent=True), "sent")
+                    parts = [call.args[1] for call in push.call_args_list]
+                    self.assertTrue(all(call.kwargs["urgent"] for call in push.call_args_list))
+                    self.assertTrue(all(0 < len(part.encode()) <= limit for part in parts))
+                    self.assertEqual("".join(parts), text)
+
+    def test_patrol_deferral_resumes_after_acknowledged_part_and_records_one_turn(self):
+        text = "甲" * 20 + "乙" * 20 + "丙" * 20 + "🌱结尾。"
+        cfg = {"patrol": {"max_wechat_bytes": 60}}
+        with tempfile.TemporaryDirectory() as folder, patch.object(router_core, "STATE", Path(folder)), \
+                patch.dict(os.environ, XIAOR_STATE_DIR=folder), \
+                patch.object(alwayson, "_wechat_window_blocked", return_value=False), \
+                patch.object(alwayson, "_clear_wechat_window_block"), \
+                patch.object(alwayson, "_wechat_context_token_info", return_value=(1, 0)), \
+                patch.object(alwayson, "_quiet_now", return_value=False), \
+                patch.object(alwayson, "_push_wechat", side_effect=[None, OSError("offline")]) as send:
+            self.assertEqual(patrol._push_via_alwayson(cfg, text), "partial_queued")
+            self.assertEqual([call.args[0] for call in send.call_args_list], ["甲" * 20, "乙" * 20])
+            with closing(router_core.db()) as db:
+                pending = db.execute("select text from pending_messages where status='pending' order by id").fetchall()
+                self.assertEqual([row[0] for row in pending], ["乙" * 20, "丙" * 20, "🌱结尾。"])
+                send.side_effect = None
+                alwayson.flush_pending(db)
+                self.assertEqual("".join(call.args[0] for call in send.call_args_list[2:]), text[20:])
+                self.assertEqual([row[1] for row in alwayson.fetch_turns(db, "wechat-owner")], [text])
+
     def test_only_first_accepted_pushes_are_added_to_owner_turns(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "router.sqlite"
@@ -105,6 +247,7 @@ class ProactivePatrolTests(unittest.TestCase):
             "consecutive_failures": [], "claude_cost_usd": 0.0, "gemini_runs": 0, "markdown": "无用量",
         })
         self.disks = self.replace("_check_disks", [])
+        self.deliver_patrol = patrol._push_via_alwayson
         self.push = self.replace("_push_via_alwayson", "sent")
         self.model = self.replace("_call_agy", None)
         self.remediate = self.replace("_call_agy_remediate", None)
@@ -135,6 +278,147 @@ class ProactivePatrolTests(unittest.TestCase):
 
     def rows(self):
         return [json.loads(line) for line in self.failures.read_text(encoding="utf-8").splitlines()]
+
+    def test_patrol_rewrites_worker_summary_before_push(self):
+        issue = ("站内 5 个同名账号。分组「kiro 正价号」(#22, anthropic) / "
+                 "账号「猪头肉」(#65) 小号：连续2次采样45秒无首字超时。")
+        self.model.return_value = dict(notify=True, wechat_text="巡检有 1 个掉样了。订单已核对。", board_line="巡检")
+        with patch.object(patrol, "_check_public_sync_queue", return_value=[issue]):
+            self.assertEqual(self.report()["push"], "sent")
+        self.assertIn("线上分组", self.model.call_args.args[3])
+        text = self.push.call_args.args[1]
+        self.assertTrue(text.startswith("kiro 正价号 #22 下的 #65 小号「猪头肉」"), text)
+        self.assertIn("2次采样均在45秒内没收到回复的第一个字，已超时", text)
+        self.assertNotIn("掉样", text)
+        self.assertTrue(text.endswith("订单已核对。"))
+
+    def test_runaway_patrol_and_recovery_drafts_use_complete_local_findings(self):
+        draft = "甲" * 600
+        self.assertEqual(patrol._patrol_draft(draft), draft)
+        self.assertEqual(patrol._patrol_draft(draft + "a"), "")
+        self.model.return_value = dict(notify=True, wechat_text=draft + "a", board_line="巡检")
+        recovery = dict(attempted=True, resolved=True, ok=True, remaining_remediable=[],
+                        notify_owner=True, wechat_text="🌱" * 451, root_cause="磁盘已满",
+                        actions_taken=["清理旧日志"], post_checks=dict(
+                            service_alerts=[], high_issues=[], decision_issues=[], info_notes=[], wechat_fail=None))
+        issue = "东区分组下的 #65 小号掉样了，0/2 满 45s 无首字超时。"
+        with patch.object(patrol, "_check_public_sync_queue", return_value=[issue]), \
+                patch.object(patrol, "_run_auto_remediation", side_effect=[None, recovery]):
+            self.assertEqual(self.report(force=True)["push"], "sent")
+            alert = self.push.call_args.args[1]
+            self.assertTrue(alert.startswith("东区分组下的 #65 小号：\n"), alert)
+            self.assertIn("2次采样均在45秒内", alert)
+            self.assertNotRegex(alert, "甲|掉样")
+            self.assertEqual(self.report(force=True)["push"], "sent")
+            notice = self.push.call_args.args[1]
+            self.assertIn("磁盘已满", notice)
+            self.assertIn("清理旧日志", notice)
+            self.assertNotIn("🌱", notice)
+
+    def test_oversized_diagnostics_leave_alert_eligible_for_retry(self):
+        self.push.side_effect = self.deliver_patrol
+        self.model.return_value = dict(notify=True, wechat_text="请检查接口。", board_line="巡检")
+
+        def add_details(cfg, checks):
+            checks["error_details"] = {"接口": "大" * 2000}
+
+        with patch.object(patrol, "_check_public_sync_queue", return_value=["接口故障"]), \
+                patch.object(patrol, "_read_alert_details", side_effect=add_details) as details, \
+                patch.object(alwayson, "queue_or_push") as send, \
+                patch.object(session_history, "record_proactive_turn") as record:
+            self.assertEqual(self.report()["push"], "error:oversize")
+            send.assert_not_called()
+            record.assert_not_called()
+            details.side_effect = None
+            self.push.side_effect = None
+            self.assertEqual(self.report()["push"], "sent")
+
+    def test_patrol_and_recovery_budget_includes_added_diagnostics(self):
+        self.cfg["patrol"]["max_wechat_bytes"] = 96
+        self.push.side_effect = self.deliver_patrol
+        draft = "#65 2次采样均在45秒内无响应超时。保留最后一行。"
+        self.model.return_value = dict(notify=True, wechat_text=draft, board_line="巡检")
+        recovery = dict(attempted=True, resolved=True, ok=True, remaining_remediable=[],
+                        notify_owner=True, wechat_text=draft,
+                        post_checks=dict(service_alerts=[], high_issues=[], decision_issues=[],
+                                         info_notes=[], wechat_fail=None))
+
+        def add_details(cfg, checks):
+            checks["error_details"] = {f"T{i}": f"{i} 秒超时" for i in range(16)}
+
+        with patch.object(router_core, "STATE", self.state), \
+                patch.object(patrol, "_check_public_sync_queue", return_value=["接口异常"]), \
+                patch.object(patrol, "_read_alert_details", side_effect=add_details), \
+                patch.object(patrol, "_run_auto_remediation", side_effect=[None, recovery]), \
+                patch.object(alwayson, "queue_or_push", return_value="sent") as send:
+            for expected in ("decision", "auto_remediated"):
+                send.reset_mock()
+                result = self.report(force=True)
+                self.assertEqual(result["tier"], expected)
+                self.assertEqual(result["push"], "sent")
+                parts = [call.args[1] for call in send.call_args_list]
+                self.assertTrue(all(len(part.encode()) <= 96 for part in parts))
+                text = "".join(parts)
+                self.assertIn("T15：15 秒超时", text)
+                self.assertIn("2次采样均在45秒内没收到回复的第一个字，已超时", text)
+                self.assertTrue(text.endswith("保留最后一行。"))
+
+    def test_offline_issue_leads_with_account_and_explains_measured_timeout(self):
+        raw = ('查了五个同名账号。#81 属于北区分组下的备用号，"scheduling_enabled": true。'
+               '#81 掉样了，0/3 满 18s 无首字超时。另一个账号未变。')
+        text = patrol._readable_issue(raw)
+        self.assertTrue(text.startswith("北区分组下的 #81 备用号"), text)
+        self.assertIn("查了五个同名账号", text)
+        self.assertIn("已开启调度", text)
+        self.assertIn("3次采样均在18秒内没收到回复的第一个字，已超时", text)
+        self.assertTrue(text.endswith("另一个账号未变。"))
+        self.assertNotRegex(text, "掉样|scheduling_enabled|true|45秒")
+        self.assertEqual(patrol.plain_channel_report(text), text)
+
+    def test_missing_or_conflicting_evidence_does_not_invent_a_group_or_timeout(self):
+        self.assertEqual(patrol._readable_issue("巡检有 1 个掉样了"), "巡检有 1 个没拿到完整的采样结果")
+        sources = ["#65 是甲分组下的小号", "#65 是乙分组下的主号", "#650 0/2 满 45s 无首字超时"]
+        self.assertEqual(patrol.plain_channel_report("#65 掉样了", sources), "#65 没拿到完整的采样结果")
+
+    def test_natural_timeout_keeps_preposition_and_sample_count_once(self):
+        expected = "在45秒内没收到回复的第一个字，已超时"
+        self.assertEqual(patrol.plain_channel_report("#65 在45秒内无首字超时"), "#65 " + expected)
+        for symptom in ("无响应", "没收到首字", "无首字节"):
+            with self.subTest(symptom=symptom):
+                raw = "#65 2次采样均在45秒内" + symptom + "超时"
+                self.assertEqual(patrol.plain_channel_report(raw), "#65 2次采样均" + expected)
+                text = patrol.plain_channel_report("#65 掉样了", [raw])
+                self.assertEqual(text, "#65 没拿到完整的采样结果（2次采样均" + expected + "）")
+                self.assertEqual(patrol.plain_channel_report(text, [raw]), text)
+
+    def test_readback_only_relabels_the_quote_being_rewritten(self):
+        draft = "原文「订单正常」和原文「渠道「北区」在45秒内无响应超时」，原文「没问题」但 #65 掉样了"
+        text = patrol.plain_channel_report(draft)
+        self.assertIn("原文「订单正常」和摘要「渠道「北区」在45秒内没收到回复的第一个字，已超时」", text)
+        self.assertIn("原文「没问题」但 #65 没拿到完整的采样结果", text)
+        self.assertEqual(patrol.plain_channel_report("原文「12秒没收到首字超时」"),
+                         "摘要「在12秒内没收到回复的第一个字，已超时」")
+
+    def test_group_name_excludes_the_investigation_and_greeting(self):
+        source = "老板，刚才查了kiro正价号 #22 下的 #65 小号恢复了"
+        self.assertEqual(patrol.plain_channel_report(source), source)
+        self.assertEqual(patrol.plain_channel_report("核对了五个账号。#65 已恢复。", [source]),
+                         "kiro正价号 #22 下的 #65 小号：\n核对了五个账号。#65 已恢复。")
+        for greeting in ("老板，", "老大, ", ""):
+            draft = greeting + "kiro 正价号 #22 下的 #65 小号恢复了。"
+            self.assertEqual(patrol.plain_channel_report(draft), draft)
+
+    def test_inline_group_number_does_not_take_the_subaccount_measurement(self):
+        sources = ["站内 5 个同名账号。猪头肉 #65 是 kiro 正价号 #22 下的小号，连续2次采样45秒无首字超时。"]
+        for draft in ("巡检有 1 个掉样了。", "查了五个账号，#65 掉样了，schedulable=false。"):
+            with self.subTest(draft=draft):
+                text = patrol.plain_channel_report(draft, sources)
+                self.assertTrue(text.startswith("kiro 正价号 #22 下的 #65 小号"), text)
+                self.assertIn("2次采样均在45秒内没收到回复的第一个字，已超时", text)
+                self.assertNotRegex(text, "掉样|schedulable|false")
+        parent = patrol.plain_channel_report("#22 掉样了。", sources)
+        self.assertNotIn("45秒", parent)
+        self.assertNotIn("#65", parent)
 
     def test_sampling_decision_follows_each_new_round_even_within_push_cooldown(self):
         self.model.return_value = {"notify": False, "wechat_text": "#32 可能只是偶尔波动，先不用管。",
@@ -730,6 +1014,7 @@ class ProactivePatrolTests(unittest.TestCase):
                 result = self.report(no_llm=True)
             self.assertEqual(result["tier"], "decision")
             pushed_text = self.push.call_args.args[1]
+            self.assertTrue(pushed_text.startswith("kiro 正价号下的 #65 账号「猪头肉0.35」"), pushed_text)
             self.assertIn("渠道「猪头肉0.35」(#65，分组「kiro 正价号」) 当日已连续 2 轮采样异常", pushed_text)
 
             now_ok = datetime(2026, 12, 28, 10, 15, tzinfo=timezone.utc).timestamp()

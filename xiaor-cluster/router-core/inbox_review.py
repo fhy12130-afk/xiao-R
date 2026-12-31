@@ -14,6 +14,7 @@ import memory_index
 import router_memory
 import worker_history
 import xiaor_config as xc
+from patrol import CHANNEL_REPORT_RULE, plain_channel_report
 from router_core import (
     CONF,
     PERSONA,
@@ -30,10 +31,13 @@ from router_core import (
 )
 from session_history import model_request, recent_wechat, record_proactive_turn
 
+INBOX_MESSAGE_BYTES = 1800
+# Allow space for the four local report excerpts, account labels and alerts.
+_REVIEWED_BYTES = 3 * INBOX_MESSAGE_BYTES
 SEND = tool_spec(
     "send_to_owner",
     "给本人发本批汇报，一批最多一条。",
-    {"text": "微信自然语言正文，最多 1800 UTF-8 字节"},
+    {"text": f"微信自然语言正文，最多 {INBOX_MESSAGE_BYTES} UTF-8 字节"},
 )
 SYSTEM = """
 你是被收件箱唤醒的小 r。通读本批 worker 原话，按事项合并进展，考虑后续消息是否已经解决早先的问题。
@@ -326,7 +330,7 @@ def _review_rows(c, sid, evidence=None):
     history, reports = _wechat_context(c, questions)
     question = "\n".join(questions[-3:])
     if evidence is not None:
-        evidence.update(question=question, reports=[], workers=set())
+        evidence.update(question=question, reports=[], workers=set(), observations=[])
     rows = c.execute(
         """select q.rowid,q.version,e.id,e.worker,e.status,e.source,
                   case when q.version>0 and coalesce(original.created_at,e.created_at) < ?
@@ -369,6 +373,8 @@ def _review_rows(c, sid, evidence=None):
             part += f"\n后续 {action}：{note}"
         if source.startswith(("job:", "mail:", "worker:")):
             observation = full if full and record["truncated"] else preview
+            if evidence is not None:
+                evidence["observations"].append(observation)
             if casebook.sampling_results(observation):
                 sampled[event, version] = observation
             part += "\n回执索引 " + json.dumps(record, ensure_ascii=False)
@@ -413,6 +419,7 @@ def _review_input(c, sid, evidence=None):
         "用户问原因或状态、任务中止留下日志或备份、回执带「【摘要已截断】完整记录见 <路径>」时，"
         "有只读工具可查就必须先查清本地明细再答。无工具或无法读取时只汇报已确认的核心数据，"
         "不照搬半截摘要、不编造结论，严禁用「你点头我就补查」「想看完整记录说一声」反问用户。\n"
+        f"{CHANNEL_REPORT_RULE}\n"
         f"最近两小时微信对话与主动汇报\n{history}\n"
         f"各 worker 最新派单与在跑状态\n{_dispatch_context(c, evidence.get('workers', ()))}\n"
         f"{_recent_reports(c)}\n本批事件原文\n\n"
@@ -433,7 +440,7 @@ def review(c, sid):
         print(f"inbox review via gemini: notify={bool(msg)} urgency={urgency} reason={reason[:80]}", flush=True)
     except Exception as exc:  # noqa: BLE001 - the fallback handles all primary reviewer failures
         print(f"inbox review gemini fallback->claude: {type(exc).__name__} {str(exc)[:120]}", flush=True)
-        msg = review_claude(c, sid, (prompt, first))
+        return review_claude(c, sid, (prompt, first, evidence))
     return _checked_message(msg, evidence)
 
 
@@ -502,17 +509,97 @@ def _guard_passthrough(text, kiro_refs, kiro_only):
     return "".join(kept)
 
 
+class _ReviewedMessage(str):
+    """Only locally checked text may use the additional readback budget."""
+
+
+class _MessageTooLong(ValueError):
+    """Reject the draft before delivery so the reviewer can try again."""
+
+
+def _without_inbox_suffix(raw):
+    """Exclude trailing protocol metadata when recovering a long preview."""
+    # Match the bounded search in alwayson._inbox_json_suffix. Earlier braces
+    # can be part of the actual reply, so only remove a complete JSON suffix.
+    start = raw.find("{")
+    for _ in range(3):
+        if start < 0:
+            break
+        try:
+            obj = json.loads(raw[start:].removesuffix("```"))
+        except (ValueError, RecursionError):
+            start = raw.find("{", start + 1)
+            continue
+        if isinstance(obj, dict) and "message" not in obj:
+            # Ordinary JSON can be the user's actual result. Only discard
+            # metadata or a suffix the shared guard itself removes.
+            tail = raw[max(0, start - 32):start]
+            if (obj.keys() & {"notify", "urgency", "reason"}
+                    or alwayson._unwrap_inbox_message(tail + raw[start:]) == tail.strip()):
+                return raw[:start].rstrip()
+        break
+    return raw
+
+
+def _inbox_body(msg, *, readback=False):
+    """Unwrap a notification without converting a clipped preview into a reply."""
+    reviewed = isinstance(msg, _ReviewedMessage)
+    body = alwayson._unwrap_inbox_message(msg)
+    if len(body) > 1 and body.endswith("…"):
+        # Recover only an exact length preview from the validated envelope.
+        # A shorter or sanitized response from the guard remains authoritative.
+        while True:
+            raw = msg.strip() if isinstance(msg, str) else ""
+            if fence := re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", raw, re.I | re.S):
+                raw = fence[1].strip()
+            obj = msg if isinstance(msg, dict) else alwayson._inbox_json_suffix(raw)
+            if not (isinstance(obj, dict) and "message" in obj and obj.keys() & {"notify", "urgency", "reason"}):
+                break
+            msg = obj["message"]
+        prefix = raw[:alwayson.INBOX_MESSAGE_CHARS - 1].encode()[:INBOX_MESSAGE_BYTES - 3]
+        if body == prefix.decode(errors="ignore") + "…":
+            body = _without_inbox_suffix(raw)
+    if len(body) > _REVIEWED_BYTES:
+        raise _MessageTooLong
+    size = len(body.encode())
+    if size > _REVIEWED_BYTES:
+        raise _MessageTooLong
+    if not reviewed and size > INBOX_MESSAGE_BYTES:
+        # A local report can supersede an unsupported deferral. Check the
+        # remaining draft before adding any measurements from that report.
+        if readback:
+            body = worker_history.strip_report_deferrals(body)
+        if not body or len(body.encode()) > INBOX_MESSAGE_BYTES:
+            raise _MessageTooLong
+    return body
+
+
 def _checked_message(msg, evidence):
-    text = guard_report_reply(alwayson._unwrap_inbox_message(msg), evidence["reports"], evidence["question"])
+    text = _inbox_body(msg, readback=bool(evidence["reports"]))
+    alerts = evidence.get("sampling_alerts")
+    if alerts is not None:
+        text = casebook.with_sampling_alerts(text, [])
+    text = guard_report_reply(text, evidence["reports"], evidence["question"])
     if "kiro_refs" in evidence:
         text = _guard_passthrough(text, evidence["kiro_refs"], evidence["kiro_only"])
-    text = casebook.with_sampling_alerts(text, evidence.get("sampling_alerts"))
-    return alwayson._unwrap_inbox_message(text)
+    sources = list(evidence.get("observations", ()))
+    sources.extend(report for _, report in evidence["reports"])
+    text = plain_channel_report(text, dict.fromkeys(sources))
+    # Keep the canonical alert prefix intact so a recovery can retire it before delivery.
+    text = _inbox_body(_ReviewedMessage(casebook.with_sampling_alerts(text, alerts)))
+    if evidence["reports"] and len(text.encode()) > INBOX_MESSAGE_BYTES:
+        # Drop only the readback decoration. Keep the event, worker, measurement and draft.
+        text = re.sub(r"^(E\d+ \S+) (?:原文|摘要)「([^\n]+)」$", r"\1 \2", text, flags=re.M)
+    return _ReviewedMessage(text)
 
 
 def review_claude(c, sid, prepared=None):
-    evidence = {}
-    prompt, first = prepared or _review_input(c, sid, evidence)
+    if prepared:
+        prompt, first = prepared[:2]
+        evidence = prepared[2] if len(prepared) > 2 else None
+    else:
+        evidence = {}
+        prompt, first = _review_input(c, sid, evidence)
     if not prompt:
         return ""
     messages = [{"role": "user", "content": prompt}]
@@ -546,17 +633,21 @@ def review_claude(c, sid, prepared=None):
             and not calls
             and any(b.get("text", "").strip() for b in blocks if b["type"] == "text")
         ):
-            return "" if prepared else _checked_message("", evidence)
+            return "" if evidence is None else _checked_message("", evidence)
         if response.get("stop_reason") != "tool_use" or not calls:
             raise ValueError("模型未完成本轮阅读")
         results = []
         for call in calls:
             name, args = call["name"], call["input"]
+            result = f"请先查完资料，再单独调用发送工具；正文限 {INBOX_MESSAGE_BYTES} 字节。"
             if name == "send_to_owner" and len(calls) == 1:
                 if args.get("text"):
-                    text = alwayson._unwrap_inbox_message(args["text"])
-                    return text if prepared else _checked_message(text, evidence)
-            result = "请先查完资料，再单独调用发送工具；正文限 1800 字节。"
+                    try:
+                        if evidence is None:
+                            return _inbox_body(args["text"])
+                        return _checked_message(args["text"], evidence)
+                    except _MessageTooLong:
+                        result = f"补充巡检信息后的汇报过长，请缩短正文后重新发送，正文限 {INBOX_MESSAGE_BYTES} 字节。"
             if name in reads:
                 try:
                     result = json.dumps(
@@ -583,6 +674,11 @@ MAX_BATCHES_PER_WAKE = 10
 
 
 def send(text):
+    if len(text.encode()) > alwayson._WECHAT_TEXT_BYTES:
+        # The wire limit applies to each part, even when a draft fits the
+        # review budget. The shared splitter tracks the exact unsent offset.
+        alwayson._push_wechat(text)
+        return {"status": "ok"}
     weclaw_dir = xc.resolve_path(None, "weclaw_dir", "~/.weclaw")
     owner = json.loads((weclaw_dir / "router-owner.json").read_text())
     return read_json(
@@ -646,7 +742,11 @@ def _run_batch(c, sid):
             return
         else:
             # Older drafts (including HTTP retries) may predate the protocol guard.
-            clean = alwayson._unwrap_inbox_message(text)
+            try:
+                clean = _inbox_body(_ReviewedMessage(text or ""))
+            except _MessageTooLong:
+                c.execute("update inbox_batch set state='failed',detail='oversize' where id=?", (sid,))
+                return
             if clean != text or not clean:
                 c.execute("update inbox_batch set state=?,message=? where id=?",
                           ("outbox" if clean else "quiet", clean, sid))
@@ -655,7 +755,7 @@ def _run_batch(c, sid):
                 text = clean
     if state != "outbox":
         try:
-            text = alwayson._unwrap_inbox_message(review(c, sid))
+            text = _inbox_body(review(c, sid))
         except Exception as exc:  # noqa: BLE001 - persist the bounded retry at the batch boundary
             with c:
                 c.execute(
@@ -696,7 +796,13 @@ def _run_batch(c, sid):
                           ("ready" if remaining else "quiet", sid))
             return
         if state == "outbox" or "sampling_alerts" in evidence:
-            checked = _checked_message(text, evidence)
+            try:
+                checked = _checked_message(_ReviewedMessage(text), evidence)
+            except _MessageTooLong:
+                with c:
+                    c.execute("update inbox_batch set state='failed',detail='oversize' where id=? and state='outbox'",
+                              (sid,))
+                return
             if not checked:
                 with c:
                     c.execute("""update inbox_batch set state='quiet',message='',detail='superseded_before_send'
@@ -737,19 +843,32 @@ def _run_batch(c, sid):
             state = detail
         if state == "sent":
             alwayson._clear_wechat_window_block(c, ack_alert=True, expected_mtime=pre_mtime)
-    except urllib.error.HTTPError as exc:
-        err_detail = alwayson._read_http_error_detail(exc)
-        if alwayson._is_wechat_window_error(exc.code, err_detail, is_media=False, token_age_seconds=pre_age):
+    except (urllib.error.HTTPError, alwayson.WeChatDeliveryError) as exc:
+        if isinstance(exc, alwayson.WeChatDeliveryError):
+            code, err_detail, expired = exc.status_code, exc.detail, exc.window_expired
+            remaining = exc.remaining_text
+        else:
+            code, err_detail = exc.code, alwayson._read_http_error_detail(exc)
+            expired = alwayson._is_wechat_window_error(code, err_detail, is_media=False, token_age_seconds=pre_age)
+            remaining = ""
+        if expired:
             alwayson._record_wechat_window_block(
                 c, err_detail, expected_mtime=pre_mtime, touch_blocked_at=True
             )
+        if remaining:
+            alwayson._enqueue_pending_message(c, remaining)
+            state = detail = "partial_queued"
+        elif expired:
             state = "outbox"
-            detail = f"deferred_window:{exc.code}"
+            detail = f"deferred_window:{code}"
             window_deferred = True
+        elif code is None:
+            # No HTTP response and no acknowledged prefix. Retrying could duplicate the message.
+            state, detail = "unknown", err_detail
         else:
-            retryable = exc.code == 429 or exc.code >= 500
+            retryable = code == 429 or code >= 500
             state = "outbox" if retryable and sends + 1 < MAX_SENDS else "failed"
-            detail = str(exc.code)
+            detail = str(code)
     except Exception as exc:  # noqa: BLE001 - unknown delivery must never trigger a duplicate
         state, detail = "unknown", type(exc).__name__
     with c:

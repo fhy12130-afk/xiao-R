@@ -5,6 +5,7 @@ python3 -m unittest -v tests.test_inbox_review.InboxSandboxTests
 """
 
 from datetime import datetime, timezone
+import io
 import json
 import os
 from pathlib import Path
@@ -88,6 +89,297 @@ class SamplingReviewTests(InboxFixture):
 
     def at(self, hour, minute):
         self.clock.return_value = datetime(2026, 12, 25, hour, minute, tzinfo=timezone.utc).timestamp()
+
+    def test_explain_one_account_before_the_multi_account_investigation(self):
+        report = (
+            "站内 5 个猪头肉 Anthropic/Kiro 账号均未开调度。"
+            "猪头肉 #65 是 kiro 正价号 #22 下面的一个小号。"
+            "#65 0/2 满 45s 无首字超时；#650 0/3 满 90s 无首字超时。"
+        )
+        self.event("worker:shop-ops:accounts", report, "shop-ops")
+        draft = "shop-ops 查了站内 5 个同名账号。猪头肉 #65 掉样了，schedulable=false。其余订单正常。"
+        self.gemini.return_value = (draft, "normal", "test")
+        inbox.run(self.c)
+        prompt = self.gemini.call_args.args[0]
+        self.assertIn("线上分组", prompt)
+        self.assertIn(report, prompt)
+        text = self.send.call_args.args[0]
+        self.assertTrue(text.startswith("kiro 正价号 #22 下的 #65 小号"), text)
+        self.assertIn("2次采样均在45秒内没收到回复的第一个字，已超时", text)
+        self.assertIn("未开启调度", text)
+        self.assertIn("站内 5 个同名账号", text)
+        self.assertTrue(text.endswith("其余订单正常。"))
+        for raw in ("掉样", "schedulable", "false", "90秒", "#650"):
+            self.assertNotIn(raw, text)
+
+    def test_deferred_bare_alert_uses_only_its_worker_measurements_once(self):
+        self.event("worker:shop-ops:sample",
+                   "分组「北区专业版」(#17) / 账号「乙」(#81) 备用号 0/3 满 12s 无首字超时", "shop-ops")
+        self.gemini.return_value = ("4 小时巡检有 1 个掉样了。", "normal", "test")
+        self.blocked.return_value = True
+        inbox.run(self.c)
+        self.send.assert_not_called()
+        self.blocked.return_value = False
+        inbox.run(self.c)
+        text = self.send.call_args.args[0]
+        self.assertTrue(text.startswith("北区专业版 #17 下的 #81 备用号「乙」"), text)
+        self.assertEqual(text.count("北区专业版"), 1)
+        self.assertEqual(text.count("3次采样均在12秒内"), 1)
+        self.assertNotIn("掉样", text)
+
+    def test_ambiguous_measurements_and_denied_failures(self):
+        evidence = {"reports": [], "question": "", "observations": [
+            "#65 0/2 满 45s 无首字超时", "#66 0/3 满 30s 无首字超时",
+        ]}
+        self.assertEqual(inbox._checked_message("有一个掉样了。", evidence), "有一个没拿到完整的采样结果。")
+        self.assertEqual(inbox._checked_message("#65 没有掉样。", evidence), "#65 采样结果完整。")
+        mixed = inbox._checked_message("#65 掉样了，#66 仍在排查。", evidence)
+        self.assertIn("2次采样均在45秒内", mixed)
+        self.assertNotIn("30秒", mixed)
+        self.assertTrue(mixed.endswith("#66 仍在排查。"))
+        self.assertEqual(inbox._checked_message("[SILENT]", evidence), "")
+
+    def test_name_only_draft_needs_a_unique_account_in_the_current_batch(self):
+        evidence = {"reports": [], "question": "", "observations": [
+            "猪头肉 #65 是 kiro 正价分组下面的一个小号。"
+        ]}
+        draft = "站内 5 个猪头肉 Anthropic/Kiro 账号均未开调度。"
+        self.assertEqual(inbox._checked_message(draft, evidence), "kiro 正价分组下的 #65 小号：\n" + draft)
+        evidence["observations"].append("猪头肉 #66 是乙分组下的主号。")
+        self.assertEqual(inbox._checked_message(draft, evidence), draft)
+
+    def test_introductory_words_are_not_account_names(self):
+        for word in ("目前", "另外", "其中", "当前", "今天", "刚才", "线上", "巡检",
+                     "这个", "因为", "今天早上", "刚刚发现", "今早巡检"):
+            with self.subTest(word=word):
+                evidence = {"reports": [], "question": "", "observations": [
+                    word + " #65 是 kiro 正价分组下的小号。",
+                ]}
+                draft = word + "有五个订单待核对。"
+                self.assertEqual(inbox._checked_message(draft, evidence), draft)
+                self.assertTrue(inbox._checked_message("#65 已恢复。", evidence).startswith(
+                    "kiro 正价分组下的 #65 小号"))
+
+    def test_explicit_short_account_name_can_anchor_an_abbreviated_draft(self):
+        evidence = {"reports": [], "question": "", "observations": [
+            "渠道「银杏」 #65 是北区分组下的小号。#65 0/2 满 45s 无首字超时。"
+        ]}
+        text = inbox._checked_message("五个同名账号中，银杏掉样了。", evidence)
+        self.assertTrue(text.startswith("北区分组下的 #65 小号"), text)
+        self.assertIn("2次采样均在45秒内", text)
+        self.assertNotIn("掉样", text)
+
+    def test_report_measurements_survive_empty_and_partial_observations(self):
+        report = ("#65 是 kiro 正价号 #22 下的小号。#65 2次采样均在45秒内无响应超时。"
+                  "#22 3次采样均在90秒内无响应超时。")
+        for observations in ([], ["#66 0/3 满 12s 无首字超时"]):
+            evidence = {"reports": [("E1 shop-ops", report)], "question": "", "observations": observations}
+            draft = "老板，kiro 正价号 #22 下的 #65 小号掉样了。其他订单已核对。"
+            text = inbox._checked_message(draft, evidence)
+            self.assertTrue(text.startswith("老板，kiro 正价号 #22 下的 #65 小号"), text)
+            self.assertEqual(text.count("#65"), 1)
+            self.assertIn("2次采样均在45秒内没收到回复的第一个字，已超时", text)
+            self.assertNotRegex(text, "掉样|在在|90秒|12秒")
+            self.assertTrue(text.endswith("其他订单已核对。"))
+
+    def test_paired_and_prose_descriptions_supply_one_account_lead(self):
+        receipt = "分组「kiro 正价号」(#22) / 账号「猪头肉」(#65)"
+        for description in ("猪头肉 #65 是 kiro 正价号 #22 下面的小号", "刚才查了kiro正价号 #22 下的 #65 小号"):
+            with self.subTest(description=description):
+                evidence = {"reports": [("E1 shop-ops", receipt)], "question": "",
+                            "observations": [description]}
+                draft = "站内五个同名账号。#65 暂停调度。"
+                text = inbox._checked_message(draft, evidence)
+                self.assertEqual(text, "kiro 正价号 #22 下的 #65 小号「猪头肉」：\n" + draft)
+                self.assertEqual(inbox._checked_message(text, evidence), text)
+                evidence["observations"].append("#65 是 kiro 正价号 #23 下的小号")
+                self.assertEqual(inbox._checked_message(draft, evidence), draft)
+
+    def test_name_only_alert_uses_the_subaccount_reading_and_ignores_siblings(self):
+        evidence = {"reports": [], "question": "", "observations": [
+            "猪头肉 #65 是 kiro 正价号 #22 下面的小号。",
+            "另一个账号 #66 0/3 满 90s 无首字超时。",
+        ]}
+        draft = "查了 5 个账号，猪头肉掉样了。"
+        text = inbox._checked_message(draft, evidence)
+        self.assertTrue(text.startswith("kiro 正价号 #22 下的 #65 小号"), text)
+        self.assertNotRegex(text, "掉样|#66|90秒")
+        evidence["observations"].append("#65 0/2 满 45s 无首字超时。")
+        text = inbox._checked_message(draft, evidence)
+        self.assertIn("2次采样均在45秒内没收到回复的第一个字，已超时", text)
+        self.assertNotRegex(text, "掉样|#66|90秒")
+
+    def test_local_expansion_keeps_the_entire_outbox_tail(self):
+        evidence = {"reports": [], "question": "", "observations": ["#71 是东区分组下的备用号"]}
+        draft = "#71 掉样了。" + "甲" * 485 + "尾部决定。"
+        text = inbox._checked_message(draft, evidence)
+        self.assertTrue(text.startswith("东区分组下的 #71 备用号"))
+        self.assertTrue(text.endswith("甲" * 485 + "尾部决定。"))
+        self.assertEqual(inbox._checked_message(text, evidence), text)
+
+    def test_only_reviewed_text_can_use_the_bounded_extra_space(self):
+        evidence = {"reports": [], "question": "", "observations": ["#71 是东区分组下的备用号"]}
+        draft = "#71 掉样了。"
+        draft += "a" * (inbox.INBOX_MESSAGE_BYTES - len(draft.encode()))
+        reviewed = inbox._checked_message(draft, evidence)
+        self.assertGreater(len(reviewed.encode()), inbox.INBOX_MESSAGE_BYTES)
+        self.assertTrue(reviewed.endswith("a" * 1700))
+        self.assertEqual(inbox._checked_message(reviewed, evidence), reviewed)
+        for raw in (draft + "a", "🌱" * 451, "甲" * 20000):
+            with self.subTest(size=len(raw.encode())), self.assertRaises(inbox._MessageTooLong):
+                inbox._checked_message(json.dumps({"notify": True, "message": raw}), evidence)
+        with self.assertRaises(inbox._MessageTooLong):
+            inbox._checked_message("掉样" * 300, evidence)
+
+    def test_report_readback_cannot_raise_the_model_draft_limit(self):
+        evidence = {"reports": [("E1 paper", "显存峰值 17.2 GB")], "question": "显存峰值多少？"}
+        with self.assertRaises(inbox._MessageTooLong):
+            inbox._checked_message("甲" * 601, evidence)
+        draft = "甲" * 600
+        checked = inbox._checked_message("摘要截断了，未看到峰值。" + draft, evidence)
+        self.assertIn("显存峰值 17.2 GB", checked)
+        self.assertNotIn("截断", checked)
+        self.assertTrue(checked.endswith(draft))
+
+    def test_inbox_guard_does_not_restore_text_after_a_sanitized_ellipsis(self):
+        for sanitized in ("…", "正文…"):
+            with self.subTest(sanitized=sanitized), \
+                    patch.object(alwayson, "_unwrap_inbox_message", return_value=sanitized):
+                self.assertEqual(inbox._inbox_body("正文" + "私有字段" * 200), sanitized)
+
+    def test_long_readback_and_legacy_retry_do_not_restore_trailing_metadata(self):
+        body = "甲" * 590 + "正文{待确认}。"
+        suffix = json.dumps({"reason": "内部判断", "urgency": "normal"}, ensure_ascii=False)
+        raw = "摘要截断了，未看到峰值。" + body + suffix
+        self.assertGreater(len(raw.encode()), inbox.INBOX_MESSAGE_BYTES)
+        self.assertEqual(inbox._inbox_body(raw, readback=True), body)
+        legacy = body + "请保留这一行。"
+        result = legacy + '{"orders":5}'
+        self.assertEqual(inbox._inbox_body(inbox._ReviewedMessage(result)), result)
+        with self.c:
+            self.c.execute("insert into inbox_batch(id,state,sends,message) values('legacy','outbox',1,?)",
+                           (legacy + suffix,))
+        inbox.run(self.c)
+        self.send.assert_called_once_with(legacy)
+        self.assertEqual(self.c.execute("select message from inbox_batch where id='legacy'").fetchone()[0],
+                         legacy)
+
+    def test_batch_rejects_oversize_review_before_persisting_or_sending(self):
+        self.event("mail:long", "进展需要核对")
+        with patch.object(inbox, "review", return_value="甲" * 601):
+            inbox.run(self.c)
+        self.send.assert_not_called()
+        self.assertEqual(tuple(self.c.execute("select state,message,sends from inbox_batch").fetchone()),
+                         ("ready", "", 0))
+        self.gemini.return_value = ("已核对，订单正常。", "normal", "test")
+        inbox.run(self.c)
+        self.send.assert_called_once_with("已核对，订单正常。")
+
+    def test_claude_requests_a_new_draft_instead_of_sending_an_oversize_preview(self):
+        self.event("mail:long", "需要核对进展")
+        self.model_config()
+        self.gemini.side_effect = RuntimeError("offline")
+        self.claude.side_effect = [
+            {"stop_reason": "tool_use", "content": [
+                {"type": "tool_use", "name": "send_to_owner", "id": str(i), "input": {"text": draft}}]}
+            for i, draft in enumerate(("🌱" * 451, "掉样" * 300, "核对完成。"))
+        ]
+        inbox.run(self.c)
+        self.assertEqual(self.claude.call_count, 3)
+        self.assertIn("1800", self.claude.call_args.args[2]["messages"][-1]["content"][0]["content"])
+        self.send.assert_called_once_with("核对完成。")
+
+    def test_deferred_expansion_survives_revalidation_and_runaway_legacy_body_is_not_sent(self):
+        self.event("worker:shop-ops:long", "确认是北区分组下的 #65 小号超时。", "shop-ops")
+        tail = "甲" * 590 + "结尾。"
+        self.gemini.return_value = ("#65 掉样了。" + tail, "normal", "test")
+        self.blocked.return_value = True
+        inbox.run(self.c)
+        stored = self.c.execute("select message from inbox_batch").fetchone()[0]
+        self.assertGreater(len(stored.encode()), inbox.INBOX_MESSAGE_BYTES)
+        self.assertTrue(stored.startswith("北区分组下的 #65 小号"))
+        self.assertTrue(stored.endswith(tail))
+        self.blocked.return_value = False
+        inbox.run(self.c)
+        with self.c:
+            self.c.execute("insert into inbox_batch(id,state,message) values('legacy','outbox',?)", ("甲" * 20000,))
+        inbox.run(self.c)
+        self.send.assert_called_once_with(stored)
+        self.assertEqual(self.c.execute("select state from inbox_batch where id='legacy'").fetchone()[0], "failed")
+
+    def test_expanded_account_report_retries_only_the_unsent_tail(self):
+        self.event("worker:shop-ops:probe",
+                   "#71 是东区分组下的备用号。#71 0/2 满 45s 无首字超时。", "shop-ops")
+        tail = "甲" * 550 + "🌱保留备注 {待确认}。"
+        draft = "查了五个同名账号，#71 掉样了。" + tail
+        self.assertLess(len(draft.encode()), 1800)
+        envelope = json.dumps({"notify": True, "message": draft, "reason": "内部判断"})
+        self.gemini.return_value = (envelope, "normal", "test")
+        self.send.side_effect = self.send_to_gateway
+        (self.root / "router-owner.json").write_text('{"User":"owner"}')
+        self.replace("alwayson.xc.load_config", return_value={
+            "paths": {"weclaw_dir": str(self.root)}, "channels": {"wechat_api": "http://offline.invalid"},
+        })
+        attempts = []
+
+        def gateway(request, timeout):
+            attempts.append(json.loads(request.data)["text"])
+            if len(attempts) == 2:
+                raise OSError("offline")
+            return io.BytesIO(b'{"status":"ok"}')
+
+        with patch.dict(os.environ, XIAOR_STATE_DIR=str(self.root)), \
+                patch("urllib.request.urlopen", side_effect=gateway):
+            inbox.run(self.c)
+            state, text = self.c.execute("select state,message from inbox_batch").fetchone()
+            self.assertEqual(state, "partial_queued")
+            self.assertGreater(len(text.encode()), 1800)
+            self.assertTrue(text.startswith("东区分组下的 #71 备用号"))
+            self.assertIn("2次采样均在45秒内没收到回复的第一个字，已超时", text)
+            self.assertNotRegex(text, "内部判断|掉样|notify")
+            self.assertTrue(text.endswith(tail))
+            self.assertEqual(self.c.execute("select text from pending_messages").fetchone()[0], tail)
+            alwayson.flush_pending(self.c)
+            inbox.run(self.c)
+        self.assertEqual(attempts[1], attempts[2])
+        self.assertEqual(attempts[0] + "".join(attempts[2:]), text)
+        self.assertTrue(all(len(part.encode()) <= 1500 for part in attempts))
+        self.assertEqual([row[1] for row in alwayson.fetch_turns(self.c, "wechat-owner")], [text])
+
+    def test_first_part_transport_uncertainty_does_not_retry_or_queue(self):
+        self.event("worker:shop-ops:probe", "#71 是东区分组下的备用号。", "shop-ops")
+        draft = "#71 掉样了。" + "甲" * 530 + "完整备注。"
+        self.gemini.return_value = (draft, "normal", "test")
+        self.send.side_effect = self.send_to_gateway
+        failure = alwayson.WeChatDeliveryError("no acknowledgement", detail="connection lost")
+        with patch.object(alwayson, "_push_wechat", side_effect=failure) as push:
+            inbox.run(self.c)
+            self.clock.return_value += 600
+            inbox.run(self.c)
+        push.assert_called_once()
+        self.assertTrue(push.call_args.args[0].endswith("完整备注。"))
+        self.assertEqual(tuple(self.c.execute("select state,detail,sends from inbox_batch").fetchone()),
+                         ("unknown", "connection lost", 1))
+        self.assertEqual(self.c.execute("select count(*) from pending_messages").fetchone()[0], 0)
+        self.assertEqual(alwayson.fetch_turns(self.c, "wechat-owner"), [])
+
+    def test_first_part_http_failures_follow_the_existing_retry_policy(self):
+        self.event("worker:shop-ops:probe", "核对完成。", "shop-ops")
+        draft = "结果如下。" + "甲" * 530 + "完整备注。"
+        self.gemini.return_value = (draft, "normal", "test")
+        self.send.side_effect = self.send_to_gateway
+        failures = [alwayson.WeChatDeliveryError("busy", status_code=503),
+                    alwayson.WeChatDeliveryError("rejected", status_code=400)]
+        with patch.object(alwayson, "_push_wechat", side_effect=failures) as push:
+            inbox.run(self.c)
+            self.assertEqual(tuple(self.c.execute("select state,detail,sends from inbox_batch").fetchone()),
+                             ("outbox", "503", 1))
+            self.clock.return_value += 600
+            inbox.run(self.c)
+            self.assertEqual(tuple(self.c.execute("select state,detail,sends from inbox_batch").fetchone()),
+                             ("failed", "400", 2))
+        self.assertEqual([call.args[0] for call in push.call_args_list], [draft, draft])
+        self.assertEqual(self.c.execute("select count(*) from pending_messages").fetchone()[0], 0)
 
     def test_only_sampling_ratios_affect_streaks(self):
         for line in ("渠道 #32 12/25 开通", "巡检 #32 额度 1/2", "ccmax 分组 #32 账号 2/2 正常",

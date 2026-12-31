@@ -183,6 +183,18 @@ class WechatChatTests(WechatFixture):
         cmd = self.commands[index]
         return cmd[cmd.index(name) + 1]
 
+    def test_direct_wechat_reply_explains_timeouts_without_a_worker_report(self):
+        reply = self.ask(plan("老板，#65 在45秒内无响应超时。#66 在12秒内没收到首字超时。"))
+        self.assertIn("线上分组", self.prompts[0])
+        self.assertEqual(reply, "老板，#65 在45秒内没收到回复的第一个字，已超时。"
+                                "#66 在12秒内没收到回复的第一个字，已超时。")
+        self.assertEqual(alwayson.fetch_turns(self.db, "owner")[-1][1], reply)
+
+    def test_direct_wechat_reply_translates_boolean_flags_without_a_worker_report(self):
+        reply = self.ask(plan('#65 schedulable=false。#66 "is_active": TRUE。其余正常。'))
+        self.assertEqual(reply, "#65 未开启调度。#66 已激活。其余正常。")
+        self.assertEqual(alwayson.fetch_turns(self.db, "owner")[-1][1], reply)
+
     def test_context_providers_accept_legacy_signatures_without_masking_type_errors(self):
         for provider in (lambda c, workers: "旧版上下文", lambda c, workers, tz: "旧版上下文"):
             with patch("alwayson._compact_context_pack", provider):
