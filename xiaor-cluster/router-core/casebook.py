@@ -8,6 +8,15 @@ import memory_daily
 import memory_index
 
 
+ROOT_CAUSE_REVIEW = (
+    "日志报错或 OFFLINE、disconnected 状态即使反复出现也只说明现象。"
+    "必须先读取产生该日志的执行脚本源码，核对触发日志的分支，再读取底层工具的原始状态字段，"
+    "按故障时段交叉验证。只有证据支持该结论并排除其他合理解释后才能确认根因。"
+    "例如无线续签断更时，核对脚本是只读 tunnelState 还是主动唤醒隧道，"
+    "并对照设备原始元数据中的最近连接时间，不能从连续离线日志推断设备一直不在同一局域网。"
+)
+
+
 def initialize(c):
     c.executescript("""
     create table if not exists case_receipts(

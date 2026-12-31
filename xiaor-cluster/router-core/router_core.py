@@ -1216,6 +1216,14 @@ def _record_option_reply(c, sid, origin, history, text, *, wechat_log):
     return memory.record_option_confirmation(c, [last], text, f"{origin}/{sid}", turn_id)
 
 
+ROOT_CAUSE_PROMPT = (
+    "\n\n## 故障根因分析与方案规划\n"
+    + casebook.ROOT_CAUSE_REVIEW
+    + "脚本逻辑或原始状态任一未核验、证据冲突或不足时，环境猜测只能标为“待核实假设”，"
+    "严禁使用“实锤原因”或据此推进架构级替代方案。说明缺少的证据和下一步核验方法。"
+)
+
+
 def ask(c, sid, text, origin, *, review=None, long=False, model_override=None):
     from session_history import ToolTrace, finish_recovery, previous_stall
 
@@ -1263,7 +1271,7 @@ def ask(c, sid, text, origin, *, review=None, long=False, model_override=None):
     if core_rules:
         sysmsg += "\n核心称谓与红线\n" + "\n".join(core_rules)
     report_prompt = memory.development_report_prompt(c, ROOT)
-    sysmsg += report_prompt
+    sysmsg += ROOT_CAUSE_PROMPT + report_prompt
     background = alwayson.is_selfrun(sid, origin)
     messages = []
     if background:
@@ -1627,7 +1635,7 @@ def ask(c, sid, text, origin, *, review=None, long=False, model_override=None):
                         c,
                         sid,
                         latest_text,
-                        PERSONA.read_text() + report_prompt + alwayson.stalled_prompt(previous),
+                        PERSONA.read_text() + ROOT_CAUSE_PROMPT + report_prompt + alwayson.stalled_prompt(previous),
                         str(_mr_exc)[:120],
                         history_messages=base_history,
                         review=review,
@@ -2190,7 +2198,7 @@ def _resume_confirmation(c, tid, payload):
              "confirmation_ready": still_current}
     allowed = (alwayson._READ_ONLY_TOOLS - {"web_search"}) | {"assign", "memory_write", "set_timer"}
     report_prompt = memory.development_report_prompt(c, ROOT)
-    prompt = (PERSONA.read_text() + "\n" + INSTRUCTIONS.read_text() + report_prompt
+    prompt = (PERSONA.read_text() + "\n" + INSTRUCTIONS.read_text() + ROOT_CAUSE_PROMPT + report_prompt
               + alwayson.stalled_prompt(state["previous_stall"]))
     finish = (partial(_development_report, workspace=xc.resolve_path(None, "workspace", "router/workspace"),
                       question=offer) if report_prompt else None)
