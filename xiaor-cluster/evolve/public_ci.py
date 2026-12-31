@@ -128,7 +128,7 @@ def run_contracts(wt: Path, ci_py: str, *, ruff_bin: str, stage_overlay: bool = 
                 proc = subprocess.run(
                     command, cwd=wt, env={**env, "PYTHONPATH": ROUTER_CORE} if name == "unittest" else env,
                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                    text=True, encoding="utf-8", errors="replace", timeout=timeout, check=False,
+                    text=True, encoding="utf-8", errors="replace", timeout=timeout, umask=0o077, check=False,
                 )
             except (OSError, subprocess.TimeoutExpired) as exc:
                 return {"ok": False, "output": f"{name}: {_bounded_output(str(exc))}"}

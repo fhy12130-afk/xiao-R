@@ -609,7 +609,9 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 
 def test_batch_default_allows_120_recent_starts_but_blocks_121st(state):
     recent = json.dumps({"ts": time.time(), "status": "ok", "lane": "batch"}) + "\n"
-    (state / "usage.jsonl").write_text(recent * 119)
+    usage = state / "usage.jsonl"
+    usage.write_text(recent * 119)
+    usage.chmod(0o600)
     with admission(state) as accepted:
         assert accepted.token and not accepted.status
         accepted.record["status"] = "ok"
