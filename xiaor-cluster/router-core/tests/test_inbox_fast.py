@@ -37,7 +37,7 @@ class InboxFastTests(InboxFixture):
         def respond(cmd, **kwargs):
             self.assertEqual(cmd[0], alwayson.AGY_TASK)
             for flag, value in (("--name", "router-inbox"), ("--lane", "interactive"),
-                                ("--tier", "fast"), ("--model", "gemini-helium-medium")):
+                                ("--tier", "fast"), ("--model", "gemini-helium-high")):
                 self.assertEqual(cmd.count(flag), 1)
                 self.assertEqual(cmd[cmd.index(flag) + 1], value)
             self.assertIn("--no-tools", cmd)
@@ -54,7 +54,7 @@ class InboxFastTests(InboxFixture):
             self.assertTrue(prompt.endswith(batch))
             for part in ("称呼老大", "主机已恢复", "队列正常", "看板摘要", "决定事项", "实验分歧",
                          "预算复核", "review-3", "结论复核", "另有 2 项待复核", "非授权", "notify=false",
-                         "不展开推理", "≤48字", "≤500字", "Idea", "定时提醒"):
+                         "不展开推理", "≤48字", "≤500字", "Idea", "定时提醒", "纯中文正文", "严禁把 JSON"):
                 self.assertIn(part, prompt)
             for excluded in ("无关复核明细", "None", "review-5", "其他事项", "review-6"):
                 self.assertNotIn(excluded, prompt)
@@ -107,6 +107,26 @@ class InboxFastTests(InboxFixture):
                 result = alwayson.review_batch_with_gemini("E1", "小r")
                 self.assertEqual(result, (expected, "high", "到点"))
                 self.assertLessEqual(len(result[0].encode()), 1800)
+
+    def test_unwrap_protocol_before_clipping_or_quiet_decision(self):
+        nested = json.dumps({"reason": "内部判断", "message": "📦" * 500})
+        nested = json.dumps({"urgency": "normal", "message": f"```json\n{nested}\n```"})
+        nested = '{"notify":tr…' + json.dumps({"notify": True, "message": nested})
+        business_data = '{"message":"不属于通知协议"}'
+        for raw, expected in (
+            (nested, "📦" * 449 + "…"),
+            ({"notify": True, "message": nested}, ""),
+            ({"notify": True, "message": '{"notify":false,"message":"不要发"}'}, ""),
+            ('```json\n{"notify":true, "message":" 完成。 "}\n```', "完成。"),
+            ('{"notify":true,"message":"截断…', ""),
+            (business_data, business_data),
+        ):
+            with self.subTest(expected=expected[:12]):
+                self.start.return_value.stdout = json.dumps({
+                    "ok": True, "data": {"notify": True, "message": raw, "urgency": "high", "reason": "到点"},
+                })
+                self.assertEqual(alwayson.review_batch_with_gemini("E1", "小r"), (expected, "high", "到点"))
+        self.claude.assert_not_called()
 
     def test_default_evidence_prioritizes_batch_worker_at_dispatch_boundary(self):
         event = self.event("mail:result", "排版完成")

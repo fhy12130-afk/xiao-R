@@ -243,7 +243,49 @@ def _source_type(name, prefix):
     return "json" if name.endswith(".json") else ""
 
 
-def _inspect_candidate_file(file, name):
+def _check_chat_default(content):
+    """Keep the main chat default independent of inbox, follow-up and self-task models."""
+    expected = "gemini-4-neon-xhigh"
+    # Accept changes in word order (e.g. DEFAULT_CHAT_MODEL and CHAT_MODEL_DEFAULT)
+    # without treating INBOX_FAST_MODEL or followup_model as the main default.
+    chat_words = {"main", "chat", "default", "gemini", "router", "model", "wechat"}
+    expressions = []
+    literals = {}
+    fast = None
+    for node in ast.walk(ast.parse(content)):
+        if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            value = node.value
+            for target in targets:
+                if not isinstance(target, ast.Name):
+                    continue
+                if isinstance(value, ast.Constant):
+                    literals[target.id] = value.value
+                if target.id == "tier_aliases" and isinstance(value, ast.Dict):
+                    fast = next((v for k, v in zip(value.keys, value.values)
+                                 if isinstance(k, ast.Constant) and k.value == "fast"), None)
+                words = set(target.id.strip("_").lower().split("_"))
+                chat_default = words <= chat_words and ("model" in words or {"chat", "default"} <= words)
+                if ((chat_default and (words != {"model"} or isinstance(value, ast.Constant)))
+                        or (target.id.lower() == "primary_model" and not isinstance(value, ast.Call))):
+                    expressions.append(value)
+        elif (isinstance(node, ast.Call) and node.args and isinstance(node.args[0], ast.Constant)
+              and node.args[0].value == "ROUTER_GEMINI_MODEL"):
+            expressions.append(node)
+    # An explicit fast override is independent unless it is selected as the default.
+    if fast is not None and any(
+        isinstance(n, ast.Subscript) and isinstance(n.value, ast.Name) and n.value.id == "tier_aliases"
+        and isinstance(n.slice, ast.Constant) and n.slice.value == "fast"
+        for expr in expressions for n in ast.walk(expr)
+    ):
+        expressions.append(fast)
+    models = {n.value if isinstance(n, ast.Constant) else literals.get(n.id)
+              for expr in expressions for n in ast.walk(expr) if isinstance(n, (ast.Constant, ast.Name))}
+    if expected not in models or models.intersection({"gemini-helium-medium", "gemini-helium-low"}):
+        raise StaticBlock(f"alwayson.py must preserve the main chat default {expected}")
+
+
+def _inspect_candidate_file(file, name, *, check_chat_default=False):
     """Scan opaque assets in chunks; only parse bytes with a known source type."""
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     with os.fdopen(os.open(file, flags), "rb") as stream:
@@ -276,6 +318,8 @@ def _inspect_candidate_file(file, name):
             json.loads(content)
     except (SyntaxError, ValueError, OverflowError, subprocess.TimeoutExpired) as error:
         raise StaticBlock(f"invalid syntax in {name}") from error
+    if check_chat_default:
+        _check_chat_default(content)
 
 
 def _walk_error(error):
@@ -303,6 +347,7 @@ def static_preflight(home, kind, target, *, patch=None, changed_paths=None):
         _check_path(name, protected)
         if SECRETS.search(name):
             raise StaticBlock("suspected credential in filename")
+    changed_chat = {name for name in paths if PurePosixPath(name).name == "alwayson.py"}
     # The entire snapshot goes to staging, including unchanged configuration,
     # tests, hidden files and binary resources. Scope policy concerns the diff.
     for root, dirs, files in os.walk(target, onerror=_walk_error):
@@ -317,7 +362,11 @@ def static_preflight(home, kind, target, *, patch=None, changed_paths=None):
                 raise StaticBlock("link or git metadata in candidate snapshot")
         for name in files:
             entry = Path(root) / name
-            _inspect_candidate_file(entry, entry.relative_to(target).as_posix())
+            relative = entry.relative_to(target).as_posix()
+            _inspect_candidate_file(entry, relative, check_chat_default=relative in changed_chat)
+            changed_chat.discard(relative)
+    if changed_chat:
+        raise StaticBlock("cannot remove alwayson.py with the main chat default gemini-4-neon-xhigh")
     return release_mgr.compute_tree_sha256(target)
 
 
@@ -973,7 +1022,7 @@ def run_review(home, kind, review_dir=None, target=None, *, dry_run=False, mock_
             result["publishable"] = bool(result["decision"] == "approved" and target is not None
                                          and not simulated and result["tested_on"])
         except (ValueError, OSError, TypeError) as error:
-            result.update(decision="block", reason=str(error) if isinstance(error, StaticBlock)
+            result.update(decision="block", static_block=True, reason=str(error) if isinstance(error, StaticBlock)
                           else "invalid or unreadable review evidence")
         result["verdict"] = result["decision"]
         if not dry_run:
@@ -988,7 +1037,7 @@ def run_review(home, kind, review_dir=None, target=None, *, dry_run=False, mock_
                             if code_evidence_digest(saved_req, saved_patch) != result["evidence_sha256"]:
                                 raise StaticBlock("evidence changed during review")
                     except (ValueError, OSError, TypeError):
-                        result.update(decision="block", verdict="block", publishable=False,
+                        result.update(decision="block", verdict="block", publishable=False, static_block=True,
                                       reason="candidate or evidence changed during review")
                 emit_pending = bool(result["decision"] == "pending_user" and not suppress_pending_alert)
                 if emit_pending:

@@ -646,6 +646,59 @@ class WatchCompletionTests(InboxFixture):
 
 
 class InboxReviewTests(InboxFixture):
+    def test_only_clean_accepted_notifications_enter_owner_turns_once(self):
+        expected = []
+        for status in ("ok", "queued", "deferred_retry", "partial_queued", "unknown"):
+            with self.subTest(status=status):
+                self.event(f"mail:{status}", f"进展 {status}")
+                text = f"处理结果 {status}"
+                self.gemini.return_value = (json.dumps({"notify": True, "message": text}), "high", "test")
+                self.send.return_value = {"status": status}
+                inbox.run(self.c)
+                self.clock.return_value += 600
+                inbox.run(self.c)
+                self.send.assert_called_once_with(text)
+                self.send.reset_mock()
+                if status != "unknown":
+                    expected.append(("assistant", text, self.clock.return_value - 600))
+                self.assertEqual(alwayson.fetch_turns(self.c, "wechat-owner"), expected)
+                self.assertEqual(self.c.execute(
+                    "select message from inbox_batch order by rowid desc limit 1"
+                ).fetchone()[0], text)
+
+    def test_claude_and_old_retry_drafts_cannot_leak_json_or_silent(self):
+        self.event("mail:fallback", "有进展")
+        self.model_config()
+        self.gemini.side_effect = RuntimeError("offline")
+        self.claude.return_value = {"stop_reason": "tool_use", "content": [
+            {"type": "tool_use", "name": "send_to_owner", "input": {
+                "text": '```json\n{"reason":"内部判断","message":"已修复"}\n```',
+            }}]}
+        inbox.run(self.c)
+        self.send.assert_called_once_with("已修复")
+        self.send.reset_mock()
+        with self.c:
+            self.c.executemany("insert into inbox_batch(id,state,sends,message) values(?,'outbox',1,?)", [
+                ("veto", '{"notify":false,"message":"不应发送"}'),
+                ("silent", "[SILENT]\n\n已定好了回头复查"),
+                ("retry", '{"notify":true,"message":"已恢复"}'),
+            ])
+        inbox.run(self.c)
+        self.send.assert_called_once_with("已恢复")
+        self.assertEqual([row[1] for row in alwayson.fetch_turns(self.c, "wechat-owner")], ["已修复", "已恢复"])
+        self.assertEqual([tuple(row) for row in self.c.execute(
+            "select state,message from inbox_batch order by rowid"
+        )], [("sent", "已修复"), ("quiet", ""), ("quiet", ""), ("sent", "已恢复")])
+
+    def test_missing_turns_table_does_not_retry_a_confirmed_delivery(self):
+        self.event("mail:result", "初稿完成")
+        with self.c:
+            self.c.execute("drop table turns")
+        inbox.run(self.c)
+        inbox.run(self.c)
+        self.send.assert_called_once()
+        self.assertEqual(self.c.execute("select state from inbox_batch").fetchone()[0], "sent")
+
     def test_late_completion_after_report_and_next_assignment_is_quiet(self):
         self.job("survey", reported=1)
         self.history.return_value = [

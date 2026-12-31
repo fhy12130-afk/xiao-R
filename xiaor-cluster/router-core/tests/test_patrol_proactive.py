@@ -18,6 +18,49 @@ import router_core
 import session_history
 
 
+class PatrolDeliveryTests(unittest.TestCase):
+    def test_only_first_accepted_pushes_are_added_to_owner_turns(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "router.sqlite"
+            with closing(sqlite3.connect(path)) as db, \
+                    patch.object(router_core, "db", side_effect=lambda: sqlite3.connect(path)), \
+                    patch.object(alwayson, "queue_or_push", return_value="sent") as push:
+                # Historical databases lacking turns must not break delivery.
+                self.assertEqual(patrol._push_via_alwayson({}, "表还不存在"), "sent")
+                db.execute("create table turns (sid text, role text, text text, ts integer)")
+                for status in ("sent", "queued", "partial_queued", "deferred_retry", "failed"):
+                    push.return_value = status
+                    for _ in range(2):
+                        self.assertEqual(patrol._push_via_alwayson({}, "业务通知 " + status), status)
+                for body in (" ", " [SILENT] ", "[SILENT]\n\n已定好了回头复查"):
+                    self.assertEqual(patrol._push_via_alwayson({}, body), "silent")
+                self.assertEqual(push.call_count, 11)
+                self.assertEqual(db.execute("select sid,role,text from turns where ts>0 order by rowid").fetchall(),
+                                 [("wechat-owner", "assistant", "业务通知 " + status)
+                                  for status in ("sent", "queued", "partial_queued", "deferred_retry")])
+
+    def test_quiet_queue_flush_does_not_record_again_or_replay_legacy_silence(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(router_core, "STATE", Path(folder)), \
+                patch.object(alwayson, "_wechat_window_blocked", return_value=False), \
+                patch.object(alwayson, "_clear_wechat_window_block"), \
+                patch.object(alwayson, "_wechat_context_token_info", return_value=(1, 0)), \
+                patch.object(alwayson, "_push_wechat") as send, \
+                patch.object(alwayson, "_quiet_now", return_value=True) as quiet:
+            self.assertEqual(patrol._push_via_alwayson({}, "提醒内容"), "queued")
+            send.assert_not_called()
+            with closing(router_core.db()) as db:
+                alwayson._enqueue_pending_message(db, "[SILENT]\n\n已定好了回头复查（明早）")
+                quiet.return_value = False
+                alwayson.flush_pending(db)
+                alwayson.flush_pending(db)
+                send.assert_called_once_with("提醒内容")
+                row, = alwayson.fetch_turns(db, "wechat-owner")
+                self.assertEqual(row[:2], ("assistant", "提醒内容"))
+                db.execute("pragma query_only=on")
+                session_history.record_proactive_turn(db, "只读时也不能崩溃")
+                self.assertEqual(alwayson.fetch_turns(db, "wechat-owner"), [row])
+
+
 class ProactivePatrolTests(unittest.TestCase):
     def replace(self, name, value):
         change = patch.object(patrol, name, return_value=value)
@@ -346,6 +389,71 @@ class ProactivePatrolTests(unittest.TestCase):
         self.assertNotIn("secret-fixture", "\n".join(checks["decision_issues"]))
         self.assertEqual(prompt.count("回滚 22"), 1)
 
+    def test_static_alerts_remind_on_new_ids_only_and_retry_failed_delivery(self):
+        client = patrol.evolve_client
+        for key in ("first", "second"):
+            client.emit_alert(self.home, "error", "rollback", "版本回滚",
+                              "校验未通过 simulated=False", alert_id=key)
+        self.push.side_effect = ["failed", "deferred_retry", "sent"]
+        self.assertEqual(self.report()["push"], "failed")
+        self.assertEqual(self.report()["push"], "deferred_retry")
+        self.assertIn("Router 自迭代演进告警", self.push.call_args.args[1])
+        self.assertIn("校验未通过", self.push.call_args.args[1])
+        self.assertNotIn("simulated", self.push.call_args.args[1])
+        self.assertIn("ml-train 科研待复核", self.model.call_args.args[3])
+        self.assertTrue(self.report()["deduped"])
+        with patch("time.time", return_value=self.now + 96 * 3600):
+            self.assertTrue(self.report()["deduped"])
+            client.ack_evolve_alert(self.home, "first")
+            self.assertTrue(self.report()["deduped"])
+            self.assertEqual(self.model.call_count, 2)
+            client.emit_alert(self.home, "error", "rollback", "版本回滚", "校验未通过 simulated=False",
+                              alert_id="third")
+            self.assertEqual(self.report()["push"], "sent")
+            self.assertEqual(self.push.call_args.args[1].count("版本回滚"), 1)
+            self.assertEqual(self.model.call_count, 3)
+
+    def test_evolve_owner_ack_preserves_other_rows_and_splits_proposal_statuses(self):
+        client = patrol.evolve_client
+        for key in ("a", "b"):
+            client.emit_alert(self.home, "warning", "rollback", f"版本 {key}", "还没恢复", alert_id=key)
+        directory = self.home / "router/evolve"
+        path = directory / "alerts.jsonl"
+        raw = b"invalid\xff\n" + '{"id":"c","title":"line\u2028break","acked":true}\n'.encode()
+        with path.open("ab") as stream:
+            stream.write(raw)
+        (directory / "plans").mkdir()
+        for status, title in (("deferred_unapproved", "优化队列"), ("pending_user", "修改展示"),
+                              ("deployed", "已发布任务")):
+            (directory / f"plans/{status}.json").write_text(json.dumps({"title": title, "status": status}))
+        status = client.handle_owner_command("/evolve", "", self.home)
+        for word in ("deferred_unapproved", "pending_user", "优化队列", "修改展示", "未读告警 2"):
+            self.assertIn(word, status)
+        self.assertNotIn("已发布任务", status)
+        self.assertIn("用法", client.handle_owner_command("/evolve", "ack", self.home))
+        self.assertIn("1 条", client.handle_owner_command("/evolve", "ack a", self.home))
+        self.assertEqual([row["id"] for row in client.unread_alerts(self.home)], ["b"])
+        self.assertEqual(client.ack_evolve_alert(self.home, "a"), 0)
+        self.assertIn("1 条", client.handle_owner_command("/evolve", "ack all", self.home))
+        self.assertEqual(client.unread_alert_count(self.home), 0)
+        self.assertTrue(path.read_bytes().endswith(raw))
+
+    def test_briefing_and_patrol_do_not_repeat_delivered_evolution_alerts(self):
+        self.cfg["patrol"]["update_summary_md"] = False
+        client = patrol.evolve_client
+        client.emit_alert(self.home, "error", "rollback", "队列回滚", "复审未过", alert_id="first")
+        with patch.object(session_history, "recent_wechat", return_value=[]), \
+                patch("alwayson.list_pending_reviews", return_value=[]), redirect_stdout(io.StringIO()):
+            self.assertEqual(patrol.run_briefing(self.cfg, slot="23:00", no_llm=True), 0)
+            self.assertIn("队列回滚", self.push.call_args.args[1])
+            self.assertTrue(self.report(no_llm=True)["deduped"])
+            self.push.assert_called_once()
+            client.emit_alert(self.home, "error", "rollback", "检查器回滚", "验证未过", alert_id="second")
+            self.assertEqual(self.report(no_llm=True)["push"], "sent")
+            self.assertIn("检查器回滚", self.push.call_args.args[1])
+            self.assertEqual(patrol.run_briefing(self.cfg, slot="22:00", no_llm=True), 0)
+            self.assertNotIn("回滚", self.push.call_args.args[1])
+
     def test_briefing_reads_only_configured_owner_and_redacts_before_history_budget(self):
         # The URL's '@' falls beyond the 6000-character cutoff. Cutting it first loses
         # the clue that the preceding text is a credential.
@@ -580,7 +688,7 @@ class ProactivePatrolTests(unittest.TestCase):
         self.assertEqual(result["tier"], "high")
         self.assertEqual(result["push"], "sent")
         self.assertTrue(result["push_findings"])
-        self.assertIn("disk:/data:97%", self.push.call_args.args[1])
+        self.assertIn("磁盘 /data 已用 97%", self.push.call_args.args[1])
         self.assertNotIn("云甲", self.push.call_args.args[1])
         self.deliver("云乙余额不足", 30)
         self.deliver("云乙余额不足")

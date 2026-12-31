@@ -37,6 +37,14 @@ FAST_MODULES = frozenset({
 })
 
 INTERACTIVE_CHAT_HOPS = ("router-chat", "router-chat-hop2", "router-chat-synth")
+CHAT_GUARD = "严禁降级主对话模型（必须保持 gemini-4-neon-xhigh）或移除首跳 live_state / 会话快照"
+
+
+def _fast_chat_sample(row):
+    """Keep legacy logs without a model, but never benchmark deep calls as helium."""
+    model = str(row.get("model") or "").lower()
+    return "neon" not in model and "carbon" not in model
+
 
 MODULE_OWNERS: dict[str, list[str]] = {
     "router-chat": ["alwayson.py"],
@@ -245,18 +253,18 @@ def analyze_performance(
     if len(wx_secs) >= 3:
         wx_med = statistics.median(wx_secs)
         wx_p90 = _percentile(wx_secs, 0.9)
-        if wx_med > 55.0 or wx_p90 > 110.0:
+        if wx_med > 150.0 or wx_p90 > 300.0:
             findings.append({
                 "code": "wechat_e2e_slow",
                 "severity": "high",
                 "propose": True,
                 "modules": ["alwayson.py", "router_core.py"],
                 "title": f"优化微信端到端回复延迟（近24h 中位 {wx_med:.1f}s / P90 {wx_p90:.1f}s）",
-                "summary": f"微信 {len(wx_secs)} 次端到端回复中位 {wx_med:.1f}s、P90 {wx_p90:.1f}s（阈值 55s/110s）",
+                "summary": f"微信 {len(wx_secs)} 次端到端回复中位 {wx_med:.1f}s、P90 {wx_p90:.1f}s（阈值 150s/300s）",
                 "detail": (
                     f"近 {int(window_hours)}h 微信共 {len(wx_secs)} 轮端到端回复（含排队/防抖/重投），中位 {wx_med:.1f}s、"
                     f"P90 {wx_p90:.1f}s、最慢 {max(wx_secs):.1f}s。请检查 alwayson.py 与 router_core.py 的上下文拼装体积、"
-                    "多跳(hop2/synth)触发条件、模型选型、队列串行阻塞与防抖参数，压低交互延迟。"
+                    "多跳(hop2/synth)触发条件、队列串行阻塞与防抖参数，压低交互延迟。"
                 ),
             })
 
@@ -279,7 +287,7 @@ def analyze_performance(
                 "summary": f"{mod} 近24h 出现 {len(t_rows)} 次 {'/'.join(statuses)}（中位 {t_med:.1f}s）",
                 "detail": (
                     f"模块 {mod} 近 {int(window_hours)}h 出现 {len(t_rows)} 次异常中止（状态：{', '.join(statuses)}，"
-                    f"中位耗时 {t_med:.1f}s）。请检查 {', '.join(owners)} 的工具调用链、超时参数、Prompt 长度与模型档位，"
+                    f"中位耗时 {t_med:.1f}s）。请检查 {', '.join(owners)} 的工具调用链、超时参数与 Prompt 长度，"
                     "避免静默超时拖慢响应或丢失回复。"
                 ),
             })
@@ -290,6 +298,9 @@ def analyze_performance(
         chat_secs = [r["_seconds"] for r in chat_rows]
         chat_med = statistics.median(chat_secs)
         chat_p90 = _percentile(chat_secs, 0.9)
+        fast_secs = [r["_seconds"] for r in chat_rows if _fast_chat_sample(r)]
+        fast_med = statistics.median(fast_secs) if fast_secs else 0.0
+        fast_p90 = _percentile(fast_secs, 0.9)
         chat_thks: list[float] = []
         for r in chat_rows:
             usage = r.get("usage")
@@ -297,7 +308,7 @@ def analyze_performance(
                 val = _finite_nonneg(usage.get("thinking_tokens"))
                 if val is None:
                     invalid_samples += 1
-                else:
+                elif _fast_chat_sample(r):
                     chat_thks.append(val)
         chat_avg_thk = statistics.mean(chat_thks) if chat_thks else 0.0
         heavy_steps = []
@@ -321,30 +332,30 @@ def analyze_performance(
                     "减少重复读文件或拆碎命令的多轮往返。"
                 ),
             })
-        elif chat_med > 45.0 or chat_p90 > 95.0:
+        elif len(fast_secs) >= 3 and (fast_med > 45.0 or fast_p90 > 95.0):
             findings.append({
                 "code": "router_chat_slow",
                 "severity": "high",
                 "propose": True,
                 "modules": ["alwayson.py"],
-                "title": f"优化 router-chat 对话耗时（中位 {chat_med:.1f}s / P90 {chat_p90:.1f}s）",
-                "summary": f"router-chat {len(chat_rows)} 次中位 {chat_med:.1f}s、P90 {chat_p90:.1f}s",
+                "title": f"优化 router-chat 快速档耗时（中位 {fast_med:.1f}s / P90 {fast_p90:.1f}s）",
+                "summary": f"router-chat 快速档 {len(fast_secs)} 次中位 {fast_med:.1f}s、P90 {fast_p90:.1f}s",
                 "detail": (
-                    f"近 {int(window_hours)}h router-chat {len(chat_rows)} 次中位 {chat_med:.1f}s、P90 {chat_p90:.1f}s、"
-                    f"最慢 {max(chat_secs):.1f}s。请检查 alwayson.py 的默认交互模型、Prompt 体积与 hop 链路。"
+                    f"近 {int(window_hours)}h router-chat 快速档 {len(fast_secs)} 次中位 {fast_med:.1f}s、P90 {fast_p90:.1f}s、"
+                    f"最慢 {max(fast_secs):.1f}s。请检查 alwayson.py 的 Prompt 体积与 hop 链路。"
                 ),
             })
-        elif chat_avg_thk > 3500.0:
+        elif len(fast_secs) >= 3 and chat_avg_thk > 3500.0:
             findings.append({
                 "code": "router_chat_thinking_bloat",
                 "severity": "high",
                 "propose": True,
                 "modules": ["alwayson.py"],
                 "title": f"压低 router-chat 首跳思考开销（均 {chat_avg_thk:.0f} thinking tokens）",
-                "summary": f"router-chat {len(chat_rows)} 次首跳均思考 {chat_avg_thk:.0f} tok（阈值 3500）",
+                "summary": f"router-chat 快速档 {len(chat_thks)} 次首跳均思考 {chat_avg_thk:.0f} tok（阈值 3500）",
                 "detail": (
-                    f"近 {int(window_hours)}h router-chat 共 {len(chat_rows)} 次首跳平均 thinking_tokens={chat_avg_thk:.0f}，"
-                    "说明交互首跳可能漂移到了高思考模型。请检查 alwayson.py 默认交互模型是否稳定在快速档（helium）。"
+                    f"近 {int(window_hours)}h router-chat 快速档 {len(chat_thks)} 次首跳平均 thinking_tokens={chat_avg_thk:.0f}，"
+                    "请检查快速档调用中是否重复检索工具或重复注入相同内容。"
                 ),
             })
 
@@ -367,8 +378,8 @@ def analyze_performance(
 
     # 4. Subsequent interactive chat hops (hop2 / synth) regression check
     for hop_mod in ("router-chat-hop2", "router-chat-synth"):
-        # Only inspect interactive lane for latency regression (deep selftask intentionally uses neon-xhigh)
-        rows = [r for r in ok_by_name.get(hop_mod, []) if str(r.get("lane") or "interactive") != "selftask"]
+        rows = [r for r in ok_by_name.get(hop_mod, [])
+                if str(r.get("lane") or "interactive") != "selftask" and _fast_chat_sample(r)]
         if len(rows) < 2:
             continue
         secs = [r["_seconds"] for r in rows]
@@ -396,7 +407,7 @@ def analyze_performance(
                 "detail": (
                     f"交互后续跳 {hop_mod} 近 {int(window_hours)}h 共 {len(rows)} 次（模型：{', '.join(models_used)}），"
                     f"中位 {med_s:.1f}s、P90 {p90_s:.1f}s、平均 thinking_tokens={avg_thk:.0f}。"
-                    "请检查 alwayson.py 的 followup_model 档位与回传结果截断长度，避免第二跳/汇总跳拖慢回复。"
+                    "请检查 alwayson.py 的工具回执是否重复回传，避免第二跳/汇总跳拖慢回复。"
                 ),
             })
 
@@ -453,6 +464,10 @@ def analyze_performance(
                     f"其中 {len(over_20m)} 次超过 20 分钟。建议核查该 worker 的模型分级、开工读文件轮次与下游工具并发。"
                 ),
             })
+
+    for finding in findings:
+        if finding["code"].startswith(("wechat_e2e_", "router_chat_", "module_timeouts_router_chat")):
+            finding["detail"] += CHAT_GUARD + "。"
 
     return {
         "window_hours": window_hours,
@@ -546,7 +561,7 @@ def run_nightly_perf_audit(
             expected=f["detail"] + "（纯代码与默认配置优化，不依赖写入运行态日志。）",
             modules=mods,
             acceptance=(
-                f"1) 在 {mod_list_str} 落地针对「{f['code']}」的性能/模型/上下文精简优化；"
+                f"1) 在 {mod_list_str} 落地针对「{f['code']}」的性能优化并遵守上述约束；"
                 "2) 在 tests/ 补充可离线复现与防回归的单元测试且全量通过，不破坏现有行为。"
             ),
             dedupe_key=f"perf:{f['code']}",

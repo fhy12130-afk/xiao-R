@@ -132,6 +132,50 @@ class Notifications(Sandbox):
         self.assertEqual(self.record()["notified_tier"], "high")
         self.assertTrue(self.poll(no_llm=True)["deduped"])
 
+    def test_decision_veto_skips_reviews_for_two_hours_only(self):
+        issue = "需要复核"
+        self.probe.return_value = snapshot(decision_issues=[issue])
+        with patch.object(patrol, "_call_agy", return_value={"notify": False}) as review:
+            self.poll()
+            self.assertEqual(self.record()["last_vetoed"], self.start)
+            self.assertNotIn("last_notified", self.record())
+            self.clock.return_value += 1200
+            self.assertTrue(self.poll()["deduped"])
+            review.assert_called_once()
+            self.probe.return_value = snapshot(high_issues=[issue])
+            self.assertFalse(self.poll()["deduped"])
+            self.assertEqual(review.call_count, 2)
+            self.probe.return_value = snapshot(decision_issues=[issue])
+            self.clock.return_value = self.start + 7200
+            review.return_value = {"notify": True, "wechat_text": "需要复核"}
+            self.push.side_effect = ["failed", "queued"]
+            self.assertEqual(self.poll()["push"], "failed")
+            self.assertEqual(self.poll()["push"], "queued")
+            self.assertEqual(review.call_count, 4)
+            self.assertNotIn("last_vetoed", self.record())
+
+    def test_mixed_evolution_and_disk_alerts_preserve_live_cooldown(self):
+        alert = dict(id="first", title="版本回滚", body="校验失败")
+        self.probe.return_value = dict(disk(), evolve_alerts_detail=[alert], unread_evolve_alerts=1,
+                                       decision_issues=[patrol._evolve_issue(alert)])
+        self.assertEqual(self.poll(no_llm=True)["push"], "sent")
+        self.assertIn("版本回滚", self.push.call_args.args[1])
+        self.clock.return_value += 1200
+        self.assertTrue(self.poll(no_llm=True)["deduped"])
+        next_alert = dict(alert, id="next", title="发布失败")
+        self.probe.return_value = dict(disk(), evolve_alerts_detail=[alert, next_alert], unread_evolve_alerts=2,
+                                       decision_issues=list(map(patrol._evolve_issue, [alert, next_alert])))
+        self.clock.return_value += 1200
+        self.assertEqual(self.poll(no_llm=True)["push"], "sent")
+        self.assertIn("发布失败", self.push.call_args.args[1])
+        self.assertNotIn("磁盘", self.push.call_args.args[1])
+        self.assertNotIn("版本回滚", self.push.call_args.args[1])
+        self.clock.return_value = self.start + 6 * 3600
+        self.assertEqual(self.poll(no_llm=True)["push"], "sent")
+        self.assertIn("磁盘 /scratch 已用 92%", self.push.call_args.args[1])
+        self.assertNotIn("版本回滚", self.push.call_args.args[1])
+        self.assertNotIn("发布失败", self.push.call_args.args[1])
+
     def test_quiet_hours_only_verified_urgent_fault_can_bypass_queue(self):
         self.cfg["patrol"]["quiet_hours"] = {"start": "23:00", "end": "09:00"}
         review = dict(notify=True, urgent=True, wechat_text="check", board_line="check")
@@ -771,7 +815,8 @@ class ModelRunner(Sandbox):
             self.assertEqual(first.kwargs["deadline"], retry.kwargs["deadline"])
             self.assertTrue(0 < first.kwargs["deadline"] - start < 300)
 
-    @unittest.skipUnless(sys.platform.startswith("linux"), "requires process groups and /proc")
+    @unittest.skipUnless(sys.platform.startswith("linux") or sys.platform == "darwin",
+                         "requires process groups and a supported liveness check")
     def test_hung_wrapper_and_orphaned_descendants_release_mode_lock(self):
         # Only launch an isolated sleeping interpreter. Never invoke the configured executable.
         spawn = subprocess.Popen
@@ -814,9 +859,12 @@ if sys.argv[2] == 'wait':
                 status = Path(f"/proc/{child}/stat")
                 for _ in range(100):
                     try:
-                        if status.read_text().split()[2] == "Z":
+                        if sys.platform == "darwin":
+                            # macOS has no /proc. Signal 0 checks existence without sending a signal.
+                            os.kill(child, 0)
+                        elif status.read_text().split()[2] == "Z":
                             break
-                    except FileNotFoundError:
+                    except (FileNotFoundError, ProcessLookupError):
                         break
                     time.sleep(0.01)
                 else:

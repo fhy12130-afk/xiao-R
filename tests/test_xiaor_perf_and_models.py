@@ -729,6 +729,44 @@ class PrivacyAndSideEffectGuardTests(_RouterCoreTestCase):
 
 
 class PerfAuditTests(_RouterCoreTestCase):
+    def test_deep_chat_excludes_fast_thresholds_but_preserves_latency_and_stall_diagnostics(self):
+        import perf_audit
+
+        now = 1800000000
+        guard = "严禁降级主对话模型（必须保持 gemini-4-neon-xhigh）或移除首跳 live_state / 会话快照"
+        with tempfile.TemporaryDirectory() as td:
+            usage, wx = Path(td) / "usage.jsonl", Path(td) / "wechat.log"
+            records = [
+                {"ts": now, "name": hop, "model": model, "seconds": 145, "status": "ok",
+                 "usage": {"thinking_tokens": 18000}}
+                for hop in ("router-chat", "router-chat-hop2", "router-chat-synth")
+                for model in ("gemini-4-neon-xhigh", "gemini-4-carbon-high", "gemini-4-neon-xhigh")
+            ]
+
+            def audit(seconds):
+                wx.write_text("\n".join(json.dumps({"ts": now, "event": "done", "seconds": s}) for s in seconds))
+                usage.write_text("\n".join(map(json.dumps, records)))
+                return perf_audit.analyze_performance(usage, wx, now=now)
+
+            report = audit([100, 150, 300])
+            self.assertEqual(report["chat_median_s"], 145)
+            self.assertEqual(report["findings"], [])
+            records.extend(dict(records[0], status="timeout") for _ in range(2))
+            records.extend(dict(records[0], steps=9, prompt_bytes=200000) for _ in range(2))
+            for seconds in ([100, 150.1, 300], [100, 150, 300.1]):
+                findings = audit(seconds)["findings"]
+                self.assertEqual({f["code"] for f in findings},
+                                 {"wechat_e2e_slow", "module_timeouts_router_chat",
+                                  "router_chat_step_thrashing", "router_chat_prompt_bloat"})
+                for f in findings:
+                    self.assertIn(guard, f["detail"])
+
+            # In a mixed rollout, the remaining three fast samples still have their own budget.
+            records = records[:9] + [dict(records[0], model="gemini-helium-high")] * 3
+            finding, = audit([100, 120, 200])["findings"]
+            self.assertEqual(finding["code"], "router_chat_slow")
+            self.assertIn(guard, finding["detail"])
+
     def test_detects_e2e_queueing_hop1_thinking_hop2_timeouts_overflow_and_failed_proposal_reopen(self):
         import perf_audit
 
@@ -746,19 +784,19 @@ class PerfAuditTests(_RouterCoreTestCase):
             usage_path = root / "usage.jsonl"
             records = [
                 # First-hop fast router-chat with 10,000 thinking tokens (even though seconds < 45!)
-                {"ts": now - 700, "name": "router-chat", "lane": "interactive", "model": "gemini-4-carbon-medium",
+                {"ts": now - 700, "name": "router-chat", "lane": "interactive", "model": "gemini-helium-high",
                  "status": "ok", "seconds": 30.0, "usage": {"thinking_tokens": 10000}},
-                {"ts": now - 680, "name": "router-chat", "lane": "interactive", "model": "gemini-4-carbon-medium",
+                {"ts": now - 680, "name": "router-chat", "lane": "interactive", "model": "gemini-helium-high",
                  "status": "ok", "seconds": 32.0, "usage": {"thinking_tokens": 10000}},
-                {"ts": now - 660, "name": "router-chat", "lane": "interactive", "model": "gemini-4-carbon-medium",
+                {"ts": now - 660, "name": "router-chat", "lane": "interactive", "model": "gemini-helium-high",
                  "status": "ok", "seconds": 28.0, "usage": {"thinking_tokens": 10000}},
                 # selftask timeout on router-chat-hop2 must NOT bleed into interactive timeout spike
                 {"ts": now - 650, "name": "router-chat-hop2", "lane": "selftask", "status": "timeout", "seconds": 300.0},
                 {"ts": now - 640, "name": "router-chat-hop2", "lane": "selftask", "status": "timeout", "seconds": 300.0},
                 # hop2 standalone slow degradation + malformed thinking_tokens ("N/A" & 10**400 OverflowError)
-                {"ts": now - 600, "name": "router-chat-hop2", "lane": "interactive", "model": "gemini-4-neon-xhigh",
+                {"ts": now - 600, "name": "router-chat-hop2", "lane": "interactive", "model": "gemini-helium-high",
                  "status": "ok", "seconds": 55.0, "usage": {"thinking_tokens": "N/A"}},
-                {"ts": now - 500, "name": "router-chat-hop2", "lane": "interactive", "model": "gemini-4-neon-xhigh",
+                {"ts": now - 500, "name": "router-chat-hop2", "lane": "interactive", "model": "gemini-helium-high",
                  "status": "ok", "seconds": 65.0, "usage": {"thinking_tokens": 10**400}},
                 # Repeated timeouts on router-brief
                 {"ts": now - 400, "name": "router-brief", "lane": "interactive", "model": "gemini-helium-high",
@@ -795,6 +833,9 @@ class PerfAuditTests(_RouterCoreTestCase):
             self.assertIn("wechat_e2e_slow", by_code)
             self.assertIn("router_chat_thinking_bloat", by_code)
             self.assertIn("router_chat_hop2_slow", by_code)
+            for code in ("wechat_e2e_slow", "router_chat_thinking_bloat", "router_chat_hop2_slow"):
+                self.assertIn("严禁降级主对话模型（必须保持 gemini-4-neon-xhigh）或移除首跳 live_state / 会话快照",
+                              by_code[code]["detail"])
             self.assertNotIn("module_timeouts_router_chat_hop2", by_code)
             self.assertIn("module_timeouts_router_brief", by_code)
             self.assertIn("fast_module_slow_router_inbox", by_code)
@@ -866,11 +907,11 @@ class PerfAuditTests(_RouterCoreTestCase):
 
             evolve_client.update_flag(root, "frozen", True, "test freeze")
             slow = [
-                {"ts": now - 300, "name": "router-chat", "model": "gemini-4-carbon-medium", "status": "ok",
+                {"ts": now - 300, "name": "router-chat", "model": "gemini-helium-high", "status": "ok",
                  "seconds": 95.0, "steps": 3, "prompt_bytes": 24000},
-                {"ts": now - 200, "name": "router-chat", "model": "gemini-4-carbon-medium", "status": "ok",
+                {"ts": now - 200, "name": "router-chat", "model": "gemini-helium-high", "status": "ok",
                  "seconds": 100.0, "steps": 3, "prompt_bytes": 24000},
-                {"ts": now - 100, "name": "router-chat", "model": "gemini-4-carbon-medium", "status": "ok",
+                {"ts": now - 100, "name": "router-chat", "model": "gemini-helium-high", "status": "ok",
                  "seconds": 110.0, "steps": 3, "prompt_bytes": 24000},
             ]
             usage_path.write_text("\n".join(json.dumps(r) for r in slow) + "\n", encoding="utf-8")

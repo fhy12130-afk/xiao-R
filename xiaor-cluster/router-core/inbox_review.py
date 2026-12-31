@@ -28,7 +28,7 @@ from router_core import (
     tool,
     tool_spec,
 )
-from session_history import model_request, recent_wechat
+from session_history import model_request, recent_wechat, record_proactive_turn
 
 SEND = tool_spec(
     "send_to_owner",
@@ -503,13 +503,11 @@ def _guard_passthrough(text, kiro_refs, kiro_only):
 
 
 def _checked_message(msg, evidence):
-    text = guard_report_reply(msg, evidence["reports"], evidence["question"])
+    text = guard_report_reply(alwayson._unwrap_inbox_message(msg), evidence["reports"], evidence["question"])
     if "kiro_refs" in evidence:
         text = _guard_passthrough(text, evidence["kiro_refs"], evidence["kiro_only"])
     text = casebook.with_sampling_alerts(text, evidence.get("sampling_alerts"))
-    if len(text.encode()) > 1800:
-        text = text.encode()[:1797].decode(errors="ignore") + "…"
-    return text
+    return alwayson._unwrap_inbox_message(text)
 
 
 def review_claude(c, sid, prepared=None):
@@ -555,8 +553,8 @@ def review_claude(c, sid, prepared=None):
         for call in calls:
             name, args = call["name"], call["input"]
             if name == "send_to_owner" and len(calls) == 1:
-                text = args.get("text", "").strip()
-                if text and len(text.encode()) <= 1800:
+                if args.get("text"):
+                    text = alwayson._unwrap_inbox_message(args["text"])
                     return text if prepared else _checked_message(text, evidence)
             result = "请先查完资料，再单独调用发送工具；正文限 1800 字节。"
             if name in reads:
@@ -646,9 +644,18 @@ def _run_batch(c, sid):
             reviewed_all_open = _only_open_requests(c, sid)
         elif state != "outbox":
             return
+        else:
+            # Older drafts (including HTTP retries) may predate the protocol guard.
+            clean = alwayson._unwrap_inbox_message(text)
+            if clean != text or not clean:
+                c.execute("update inbox_batch set state=?,message=? where id=?",
+                          ("outbox" if clean else "quiet", clean, sid))
+                if not clean:
+                    return True
+                text = clean
     if state != "outbox":
         try:
-            text = review(c, sid)
+            text = alwayson._unwrap_inbox_message(review(c, sid))
         except Exception as exc:  # noqa: BLE001 - persist the bounded retry at the batch boundary
             with c:
                 c.execute(
@@ -724,8 +731,10 @@ def _run_batch(c, sid):
     window_deferred = False
     try:
         reply = send(text)
-        state = "sent" if reply.get("status") == "ok" else "unknown"
         detail = str(reply.get("status", ""))[:80]
+        state = "sent" if detail in ("ok", "sent") else "unknown"
+        if detail in ("queued", "partial_queued", "deferred_retry"):
+            state = detail
         if state == "sent":
             alwayson._clear_wechat_window_block(c, ack_alert=True, expected_mtime=pre_mtime)
     except urllib.error.HTTPError as exc:
@@ -754,6 +763,8 @@ def _run_batch(c, sid):
                 "update inbox_batch set state=?,detail=?,sent_at=? where id=?",
                 (state, detail, int(time.time()) if state == "sent" else None, sid)
             )
+            if state in ("sent", "queued", "partial_queued", "deferred_retry"):
+                record_proactive_turn(c, text, delivered=state == "sent")
     print("inbox delivery", sid, state, flush=True)
 
 

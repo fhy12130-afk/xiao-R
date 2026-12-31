@@ -550,6 +550,8 @@ def test_candidate(snapshot, expected_sha=None):
     if ok:
         public = verify_public_repo_ci(snapshot)
         ok = public["ok"]
+        if not ok and public_ci.is_ci_infra_error(public["output"]):
+            raise StagingUnavailable(redact(public["output"]))
         if public["output"]:
             # Keep contract failures last so process_code feeds them back on the same worktree.
             out_text += "\n" + public["output"]
@@ -626,11 +628,12 @@ def _collect_review_feedback(review_dir, verdict, review_round, max_rounds):
                 if v != "pass" or reason:
                     parts.append(f"[{label} verdict={v}]\n{reason[:4500]}")
     # If any reviewer was unavailable and NO reviewer raised a substantive block/warn, retry review later instead of rewriting code.
-    has_substantive_objection = any(v in {"block", "warn"} for v in verdicts_seen)
+    has_substantive_objection = (verdict.get("decision") in {"block", "warn"}
+                                 or any(v in {"block", "warn"} for v in verdicts_seen))
     has_unavailable = any(v == "unavailable" for v in verdicts_seen)
     if has_unavailable and not has_substantive_objection:
         return "", True
-    if len(parts) == 1 and isinstance(verdict, dict) and verdict.get("reason"):
+    if verdict.get("reason"):
         parts.append(redact(str(verdict["reason"])[:4500]))
     if len(parts) == 1:
         parts.append("Reviewers did not return pass; ensure every acceptance criterion has explicit unit test coverage.")
@@ -650,6 +653,24 @@ def _call_reviewer(reviewer, home, review, snapshot, *, suppress_pending_alert):
     return reviewer(home, "code", **kwargs)
 
 
+def _hard_block(verdict):
+    reason = str(verdict.get("reason", "")).lstrip().lower()
+    return verdict.get("static_block") or reason.startswith(("staticblock", "protected", "unauthorized"))
+
+
+def _max_review_rounds(home, policy):
+    rounds = (policy.get("review") or {}).get("max_review_rounds", 4)
+    if rounds == 3:
+        # load_policy fills omitted keys with the legacy 3. Preserve an explicit 3.
+        for name in ("policy.json", "policy.default.json"):
+            configured = releases._json(home / "router/protected" / name, None)
+            if configured is not None:
+                if "max_review_rounds" not in configured.get("review", {}):
+                    rounds = 4
+                break
+    return max(1, min(5, int(rounds)))
+
+
 def process_code(home, proposal, review, worktree, policy, ignore_window, executor, tester, reviewer,
                  *, resume_state=None):
     repo = home / "router/core-repo"
@@ -659,15 +680,13 @@ def process_code(home, proposal, review, worktree, policy, ignore_window, execut
     if repo.resolve() != repo or worktree.parent.resolve() != worktree.parent:
         raise ValueError("Invalid internal repository or worktree directory")
     baseline = git(repo, "rev-parse", "HEAD").decode().strip()
+    max_review_rounds = _max_review_rounds(home, policy)
     git(repo, "worktree", "add", "-b", "evolve/" + worktree.name, str(worktree), baseline)
-    max_review_rounds = max(1, min(5, int((policy.get("review") or {}).get("max_review_rounds", 3))))
     max_total_execs = max(3, max_review_rounds * 3)
     feedback = ""
     total_execs = 0
     seen_shas = {}
     run_tag = uuid.uuid4().hex[:6]
-    last_commit = ""
-    last_sha = ""
     start_round = 1
     resume_candidate = None
     if isinstance(resume_state, dict) and resume_state.get("pending_baseline") == baseline:
@@ -736,7 +755,11 @@ def process_code(home, proposal, review, worktree, policy, ignore_window, execut
                         except (OSError, subprocess.TimeoutExpired) as error:
                             tests = {"ok": False, "output": "Test infrastructure error: " + type(error).__name__}
                         if tests.get("ok") is not True:
-                            feedback = redact(str(tests.get("output", "Tests failed"))[-12000:])
+                            output = str(tests.get("output", "Tests failed"))
+                            # Injected testers can return a raw public gate failure without running test_candidate.
+                            if tester is not test_candidate and public_ci.is_ci_infra_error(output):
+                                raise StagingUnavailable(redact(output[-12000:]))
+                            feedback = redact(output[-12000:])
                             candidate_tmp.cleanup()
                             candidate_tmp = None
                             continue
@@ -751,11 +774,7 @@ def process_code(home, proposal, review, worktree, policy, ignore_window, execut
                 if review_round > start_round and sha in seen_shas:
                     prev = seen_shas[sha]
                     _restore_review_archive(review, prev["archive"])
-                    releases.append_alert(
-                        home, "warning", "review_pending", "复核待确认",
-                        f"{review.name} round={prev['round']}/{max_review_rounds} stalled_identical_sha archive={prev['archive']}",
-                    )
-                    return {"status": "pending_user", "review": review.name, "commit": prev["commit"],
+                    return {"status": "deferred_unapproved", "review": review.name, "commit": prev["commit"],
                             "sha": sha, "review_rounds": review_round - 1, "attempts": total_execs,
                             "matched_round": prev["round"], "matched_archive": prev["archive"],
                             "reason": "stalled_identical_sha"}
@@ -774,12 +793,7 @@ def process_code(home, proposal, review, worktree, policy, ignore_window, execut
                              "user.email=evolver@localhost", "commit-tree", sha, "-p", baseline,
                              "-m", f"Review {proposal['id']} round {review_round}").decode().strip()
                 git(repo, "update-ref", "refs/heads/evolve/" + worktree.name, commit)
-                last_commit, last_sha = commit, sha
-
-                verdict = _call_reviewer(
-                    reviewer, home, review, snapshot,
-                    suppress_pending_alert=(review_round < max_review_rounds),
-                )
+                verdict = _call_reviewer(reviewer, home, review, snapshot, suppress_pending_alert=True)
                 archive_name = _archive_review_round(review, review_round, run_tag)
                 seen_shas[sha] = {"commit": commit, "round": review_round, "archive": archive_name}
 
@@ -808,11 +822,11 @@ def process_code(home, proposal, review, worktree, policy, ignore_window, execut
                                         allow_outside_window=ignore_window, review_decision_path=review_path)
                     return {"status": "deployed", "sha": sha, "attempts": total_execs,
                             "review_rounds": review_round}
-                if verdict.get("decision") == "block":
+                if verdict.get("decision") == "block" and _hard_block(verdict):
                     return {"status": "block", "review": review.name, "commit": commit,
                             "sha": sha, "review_rounds": review_round, "reason": verdict.get("reason", "")}
 
-                # Review returned pending_user: feed structured reviewer critiques back into Codex for another round.
+                # Model objections are actionable whether reported as block or pending_user.
                 review_feedback, all_unavailable = _collect_review_feedback(
                     review, verdict, review_round, max_review_rounds
                 )
@@ -827,24 +841,22 @@ def process_code(home, proposal, review, worktree, policy, ignore_window, execut
                 if review_round < max_review_rounds:
                     feedback = review_feedback
                     continue
-                return {"status": verdict.get("decision", "pending_user"), "review": review.name,
+                return {"status": "deferred_unapproved", "reason": "max_review_rounds", "review": review.name,
                         "commit": commit, "sha": sha, "review_rounds": review_round, "attempts": total_execs}
             finally:
                 if candidate_tmp is not None:
                     candidate_tmp.cleanup()
-        return {"status": "pending_user", "review": review.name, "commit": last_commit,
-                "sha": last_sha, "review_rounds": max_review_rounds, "attempts": total_execs}
     finally:
         # Review evidence and the blob tree survive in reviews/ and the internal Git store.
         git(repo, "worktree", "remove", "--force", str(worktree))
 
 
-def _archive_inbox_proposal(ev, identifier):
-    """Move a deployed proposal out of inbox/ into inbox_archive/ without overwriting existing files."""
+def _archive_inbox_proposal(ev, identifier, *, deferred=False):
+    """Move a completed proposal out of inbox/ without overwriting existing files."""
     src = ev / "inbox" / (identifier + ".md")
     if not src.is_file() or src.is_symlink():
         return
-    archive_dir = ev / "inbox_archive"
+    archive_dir = ev / ("inbox_deferred" if deferred else "inbox_archive")
     archive_dir.mkdir(parents=True, exist_ok=True)
     if archive_dir.is_symlink() or archive_dir.resolve() != archive_dir:
         return
@@ -854,7 +866,46 @@ def _archive_inbox_proposal(ev, identifier):
     try:
         os.replace(src, dest)
     except OSError:
-        pass
+        if deferred:
+            raise
+
+
+def _finish_deferred(home, ev, record):
+    identifier = valid_id(record["id"])
+    # The public alert API creates unread alerts and only accepts predefined kinds.
+    # Write an already-acked audit row under the same lock, idempotently on recovery.
+    with releases.layout_lock(home):
+        now = releases._stamp()
+        releases._add_records(ev / "alerts.jsonl", [{
+            "id": f"evolve-deferred-{identifier}", "ts": now, "level": "info", "kind": "evolve_deferred",
+            "title": "自迭代提案暂缓", "body": f"{identifier} {record.get('reason', '')}",
+            "acked": True, "acked_at": now,
+        }])
+        _archive_inbox_proposal(ev, identifier, deferred=True)
+
+
+def _save_plan(home, plans, record):
+    identifier = record["id"]
+    releases.atomic_write_json(plans / (identifier + ".json"), record)
+    if record["status"] == "deployed":
+        _archive_inbox_proposal(plans.parent, identifier)
+    elif record["status"] == "deferred_unapproved":
+        _finish_deferred(home, plans.parent, record)
+    elif record["status"] == "failed":
+        releases.record_proposal_failure(home, identifier, record.get("reason", "Tests failed")[:500])
+
+
+def _review_exhausted(review, verdict):
+    """A crash after the final review must not restart the entire revision loop."""
+    try:
+        req = releases._json(review / "req.json", {})
+        current, limit = req["review_round"], req["max_review_rounds"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    if type(current) is not int or type(limit) is not int or current < limit:
+        return False
+    _, unavailable = _collect_review_feedback(review, verdict, current, limit)
+    return not unavailable
 
 
 def recover_claims(home, plans, records, dry_run):
@@ -876,33 +927,25 @@ def recover_claims(home, plans, records, dry_run):
             except (OSError, ValueError):
                 verdict = None
             if not isinstance(verdict, dict):
-                verdict = {"decision": "block"}
-            if not verdict.get("simulated") and verdict.get("decision") == "block":
+                verdict = {"decision": "block", "static_block": True}
+            decision = verdict.get("decision")
+            if verdict.get("simulated") or verdict.get("mock"):
+                record.update(status="simulated", review=identifier)
+            elif decision == "block" and _hard_block(verdict):
                 record.update(status="block", review=identifier)
-            elif not verdict.get("simulated") and verdict.get("decision") == "pending_user":
-                if verdict.get("alert_emitted") is False:
-                    if record.get("interruptions", 0) < 2:
-                        record.update(status="retry_ready", interruptions=record.get("interruptions", 0) + 1)
-                    else:
-                        if not dry_run:
-                            releases.append_alert(
-                                home, "warning", "review_pending", "复核待确认",
-                                f"{identifier} recovered_after_interrupted_revision",
-                            )
-                        record.update(status="pending_user", review=identifier)
-                else:
-                    record.update(status="pending_user", review=identifier)
+            elif decision in {"pending_user", "block"} and (
+                verdict.get("alert_emitted") or record.get("interruptions", 0) >= 2
+                or _review_exhausted(file.parent, verdict)
+            ):
+                record.update(status="deferred_unapproved", review=identifier,
+                              reason="recovered_after_interrupted_revision")
             elif record.get("interruptions", 0) < 2:
                 # Keep the interrupted worktree for diagnosis and start on a clean branch.
                 record.update(status="retry_ready", interruptions=record.get("interruptions", 0) + 1)
             else:
                 record.update(status="failed", reason="worker interrupted three times")
         if not dry_run:
-            releases.atomic_write_json(plans / (identifier + ".json"), record)
-            if record["status"] == "deployed":
-                _archive_inbox_proposal(plans.parent, identifier)
-            if record["status"] == "failed":
-                releases.record_proposal_failure(home, identifier, record["reason"])
+            _save_plan(home, plans, record)
 
 
 def run_once(home, *, dry_run=False, ignore_window=False, executor=None, tester=None, reviewer=None):
@@ -917,7 +960,7 @@ def run_once(home, *, dry_run=False, ignore_window=False, executor=None, tester=
             return {"status": reason}
         day = datetime.now(ZoneInfo(policy["publish_window"]["timezone"])).date().isoformat()
         plans = ev / "plans"
-        if any((ev / name).resolve() != ev / name for name in ("plans", "reviews", "inbox")):
+        if any((ev / name).resolve() != ev / name for name in ("plans", "reviews", "inbox", "inbox_deferred")):
             raise ValueError("invalid runner directory")
         if not dry_run:
             plans.mkdir(exist_ok=True)
@@ -942,6 +985,9 @@ def run_once(home, *, dry_run=False, ignore_window=False, executor=None, tester=
                 return {"status": reason, "results": results}
             old = records.get(path.stem, {})
             if old and old.get("status") != "retry_ready":
+                if not dry_run and old["status"] == "deferred_unapproved":
+                    # The previous process may have stopped between saving the plan and moving the file.
+                    _finish_deferred(home, ev, old)
                 continue
             reserved = old.get("day") == day
             status = releases.get_status(home)
@@ -996,14 +1042,10 @@ def run_once(home, *, dry_run=False, ignore_window=False, executor=None, tester=
             used += int(not reserved)
             result.update(id=identifier, day=day)
             if not dry_run:
-                if result["status"] == "failed":
-                    releases.record_proposal_failure(home, identifier, result.get("reason", "Tests failed")[:500])
                 transient = {"frozen", "baseline_changed", "outside_window", "stage_gated", "circuit_open",
                              "review_unavailable", "codex_paused"}
                 saved = dict(result, status="retry_ready", reason=result["status"]) if result["status"] in transient else result
-                releases.atomic_write_json(plans / (identifier + ".json"), saved)
-                if result["status"] == "deployed":
-                    _archive_inbox_proposal(ev, identifier)
+                _save_plan(home, plans, saved)
             results.append(result)
         return {"status": "done", "results": results}
 

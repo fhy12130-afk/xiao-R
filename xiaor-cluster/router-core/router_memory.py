@@ -5,6 +5,7 @@ import sqlite3
 import os
 import tempfile
 from pathlib import Path
+from string import ascii_uppercase
 import time
 from datetime import datetime
 
@@ -14,7 +15,17 @@ import person_store
 import xiaor_config as xc
 
 
-OPTION_REPLY = re.compile(r"\s*(?:选(?:择)?[ \t]*)?([A-Za-z])\s*")
+# decision_review.resolve_option reads group 1 as the selected letter.
+OPTION_REPLY = re.compile(r"\s*(?:(?:选择?|执行)[ \t]*)?([A-Za-z])(?:吧)?[。！!]?\s*")
+_NUMBER_REPLY = re.compile(r"\s*([1-9]|1\d|2[0-6])[ \t]*(?:处理一下|处理|执行|办理)吧?[。！!]?\s*")
+_ALL_REPLY = re.compile(r"\s*(?:都|全部)(?:执行|处理)吧?[。！!]?\s*")
+_NUMBER_LABEL = re.compile(
+    r"(?m)(?:^|(?<=[；;。]))([ \t]*(?:[-*•][ \t]+)?(?:方案[ \t]*)?[（(]?)([1-9]\d?)(?=[：:、.．)）](?!\d))"
+)
+
+
+def is_option_reply(text):
+    return bool(OPTION_REPLY.fullmatch(text) or _NUMBER_REPLY.fullmatch(text) or _ALL_REPLY.fullmatch(text))
 
 
 def initialize(c):
@@ -161,16 +172,63 @@ def record_fact(c, subject, quote, source, recorded=None):
     subject, quote = subject.strip(), quote.strip()
     if not subject or not quote or len(subject)>160 or len(quote)>600:
         raise ValueError("事实需要明确主题和简短的用户原话")
-    if OPTION_REPLY.fullmatch(quote) or source.startswith("选项确认/"):
+    if source.startswith("选项确认/"):
         raise ValueError("选项确认需要上一轮待选方案的完整原文")
+    if is_option_reply(quote):
+        # Direct tool calls do not pass through ask's WeChat log resolver.
+        # Bind only to the last turn in this conversation, never an older menu.
+        channel, _, sid = source.partition("/")
+        if channel in {"wechat", "mac", "workbench", "terminal"} and sid and not sid.startswith("self-"):
+            row = c.execute("select id,role,text from turns where sid=? order by id desc limit 1", (sid,)).fetchone()
+            if row:
+                history = [{"role": row[1], "content": row[2]}]
+                if sid == "wechat-owner":
+                    from session_history import supplement_wechat_notices
+
+                    supplement_wechat_notices(c, history, wechat_log=False, received_ts=None)
+                fact = record_option_confirmation(c, history, quote, source, row[0])
+                if fact:
+                    return fact
+        raise ValueError("单独的选项回复需要上一轮待选方案的完整原文")
     return _store_fact(c, subject, quote, source, recorded)
+
+
+def _resolve_confirmation(history, user_reply, turn_id):
+    from decision_review import resolve_option
+
+    if OPTION_REPLY.fullmatch(user_reply):
+        return resolve_option(history, user_reply, turn_id)
+    number = _NUMBER_REPLY.fullmatch(user_reply)
+    if not history or not (number or _ALL_REPLY.fullmatch(user_reply)):
+        return None
+    offer = history[-1].get("content")
+    if not isinstance(offer, str):
+        return None
+    # Normalize only explicit, contiguous numbered labels for the existing
+    # resolver. Preserve its closed/proactive/ambiguous-menu checks and store
+    # the original wording (including any restrictions), never model text.
+    labels = list(_NUMBER_LABEL.finditer(offer))
+    if number and not labels:
+        return None  # A displayed numeric reference never selects a letter.
+    if labels:
+        if not 2 <= len(labels) <= 26 or any(int(m[2]) != i for i, m in enumerate(labels, 1)):
+            return None
+        normalized = _NUMBER_LABEL.sub(lambda m: m[1] + ascii_uppercase[int(m[2]) - 1], offer)
+        history = [dict(history[-1], content=normalized)]
+    letter = ascii_uppercase[int(number[1]) - 1] if number else "A"
+    evidence = resolve_option(history, letter, turn_id)
+    if evidence:
+        evidence["user_reply"] = user_reply
+        if not number:
+            evidence["resolved_option_quote"] = offer
+        else:
+            evidence["resolved_option_quote"] = evidence["resolved_option_quote"].replace(letter, number[1], 1)
+    return evidence
 
 
 def record_option_confirmation(c, history, user_reply, source, turn_id):
     """Only the resolver can supply option evidence, never model tool arguments."""
-    from decision_review import resolve_option
-
-    evidence = resolve_option(history, user_reply, turn_id)
+    evidence = _resolve_confirmation(history, user_reply, turn_id)
     if not evidence:
         return None
     option = evidence["resolved_option_quote"]

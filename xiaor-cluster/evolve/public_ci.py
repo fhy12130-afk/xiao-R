@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import pwd
 import re
 import shutil
 import subprocess
@@ -30,9 +31,25 @@ NO_PYTEST = "Public CI gate failed-closed: no Python interpreter with pytest ava
 
 
 def _ci_env(tmp: str, python: str) -> dict[str, str]:
-    # Include the CI venv for python3 and the standard macOS/Linux Node locations.
+    # HOME stays isolated. Only add the host's tool directories, not its entire PATH.
+    try:
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+    except (KeyError, OSError):
+        home = Path(os.path.expanduser("~"))
+    paths = [
+        str(Path(python).parent),
+        str(home / "opt/bin"),
+        str(home / "opt/node/bin"),
+        str(home / ".npm-global/bin"),
+        str(home / ".local/bin"),
+    ]
+    for tool in ("node", "ruff"):
+        executable = shutil.which(tool)
+        if executable:
+            paths.append(str(Path(executable).absolute().parent))
+    paths.extend((*os.defpath.split(os.pathsep), "/usr/local/bin", "/opt/homebrew/bin"))
     return {
-        "PATH": os.pathsep.join((str(Path(python).parent), os.defpath, "/usr/local/bin", "/opt/homebrew/bin")),
+        "PATH": os.pathsep.join(dict.fromkeys(paths)),
         "HOME": tmp,
         "TMPDIR": tmp,
         "XIAOR_SKIP_PUBLIC_CI_GATE": "1",
@@ -40,6 +57,14 @@ def _ci_env(tmp: str, python: str) -> dict[str, str]:
         "PYTHONDONTWRITEBYTECODE": "1",
         "PYTHONIOENCODING": "utf-8",
     }
+
+
+def is_ci_infra_error(output: str) -> bool:
+    """Identify setup failures that editing a router candidate cannot fix."""
+    if any(line.strip() == "NO_PYTEST" or line.lstrip().startswith("Public CI gate failed-closed")
+           for line in output.splitlines()):
+        return True
+    return "No such file or directory: 'node'" in output and not shutil.which("node")
 
 
 def find_ci_python(home: Path, repo: Path) -> str:

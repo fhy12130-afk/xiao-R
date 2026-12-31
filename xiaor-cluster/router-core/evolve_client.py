@@ -505,7 +505,7 @@ def unread_alerts(home, *, exclude_kinds=(), levels=None, limit=20, truncate=Tru
         alerts = _iter_unread_alerts(home, exclude_kinds, levels)
         recent = deque(alerts, maxlen=None if limit is None else max(0, limit))
     return [
-        {"id": row.get("id", ""), "ts": row.get("ts", ""), "level": row.get("level", ""),
+        {"id": row.get("id") or row.get("alert_id", ""), "ts": row.get("ts", ""), "level": row.get("level", ""),
          "kind": row.get("kind", ""), "title": str(row.get("title") or "")[:160 if truncate else None],
          "body": str(row.get("body") or "")[:240 if truncate else None]}
         for row in recent
@@ -589,6 +589,18 @@ def ack_alerts_by_kind(home, kind, *, alert_ids=None):
         alert_ids = {value for value in alert_ids if isinstance(value, str) and value}
         if not alert_ids:
             return 0
+    return _ack_alerts(home, kind=kind_s, alert_ids=alert_ids)
+
+
+def ack_evolve_alert(home, alert_id):
+    """Owner command and Router tool share the same single-ID or explicit all operation."""
+    if not isinstance(alert_id, str) or not re.fullmatch(r"\S+", alert_id.strip()):
+        raise ValueError("请指定一条告警 ID 或 all")
+    target = alert_id.strip()
+    return _ack_alerts(home, kind=None, alert_ids=None if target == "all" else {target})
+
+
+def _ack_alerts(home, *, kind, alert_ids):
     with _lock(home):
         path = _data(home, "evolve", "alerts.jsonl")
         if not path.exists():
@@ -614,8 +626,9 @@ def ack_alerts_by_kind(home, kind, *, alert_ids=None):
                         row = parsed
                 except (UnicodeDecodeError, ValueError):
                     row = None
-            if (row is not None and row.get("kind") == kind_s
-                    and (alert_ids is None or (isinstance(row.get("id"), str) and row["id"] in alert_ids))
+            row_id = (row.get("id") or row.get("alert_id")) if row else None
+            if (row is not None and (kind is None or row.get("kind") == kind)
+                    and (alert_ids is None or (isinstance(row_id, str) and row_id in alert_ids))
                     and _is_unread_alert(row, set())):
                 row["acked"] = True
                 row["acked_at"] = stamp
@@ -648,6 +661,8 @@ def format_evolve_status(home):
 
 
 def _format_evolve_status_unlocked(home):
+    from alwayson import _brief_evidence
+
     router = Path(home) / "router"
     flags = _read_flags_unlocked(home)
     evolve = _data(home, "evolve")
@@ -662,11 +677,36 @@ def _format_evolve_status_unlocked(home):
     for key, label in (("frozen", "冻结"), ("blind", "盲模式")):
         reason = flags.get(key + "_reason", "") if flags[key] else ""
         lines.append(f"{label} ({key}) {'开启' if flags[key] else '关闭'} {reason}".rstrip())
+    alerts = deque(maxlen=5)
+    unread = 0
+    for unread, alert in enumerate(_iter_unread_alerts(home, (), None), 1):
+        alerts.append(alert)
     lines += ["观察期 " + observation,
               f"待处理提案 {pending}",
               f"待审技能草稿 {len(list(_data(home, 'skills', '_draft').glob('*/SKILL.md')))}",
-              f"未读告警 {_unread_alert_count_unlocked(home)}",
-              "最近发布/回滚 " + ("\n" + "\n".join(_release_line(r) for r in recent) if recent else "无")]
+              f"未读告警 {unread}"]
+    if alerts:
+        lines.append("确认告警用 /evolve ack <alert_id|all>")
+        for alert in reversed(alerts):
+            alert_id = alert.get("id") or alert.get("alert_id") or "无编号"
+            lines.append(_brief_evidence(f"{alert_id}  {alert.get('title') or alert.get('kind') or ''}", 120))
+    lines.append("最近发布/回滚 " + ("\n" + "\n".join(_release_line(r) for r in recent) if recent else "无"))
+    groups = {"pending_user": [], "deferred_unapproved": []}
+    for path in sorted(_data(home, "evolve", "plans").glob("*.json"), reverse=True):
+        if path.is_symlink() or not path.is_file():
+            continue
+        try:
+            plan = _json(path, {})
+        except (OSError, ValueError):
+            continue
+        status = plan.get("status") if isinstance(plan, dict) else None
+        if isinstance(status, str) and status in groups:
+            plan_id = plan.get("id") or path.stem
+            groups[status].append(_brief_evidence(f"{plan_id}  {plan.get('title') or ''}", 120))
+    for status, label in (("pending_user", "待确认提案"), ("deferred_unapproved", "未获批准已暂缓提案")):
+        if entries := groups[status]:
+            lines.append(f"{label} {len(entries)}（{status}）")
+            lines.extend(entries[:5])
     approved = _json(evolve / ".proposal-count.json", {}).get("approved", {})
     plans = [p for p in sorted((evolve / "plans").glob("*.md"), reverse=True)
              if p.stem not in approved and not p.is_symlink()]
@@ -794,10 +834,13 @@ def handle_owner_command(cmd, args, home, state_dir=None, core_dir=None):
             if not args:
                 return format_evolve_status(home)
             words = args.split()
+            if len(words) == 2 and words[0] == "ack":
+                count = ack_evolve_alert(home, words[1])
+                return f"已确认 {count} 条演进告警。" if count else "没有匹配的未读演进告警。"
             if len(words) == 2 and words[0] == "approve-plan":
                 result = approve_goal_plan(home, words[1])
                 return ("方案已转为提案 " + result["id"]) if result["ok"] else result["error"]
-            return "用法：/evolve 或 /evolve approve-plan <id>"
+            return "用法：/evolve、/evolve ack <alert_id|all> 或 /evolve approve-plan <id>"
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         return f"{cmd} 失败：{exc}"
     return None

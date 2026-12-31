@@ -521,6 +521,63 @@ def proactive_wechat(cfg, since, until):
             continue
 
 
+def record_proactive_turn(c, text, *, now=None, delivered=True):
+    """Record acceptance once, independently of later pending-message retries."""
+    if not isinstance(text, str) or not (body := text.strip()) or body.startswith("[SILENT]"):
+        return
+    with contextlib.suppress(Exception):
+        stamp = int(time.time() if now is None else now)
+        # Never commit or roll back an enclosing outbox transaction.
+        with contextlib.nullcontext() if c.in_transaction else c:
+            row = c.execute(
+                """insert into turns(sid,role,text,ts)
+                   select 'wechat-owner','assistant',?,?
+                   where not exists (
+                       select 1 from (select role,text,ts from turns where sid='wechat-owner'
+                                      order by rowid desc limit 1)
+                       where role='assistant' and text=? and ts>? and ts<=?
+                   )""",
+                (body, stamp, body, stamp - 300, stamp),
+            )
+            if row.rowcount:
+                with contextlib.suppress(sqlite3.Error):
+                    from alwayson import record_wechat_event
+
+                    record_wechat_event(c, "notice" if delivered else "pending_notice", body)
+
+
+def supplement_wechat_notices(c, messages, *, wechat_log, received_ts):
+    """Bridge delayed gateway logs without treating queued alerts as delivered offers."""
+    from alwayson import _wechat_text_parts, parse_ts_epoch
+
+    with contextlib.suppress(sqlite3.Error):
+        notices = dict(c.execute(
+            "select body,kind from wechat_chat_events where kind in ('notice','pending_notice') order by seq"
+        ))
+        if not notices:
+            return
+        if not wechat_log:
+            for msg in messages:
+                if msg["role"] == "assistant" and msg["content"] in notices:
+                    msg["_proactive"] = True
+            return
+        latest = parse_ts_epoch(messages[-1].get("_ts")) if messages else None
+        logged = {m["content"].strip() for m in messages if m["role"] == "assistant"}
+        rows = c.execute(
+            """select role,text,ts from turns where sid='wechat-owner'
+               order by rowid desc limit 6"""
+        ).fetchall()
+        added = []
+        for role, body, stamp in rows:
+            if role != "assistant" or body not in notices:
+                break
+            if not stamp or stamp < (latest or 0) or stamp > received_ts or notices[body] != "notice":
+                continue
+            if body not in logged and not any(part in logged for _, part in _wechat_text_parts(body)):
+                added.append({"role": "assistant", "content": body, "_ts": stamp, "_proactive": True})
+        messages.extend(reversed(added))
+
+
 def recent_wechat(max_items=32, max_chars=32000, cfg=None, *, redact=None):
     """Read owner exchanges in append order. Prompt callers can redact before clipping.
 

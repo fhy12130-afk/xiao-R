@@ -488,6 +488,8 @@ TOOLS = [
                            "description": "相对模块路径列表：router 核心文件直接写文件名（如 router_core.py、person_store.py），其余写相对路径（如 workbench/backend/main.py）；不要写绝对路径或 router/current/、protected/"},
                "acceptance": "验收标准", "risk": {"type": "string", "enum": ["low", "medium", "high"],
                                                   "description": "风险等级 low、medium 或 high"}}, optional=("risk",)),
+    tool_spec("ack_evolve_alert", "确认已处理或已过时的 Router 演进告警。仅在主人明确指示或已核实闭环时使用，不批准提案。",
+              {"alert_id": "演进告警 ID，主人明确要求全部确认时才传 all"}),
     tool_spec("draft_skill", "保存待审技能草稿",
               {"name": "小写英文技能名", "content": "完整 SKILL.md", "trigger": "触发原因"}, optional=("trigger",)),
     tool_spec("save_goal_plan", "保存六段目标调研报告，等主人拍板",
@@ -556,7 +558,7 @@ TOOLS = [
             "escalate": "需请用户判断的具体情形",
         },
     ),
-    tool_spec("record_fact", "记录当前用户明确陈述的已发生事实，直接归档，不派工", {"subject":"含对象的事项名","quote":"当前用户的明确事实原话"}),
+    tool_spec("record_fact", "归档用户明确陈述的事实或已核实的选项确认，不派工。确认不代表已执行", {"subject":"含对象的事项名","quote":"当前用户原话，短确认照抄，勿改写成方案内容"}),
     tool_spec("recall", "按主题查长期偏好、以往实际决定和长期记忆片段，可换同义词或 worker 名再查", {"query": "简短关键词"}),
     tool_spec("memory_search", "在长期记忆库里检索切片（历史微信对话、共享记忆文档、工作区笔记、日记、事实、规则），返回带出处的片段。回忆“之前怎么定的/配置在哪/上次聊过什么”时先用它，关键词可换同义词多查几次",
               {"query": "关键词或短句",
@@ -574,7 +576,7 @@ TOOLS = [
               {"text": "一句独立可懂的要点（≤80 字）",
                "kind": {"type": "string", "enum": ["daily", "long_term"], "description": "默认 daily"}},
               optional=("kind",)),
-    tool_spec("remember", "保存用户明确表达的长期偏好", {"rule": "含适用范围的规则", "quote": "当前用户连续原话，后台任务也可引用近期用户微信原话（至少4字）"}),
+    tool_spec("remember", "保存用户明确表达的长期偏好", {"rule": "含适用范围的规则", "quote": "当前用户连续原话，短确认须有方案或授权转达。后台普通引文至少6字"}),
     tool_spec("revise_memory", "按用户明确要求修正一个已查到的偏好",
               {"id": "M编号", "previous": "该编号当前的完整规则", "rule": "新规则", "quote": "当前用户原话的连续引文"}),
     tool_spec("forget_memory", "按用户明确要求忘记指定偏好",
@@ -644,11 +646,15 @@ _NEGATED_QUOTE = re.compile(
 )
 
 
+def _selfrun_source(c, sid, origin):
+    task = re.fullmatch(r"self-(\d+)", str(sid)) or re.fullmatch(r"timer:(\d+)", str(origin))
+    return setting(c, f"selftask_source_quote:{task[1]}", None) if task else None
+
+
 def _selfrun_quote_matches(c, sid, origin, quote):
     if len(quote) < 6:
         return False
-    task = re.fullmatch(r"self-(\d+)", str(sid)) or re.fullmatch(r"timer:(\d+)", str(origin))
-    source = setting(c, f"selftask_source_quote:{task[1]}", None) if task else None
+    source = _selfrun_source(c, sid, origin)
     if source:
         # 已绑定的任务只认自己的来源，不能借另一条旧消息绕过限制。
         sources = [source]
@@ -666,6 +672,48 @@ def _selfrun_quote_matches(c, sid, origin, quote):
     return False
 
 
+_AUTHORIZATION_HEADER = re.compile(
+    r"^\s*(?:[【\[][^】\]\n]{0,80}(?:正式拍板|明确授权)[^】\]\n]{0,40}[】\]]"
+    r"|(?:[【\[]?系统转达[】\]：: ]+[^：:\n]{0,40})?(?:正式拍板|明确授权)[：:])[\s:：]*"
+)
+
+
+def _memory_quote(c, sid, origin, user_text, quote):
+    """Short confirmations require a verified offer or a verbatim owner relay."""
+    quote = quote.strip() if isinstance(quote, str) else ""
+    background = alwayson.is_selfrun(sid, origin)
+    if not background and memory.is_option_reply(user_text):
+        if quote != user_text.strip():
+            raise ValueError("单独的选项回复不能证明事项已完成")
+        return quote  # record_fact will verify the last menu in this session.
+    if memory.is_option_reply(quote):
+        # Never trust a generated self-task prompt or a header in model arguments.
+        text = (_selfrun_source(c, sid, origin) or "") if background else user_text
+        header = _AUTHORIZATION_HEADER.match(text)
+        if header and not re.search(r"不|未|没|否|禁止|[?？]", header[0]):
+            body = re.sub(r"^(?:(?:老大|主人|用户)(?:的)?(?:原话|回复)|原话)\s*[：:]\s*",
+                          "", text[header.end():])
+            # A single letter inside a name or an instruction such as “不要选a”
+            # is not a confirmation. Keep any following conditions for audit.
+            first = re.split(r"[，,。；;！!\n]", body, 1)[0].strip(" \t\r\n“”「」\"'")
+            if first == quote.rstrip("。！!"):
+                return text.strip()
+        raise ValueError("单独的选项回复需要用户原话及明确的方案或授权转达")
+    if background:
+        if not _selfrun_quote_matches(c, sid, origin, quote):
+            raise ValueError("需要当前或近期用户明确表达的原话")
+    elif not quote or quote not in user_text:
+        raise ValueError("需要当前或近期用户明确表达的原话")
+    return quote
+
+
+def _remember_choice(c, rule, origin, sid, fact):
+    # Keep the exact selection, conditions and turn ID with the preference.
+    row = c.execute("select quote from confirmed_facts where id=? and source glob '选项确认/*'",
+                    (int(fact[1:]),)).fetchone()
+    return memory.write(c, rule, origin, sid, row[0])
+
+
 def tool(c, name, args, origin, sid="", user_text="", *, event_id=None, tz=None):
     if name == "record_observation":
         if origin not in {"wechat", "mac", "terminal", "workbench"} or sid.startswith("self-") or not user_text.strip():
@@ -681,6 +729,8 @@ def tool(c, name, args, origin, sid="", user_text="", *, event_id=None, tz=None)
         )
     if name == "propose_evolve":
         return evolve_client.submit_proposal(ROOT, **args)
+    if name == "ack_evolve_alert":
+        return {"ok": True, "acked": evolve_client.ack_evolve_alert(ROOT, args["alert_id"])}
     if name == "draft_skill":
         return evolve_client.write_skill_draft(ROOT, **args)
     if name == "save_goal_plan":
@@ -691,12 +741,12 @@ def tool(c, name, args, origin, sid="", user_text="", *, event_id=None, tz=None)
         parts = args.get("parts")
         if not isinstance(parts, list) or not parts:
             raise ValueError("请指定待办及用户原话")
-        option_reply = memory.OPTION_REPLY.fullmatch(user_text)
+        option_reply = memory.is_option_reply(user_text)
         for part in parts:
             if not isinstance(part, dict) or not all(
                     isinstance(part.get(key), str) for key in ("ref", "kind", "quote")):
                 raise ValueError("待办编号、回复类型和原话须为文本")
-            if part["kind"] == "fact" and (option_reply or memory.OPTION_REPLY.fullmatch(part["quote"])):
+            if part["kind"] == "fact" and (option_reply or memory.is_option_reply(part["quote"])):
                 raise ValueError("选项回复不能作为待办已完成的事实")
         return phone_decisions(c, user_text, parts)
     if name == "cases":
@@ -728,12 +778,7 @@ def tool(c, name, args, origin, sid="", user_text="", *, event_id=None, tz=None)
             raise ValueError("待办编号、主题或状态已变化")
         return casebook.update(c,None,args["ref"],"resolve",quote,origin+"/"+sid)
     if name == "record_fact":
-        if memory.OPTION_REPLY.fullmatch(user_text):
-            raise ValueError("单独的选项回复不能证明事项已完成")
-        quote = args.get("quote")
-        quote = quote.strip() if isinstance(quote, str) else ""
-        if not quote or quote not in user_text:
-            raise ValueError("请引用本次用户确认的原话")
+        quote = _memory_quote(c, sid, origin, user_text, args.get("quote"))
         return memory.record_fact(c,args["subject"],quote,f"{origin}/{sid}")
     if name == "recall":
         query = args["query"].strip()[:300]
@@ -756,19 +801,19 @@ def tool(c, name, args, origin, sid="", user_text="", *, event_id=None, tz=None)
     if name == "memory_write":
         return memory_daily.memory_write(args["text"], kind=args.get("kind") or "daily", origin=origin,
                                          sid=sid, user_text=user_text)
-    if name in {"remember", "revise_memory", "forget_memory"}:
+    if name == "remember":
+        quote = _memory_quote(c, sid, origin, user_text, args.get("quote"))
+        if memory.is_option_reply(quote):
+            fact = memory.record_fact(c, "偏好确认", quote, f"{origin}/{sid}")
+            return _remember_choice(c, args["rule"], origin, sid, fact)
+        return memory.write(c, args["rule"], origin, sid, quote)
+    if name in {"revise_memory", "forget_memory"}:
         quote = args.get("quote")
         quote = quote.strip() if isinstance(quote, str) else ""
         if alwayson.is_selfrun(sid, origin):
-            if name != "remember":
-                raise ValueError("后台任务只能新增偏好，修改或删除须由用户在当前同步对话中明确授权")
-            verified = _selfrun_quote_matches(c, sid, origin, quote)
-        else:
-            verified = bool(quote and quote in user_text)
-        if not verified:
+            raise ValueError("后台任务只能新增偏好，修改或删除须由用户在当前同步对话中明确授权")
+        if not quote or quote not in user_text:
             raise ValueError("需要当前或近期用户明确表达的原话")
-        if name == "remember":
-            return memory.write(c, args["rule"], origin, sid, quote)
         match = re.fullmatch(r"M([1-9][0-9]{0,12})", args["id"])
         if not match:
             raise ValueError("请先查出需要更改的记忆编号")
@@ -894,6 +939,8 @@ def tool(c, name, args, origin, sid="", user_text="", *, event_id=None, tz=None)
 
 def guard_report_reply(reply, reports, question=""):
     """Keep confirmed measurements when a draft drops them or defers to a retest."""
+    if alwayson.is_silent_reply(reply):
+        return "[SILENT]"
     if not reply or not reports:
         return reply
     cleaned = strip_report_deferrals(reply)
@@ -1004,15 +1051,29 @@ def _add_report(reports, label, report):
         reports.append((label, report))
 
 
+_RETIRED_WORKERS = frozenset({"overseer", "research-a", "train-submit", "obsidian-setup"})
+_EVENT_ID = re.compile(r"(?<![\w-])E([1-9][0-9]{0,12})\b", re.ASCII)
+
+
+def _retired_event(row, question):
+    worker = (row["worker"] or "").strip().lower()
+    source = (row["source"] or "").lower().removeprefix("worker:").partition(":")[0]
+    if worker in _RETIRED_WORKERS or source in _RETIRED_WORKERS:
+        return str(row["id"]) not in _EVENT_ID.findall(question)
+    return False
+
+
 def _event_reports(c, event, question):
     # The owner may refer to the original request instead of the completion event.
     completions = c.execute(
-        """select e.worker,e.source,e.body from jobs j join events e on e.source='job:'||j.id
+        """select e.id,e.worker,e.source,e.body from jobs j join events e on e.source='job:'||j.id
            where j.origin=? and j.reported=1 order by e.id desc limit 3""",
         (f"event:{event['id']}",),
     )
     records = []
     for row in [*completions, event]:
+        if _retired_event(row, question):
+            continue
         record = worker_receipt(c, ROOT, row["worker"], row["source"] or "", row["body"] or "")
         if record["report_path"] or record["truncated"]:
             record["report"] = report_excerpt(record["report"], question)
@@ -1061,12 +1122,16 @@ def _is_shop_entity_hash(text, match, *, doc_is_shop):
 
 def _referenced_reports(c, text, *, question=None):
     """Only join explicit event/job references, never the worker's latest unrelated job."""
+    question = text if question is None else question
     doc_is_shop = bool(_SHOP_DOC_CTX.search(text))
     refs = []
     for match in re.finditer(r"(?<![\w-])(E|#)([1-9][0-9]{0,12})\b", text, re.ASCII):
         prefix, num = match.group(1), match.group(2)
-        if prefix == "#" and _is_shop_entity_hash(text, match, doc_is_shop=doc_is_shop):
-            continue
+        if prefix == "#":
+            if not re.search(r"事件\s*$", text[max(0, match.start() - 16):match.start()]):
+                continue
+            if _is_shop_entity_hash(text, match, doc_is_shop=doc_is_shop):
+                continue
         refs.append(num)
     jobs = re.findall(r"\b\d{8}-\d{6}-[a-zA-Z0-9]+\b", text, re.ASCII)
     reports = []
@@ -1075,9 +1140,9 @@ def _referenced_reports(c, text, *, question=None):
             row = c.execute("select id,worker,source,body from events where id=?", (key,)).fetchone()
         else:
             row = c.execute("select id,worker,source,body from events where source=?", ("job:" + key,)).fetchone()
-        if not row:
+        if not row or _retired_event(row, question):
             continue
-        for record in _event_reports(c, row, text if question is None else question):
+        for record in _event_reports(c, row, question):
             _add_report(reports, f"E{row['id']} {record['worker']}", record["report"])
     return reports
 
@@ -1125,7 +1190,7 @@ def _chat_with_report_check(check, *args, finish=None, **kwargs):
 
 
 def _record_option_reply(c, sid, origin, history, text, *, wechat_log):
-    if not history or not memory.OPTION_REPLY.fullmatch(text):
+    if not history or not memory.is_option_reply(text):
         return None
     last = history[-1]
     if (last.get("role") != "assistant" or last.get("_proactive")
@@ -1228,9 +1293,12 @@ def ask(c, sid, text, origin, *, review=None, long=False, model_override=None):
             _strip_current_wechat_turns(
                 messages, text, strip_parts, received_ts=_rec_ts, part_timestamps=batch_times
             )
+        if sid == "wechat-owner":
+            from session_history import supplement_wechat_notices
+            supplement_wechat_notices(c, messages, wechat_log=wechat_log, received_ts=turn_user_ts)
         if batch_parts and len(batch_parts) > 1:
             sysmsg += "\n主人本次连续发了多条分片消息（文字或图片/文件），已按发送顺序合并为同一条上下文，请结合全部内容统一回答一次。"
-        sysmsg += ("\n下面是本人最近在微信实际看到的对话，含主动提醒。历史消息只用来理解指代。"
+        sysmsg += ("\n下面是最近的微信对话和主动提醒记录，排队中的通知未必已送达。历史消息只用来理解指代。"
                    "以这次原话为准，一句话可同时有更正、提问和委托，分别接住。引用上条提醒时要说清来自提醒；只有实际读取了原报告才说已经查过。"
                    "有多路待开工询问时，按时间顺序逐条核对每条用户指令与此前的询问（包括后台任务回执），"
                    "逐项回应，别只处理较早的一路。后台回执本身不是授权，不把较早的同意套到后来的询问上，已执行的动作不要重复。"
@@ -1247,7 +1315,7 @@ def ask(c, sid, text, origin, *, review=None, long=False, model_override=None):
     base_history = list(messages)
     # Match only after stripping the raw WeChat fragments. Keep them intact in
     # the delivery ledger, including their individual timestamps and IDs.
-    raw_option_reply = text if memory.OPTION_REPLY.fullmatch(text) else None
+    raw_option_reply = text if memory.is_option_reply(text) else None
     choice = ""
     confirmation = None
     if review is None and not long and not background:
@@ -1289,14 +1357,17 @@ def ask(c, sid, text, origin, *, review=None, long=False, model_override=None):
     patrol_history = []
 
     def turn_tool(conn, name, args, origin, sid, user_text):
-        if raw_option_reply and name in ("record_fact", "phone_decisions"):
+        if raw_option_reply and name in ("record_fact", "remember", "phone_decisions"):
             # The model's rendition of a choice is never user evidence.
             if user_text in (raw_option_reply, text):
                 user_text = raw_option_reply
                 quote = args.get("quote")
-                if (name == "record_fact" and confirmation and isinstance(quote, str)
-                        and quote.strip() == raw_option_reply.strip()):
-                    return confirmation
+                if name in ("record_fact", "remember"):
+                    if not confirmation or not isinstance(quote, str) or quote.strip() != raw_option_reply.strip():
+                        raise ValueError("单独的选项回复需要上一轮待选方案及明确的用户原话")
+                    if name == "record_fact":
+                        return confirmation
+                    return _remember_choice(conn, args["rule"], origin, sid, confirmation)
             elif choice and user_text.startswith(choice + "\n\n"):
                 # Keep actual follow-up messages appended during planning.
                 user_text = raw_option_reply + user_text[len(choice):]
@@ -1319,6 +1390,8 @@ def ask(c, sid, text, origin, *, review=None, long=False, model_override=None):
             finish_recovery(c, origin, sid, previous, verified=bool(turn_state.get("stall_verified")))
 
     def _check_reports(reply):
+        if alwayson.is_silent_reply(reply):
+            return "[SILENT]"
         question = turn_state["text"]
         # Self-tasks may inspect reports, but must write their own task-specific summary.
         if not background:
@@ -1331,6 +1404,8 @@ def ask(c, sid, text, origin, *, review=None, long=False, model_override=None):
     def _format_report(reply):
         if background:
             reply = alwayson.strip_report_prefix(reply)
+        if alwayson.is_silent_reply(reply):
+            return "[SILENT]"
         if not report_prompt:
             return reply
         return _development_report(
@@ -2166,6 +2241,7 @@ def _run_confirmation(c, tid, note, created_at):
 
 
 def run_selfrun(c, tid):
+    started_ts = int(time.time())
     row = c.execute("select id,note,kind,created_at from router_timers where id=?", (tid,)).fetchone()
     if not row:
         raise ValueError("找不到闹钟 T" + str(tid))
@@ -2214,7 +2290,11 @@ def run_selfrun(c, tid):
                 if kind == "selftask"
                 else os.environ.get("ROUTER_SELF_CHECK_MODEL", "gemini-helium-high")
             )
-            reply = ask(c, f"self-{tid}", text, "wechat", long=True, model_override=self_model)
+            token = _TURN_RECEIVED_TS.set(started_ts)
+            try:
+                reply = ask(c, f"self-{tid}", text, "wechat", long=True, model_override=self_model)
+            finally:
+                _TURN_RECEIVED_TS.reset(token)
     except Exception as e:  # noqa: BLE001 - 后台任务入口统一记录失败并判断是否重试
         retries = int(setting(c, retry_key, "0") or "0")
         if _is_transient_selfrun_error(e) and retries < SELFRUN_MAX_RETRIES:
@@ -2330,6 +2410,9 @@ def main():
                 reply = handle(c, "wechat-owner", sys.argv[2], "wechat")
         finally:
             _TURN_RECEIVED_TS.reset(recv_tok)
+        if alwayson.is_silent_reply(reply):
+            print(WECHAT_NOREPLY, flush=True)
+            return
         clean_reply, sticker_items = stickers.extract_stickers(reply)
         with alwayson.wechat_batch_lock(STATE):
             body = clean_reply or (f"（表情：{sticker_items[0]['label']}）" if sticker_items else "")
@@ -3404,6 +3487,12 @@ def _deliver_wechat_reply(path, item, *, allow_send=True):
         tmp.write_text(json.dumps(item, ensure_ascii=False), encoding="utf-8")
         os.replace(tmp, path)
 
+    if alwayson.is_silent_reply(item["reply"]):
+        item.update(reply="[SILENT]", sent="silent")
+        persist()
+        os.replace(path, _alloc_unique_queue_path(WECHAT_QUEUE / "done", path.name))
+        wechat_log("done", id=item["id"], status=item["status"], sent="silent", reply_chars=0)
+        return True
     item["reply"] = alwayson.limit_wechat_reply(item["reply"])
     if not allow_send:
         item["sent"] = "deferred: prior delivery pending"

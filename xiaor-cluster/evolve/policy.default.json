@@ -16,7 +16,7 @@
     "primary_engine": "gemini-agy",
     "blind_engine": "claude-agy-or-api",
     "agy_claude_min_remaining_fraction": 0.30,
-    "max_review_rounds": 3,
+    "max_review_rounds": 4,
     "skill_codex_review": true
   },
   "stages_allowed_modules": {

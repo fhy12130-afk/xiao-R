@@ -163,7 +163,7 @@ class ReportReadbackTests(InboxFixture):
         ref = f"E{event}"
         case = router_core.tool(self.c, "case_history", {"ref": ref}, "terminal", user_text=QUESTION)
         self.assert_details(case["reports"][0]["report"])
-        reply = self.ask_gemini(f"查 #{original}，{QUESTION}", plan("", ("case_history", {"ref": ref})),
+        reply = self.ask_gemini(f"查事件 #{original}，{QUESTION}", plan("", ("case_history", {"ref": ref})),
                                 plan("摘要截断了。目前未看到详细数据。建议再派工补测。其余正常。"))
         self.assert_details(self.start.call_args_list[0].kwargs["input"])
         self.assertIn('"report_path"', self.start.call_args_list[1].kwargs["input"])
@@ -173,6 +173,25 @@ class ReportReadbackTests(InboxFixture):
         self.assertNotIn("未看到", reply)
         self.assertEqual(reply.count("账单 327"), 1)
         self.assertEqual(reply.count("166s"), 1)
+
+    def test_only_explicit_events_and_current_exact_id_for_retired_workers(self):
+        self.path.write_text(json.dumps({"type": "result", "result": DETAIL}))
+        event = self.event("job:probe", "旧摘要")
+        with patch("router_core._event_reports") as read:
+            for text in (f"查 #{event}", f"工单#{event} 明细", "#1 #4 #10 #109", f"KEY-E{event}"):
+                self.assertEqual(router_core._referenced_reports(self.c, text), [])
+            read.assert_not_called()
+        for text in (f"事件#{event}", f"事件 #{event}", f"E{event}"):
+            self.assertTrue(router_core._referenced_reports(self.c, text))
+        for worker in ("overseer", "research-a", "train-submit", "obsidian-setup"):
+            with self.c:
+                self.c.execute("update events set worker=? where id=?", (worker, event))
+            for question in ("耗时多少？", f"事件 #{event}", f"E{event}0"):
+                self.assertEqual(router_core._referenced_reports(self.c, f"E{event}", question=question), [])
+            self.assertFalse(router_core._referenced_reports(self.c, f"事件#{event}"))
+            with patch("router_core.worker_receipt", return_value={"report_path": "old", "report": DETAIL}):
+                reports = router_core._referenced_reports(self.c, f"E{event}", question=f"查E{event}明细")
+                self.assertEqual(reports[0][0], f"E{event} {worker}")
 
     def test_case_insensitive_dimension_and_repeated_guard(self):
         reports = [("E1", "GPU 占用 85%"), ("paper", "GPU 占用 85%")]

@@ -257,6 +257,70 @@ class ConfirmedDispatchTests(unittest.TestCase):
         self.assertEqual(self.db.execute("select count(*) from confirmed_facts").fetchone()[0], 0)
         self.assertEqual(router_memory.decisions(self.db, ""), [])
 
+    def test_direct_tool_short_confirmations_require_the_latest_menu_and_keep_its_conditions(self):
+        numbered = "1、核实工位状态，先不重启。\n2、检查磁盘余量。"
+        for n, (menu, reply, selected) in enumerate([
+                (MENU, "a", OPTIONS[0]), (MENU, "选a", OPTIONS[0]), (MENU, "执行a吧", OPTIONS[0]),
+                (numbered, "1处理一下", numbered.splitlines()[0]), (numbered, "都执行", numbered),
+                ("1、看进度；2、核对结果。", "2处理一下", "2、核对结果。")], 1):
+            with self.subTest(reply=reply):
+                alwayson.persist_turns_safe(self.db, SID, [("assistant", menu)])
+                turn_id = self.db.execute("select max(id) from turns").fetchone()[0]
+                args = {"subject": "已完成全部作业", "quote": reply}
+                result = router_core.tool(self.db, "record_fact", args, "wechat", SID, reply)
+                self.assertEqual(result, f"F{n}")
+                self.assertEqual(router_memory.record_fact(self.db, "重试", reply, "wechat/" + SID), result)
+                decision = router_memory.decisions(self.db, "")[0]
+                self.assertEqual(decision["turn_id"], turn_id)
+                self.assertEqual(decision["text"], selected + " → " + reply)
+                self.assertEqual(router_memory.facts(self.db, ""), [])
+                with self.assertRaises(ValueError):
+                    router_core.tool(self.db, "record_fact", dict(args, quote="b"), "wechat", SID, "b")
+
+    def test_log_confirmation_is_shared_by_fact_and_memory_without_falling_back_to_stale_sql(self):
+        self.offer()
+        option = "A：以后只发一次日报。"
+        menu = {"role": "assistant", "content": option + "\nB：照旧。", "_ts": "2026-12-26T21:00:00+08:00"}
+        actions = [("record_fact", {"subject": "日报", "quote": "执行a吧"}),
+                   ("remember", {"rule": "以后只发一次日报", "quote": "执行a吧"})]
+        for proactive in (True, False):
+            self.history.return_value = [dict(menu, _proactive=proactive)]
+            with patch("wechat_episodes.record_turn_tool_receipts") as receipts:
+                self.send(["执行a吧"], plan("", actions), plan("收到。"))
+            fact, preference = receipts.call_args.args[-1]
+            self.assertEqual((fact["ok"], preference["ok"]), (not proactive, not proactive))
+        self.assertEqual(fact["result"], "F1")
+        (proof,), = self.db.execute("select quote from memory_notes")
+        self.assertEqual(json.loads(proof)["resolved_option_quote"], option)
+        self.assertEqual(json.loads(proof)["user_reply"], "执行a吧")
+        self.assertEqual(self.db.execute("select count(*) from confirmed_facts").fetchone()[0], 1)
+
+    def test_unresolved_or_negated_short_replies_do_not_authorize_fact_or_preference(self):
+        for menu, text, quote in [
+                ("已处理完毕。", "执行a吧", "执行a吧"),
+                ("已处理完毕。", "都执行", "都执行"),
+                (MENU + "\n本轮已关闭", "都执行", "都执行"),
+                (MENU, "1处理一下", "1处理一下"),
+                ("1、继续\n3、停止", "1处理一下", "1处理一下"),
+                (MENU, "a", "继续"), (MENU, "不要选a", "选a"), (MENU, "不要都执行", "都执行")]:
+            alwayson.persist_turns_safe(self.db, SID, [("assistant", menu)])
+            for action in ("record_fact", "remember"):
+                with self.subTest(action=action, text=text), self.assertRaises(ValueError):
+                    router_core.tool(self.db, action, {"subject": "测试", "rule": "测试", "quote": quote},
+                                     "wechat", SID, text)
+        self.assertEqual(self.db.execute("select count(*) from confirmed_facts").fetchone()[0], 0)
+        self.assertEqual(self.db.execute("select count(*) from memory_notes").fetchone()[0], 0)
+
+    def test_direct_tools_do_not_treat_sent_or_pending_proactive_notices_as_open_menus(self):
+        for delivered, menu in [(True, MENU), (False, OFFER)]:
+            session_history.record_proactive_turn(self.db, menu, delivered=delivered)
+            for action in ("record_fact", "remember"):
+                with self.subTest(action=action, delivered=delivered), self.assertRaises(ValueError):
+                    router_core.tool(self.db, action, {"subject": "测试", "rule": "测试", "quote": "a"},
+                                     "wechat", SID, "a")
+        self.assertEqual(self.db.execute("select count(*) from confirmed_facts").fetchone()[0], 0)
+        self.assertEqual(self.db.execute("select count(*) from memory_notes").fetchone()[0], 0)
+
     def test_group_reports_equations_and_names_are_not_menus(self):
         for body in ("A 组已完成。\nB 组还在跑。", "检查完毕。A 组已完成。B 组还在跑。",
                      "检查完毕；A 组已完成; B 组还在跑。", "a = 1\nb = 2",

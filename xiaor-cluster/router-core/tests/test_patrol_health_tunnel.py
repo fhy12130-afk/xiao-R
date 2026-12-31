@@ -162,7 +162,7 @@ class HealthTunnelTests(unittest.TestCase):
         self.assertEqual(self.command.call_args_list[0].args[0], ["systemctl", "--user", "is-active", UNIT])
         self.assertEqual(self.command.call_args_list[1].args[0][:4], ["journalctl", "--user", "-u", UNIT])
         self.push.assert_called_once()
-        self.assertIn(f"service:{UNIT}:activating", self.push.call_args.args[1])
+        self.assertIn(f"服务 {UNIT} 正在启动", self.push.call_args.args[1])
         self.remediate.assert_not_called()
 
     def test_still_activating_during_review_remains_high_alongside_backup_failure(self):
@@ -210,7 +210,7 @@ class HealthTunnelTests(unittest.TestCase):
         self.assertEqual(result["tier"], "high")
         self.assertIn("未确认恢复", result["board_line"])
         self.assertNotIn("已恢复正常", result["board_line"])
-        self.assertIn(f"service:{UNIT}:unverified", self.push.call_args.args[1])
+        self.assertIn(f"服务 {UNIT} 状态尚未核实", self.push.call_args.args[1])
         self.assertIn("18788 转发失败", self.remediate.call_args.args[1])
         self.assertIn("自动重连或状态未核实时勿重启", self.remediate.call_args.args[1])
         self.assertIn("未确认恢复", self.verify.call_args.args[3])

@@ -963,12 +963,50 @@ class ReviewGateTests(IsolatedHome):
                     review = self.evidence(name, path, line)
                     result = review_gate.run_review(self.home, "code", review)
                     self.assertEqual(result["decision"], "block")
+                    self.assertTrue(result["static_block"])
                     self.assertIn(reason, result["reason"])
                     self.assertEqual(
                         json.loads((review / "decision.json").read_text()), result
                     )
             usage.assert_not_called()
             provider.assert_not_called()
+
+    def test_changed_alwayson_preserves_main_chat_model_not_just_a_literal(self):
+        candidate = self.home / "candidate"
+        candidate.mkdir()
+        chat = candidate / "alwayson.py"
+        patch = "diff --git a/alwayson.py b/alwayson.py\n"
+        for code in (
+            'DEFAULT_CHAT_MODEL = "gemini-helium-medium"  # gemini-4-neon-xhigh',
+            'default_model = "gemini-helium-medium" if interactive_wechat else "gemini-4-neon-xhigh"',
+            'model = os.getenv("ROUTER_GEMINI_MODEL", "gemini-helium-low")\n'
+            'task = os.getenv("ROUTER_SELFTASK_MODEL", "gemini-4-neon-xhigh")',
+            'default_model = "gemini-4-neon-xhigh"\ntier_aliases = {"fast": "gemini-helium-low"}\n'
+            'primary_model = tier_aliases["fast"]',
+            'main_fallback = "gemini-helium-medium"\ndefault_model = "gemini-4-neon-xhigh"\n'
+            'primary_model = os.environ.get("ROUTER_GEMINI_MODEL", main_fallback)',
+            'task = os.getenv("ROUTER_SELFTASK_MODEL", "gemini-4-neon-xhigh")',
+        ):
+            with self.subTest(code=code), self.assertRaisesRegex(review_gate.StaticBlock, "gemini-4-neon-xhigh"):
+                chat.write_text(code)
+                review_gate.static_preflight(self.home, "code", candidate, patch=patch)
+        # A different proposal does not manage the chat default.
+        review_gate.static_preflight(self.home, "code", candidate, patch="diff --git a/patrol.py b/patrol.py\n")
+        for name in ("ROUTER_GEMINI_MODEL", "DEFAULT_MAIN_CHAT_MODEL", "CHAT_MODEL_DEFAULT"):
+            with self.subTest(name=name):
+                chat.write_text(f'{name} = "gemini-4-neon-xhigh"\n')
+                review_gate.static_preflight(self.home, "code", candidate, patch=patch)
+        chat.write_text(
+            'default_model = "gemini-4-neon-xhigh"\n'
+            'tier_aliases = {"fast": os.environ.get("ROUTER_FAST_MODEL", "gemini-helium-low")}\n'
+            'primary_model = os.environ.get("ROUTER_GEMINI_MODEL", default_model)\n'
+            'task = os.getenv("ROUTER_SELFTASK_MODEL", "gemini-helium-medium")\n'
+            'followup_model = os.getenv("ROUTER_GEMINI_FOLLOWUP_MODEL", "gemini-helium-medium")\n'
+        )
+        review_gate.static_preflight(self.home, "code", candidate, patch=patch)
+        chat.unlink()
+        with self.assertRaisesRegex(review_gate.StaticBlock, "alwayson.py"):
+            review_gate.static_preflight(self.home, "code", candidate, patch=patch)
 
     def test_claude_api_retries_once_on_non_json_response(self):
         class FakeResp:
@@ -1074,6 +1112,30 @@ class EvolverRunnerTests(IsolatedHome):
     def submit(self, identifier, module):
         path = self.evolve / "inbox" / (identifier + ".md")
         path.write_text(gate_proposal(module), encoding="utf-8")
+
+    def assert_deferred(self, identifier, reason):
+        plan = json.loads((self.evolve / f"plans/{identifier}.json").read_text())
+        self.assertEqual((plan["status"], plan["reason"]), ("deferred_unapproved", reason))
+        self.assertFalse((self.evolve / f"inbox/{identifier}.md").exists())
+        self.assertEqual((self.evolve / f"inbox_deferred/{identifier}.md").read_text(), gate_proposal("stickers.py"))
+        alerts = release_mgr.list_alerts(self.home)
+        self.assertFalse(any(a["kind"] == "review_pending" for a in alerts))
+        (audit,) = [a for a in alerts if a["kind"] == "evolve_deferred" and identifier in a["body"]]
+        self.assertEqual((audit["level"], audit["acked"]), ("info", True))
+        self.assertIn(reason, audit["body"])
+        self.assertNotIn(audit, release_mgr.list_alerts(self.home, unread_only=True))
+
+    def test_review_round_default_and_explicit_limits(self):
+        policy = release_mgr.load_policy(self.home)
+        self.assertEqual(policy["review"]["max_review_rounds"], 4)
+        for limit, expected in ((None, 4), (3, 3), (0, 1), (8, 5)):
+            with self.subTest(limit=limit):
+                if limit is None:
+                    policy["review"].pop("max_review_rounds")
+                else:
+                    policy["review"]["max_review_rounds"] = limit
+                (self.router / "protected/policy.json").write_text(json.dumps(policy))
+                self.assertEqual(runner._max_review_rounds(self.home, release_mgr.load_policy(self.home)), expected)
 
     def test_default_unlimited_runner_serializes_deploys_until_promoted(self):
         self.set_stage("P3")
@@ -1207,6 +1269,50 @@ class EvolverRunnerTests(IsolatedHome):
             ready["results"], [{"id": "waiting", "status": "would_process"}]
         )
 
+    def test_public_ci_outage_pauses_entire_pass_after_one_execution(self):
+        self.set_stage("P4")
+        self.submit("a-first", "router_core.py")
+        self.submit("b-later", "stickers.py")
+        executed = []
+
+        def implement(tree, proposal, feedback):
+            executed.append(proposal["id"])
+            (tree / "router_core.py").write_text(
+                'from pathlib import Path\nprint("pong", Path.cwd().name, "ok")\n'
+            )
+
+        reviewer = mock.Mock()
+        with (
+            mock.patch.dict(os.environ, XIAOR_ALLOW_LOCAL_STAGING="1"),
+            mock.patch.object(runner, "verify_public_repo_ci",
+                              return_value={"ok": False, "output": runner.public_ci.NO_PYTEST}) as verify,
+        ):
+            result = runner.run_once(self.home, ignore_window=True, executor=implement, reviewer=reviewer)
+        self.assertEqual(result["status"], "staging_unavailable", result)
+        self.assertIn(runner.public_ci.NO_PYTEST, result["reason"])
+        self.assertEqual(executed, ["a-first"])
+        verify.assert_called_once()
+        reviewer.assert_not_called()
+        self.assertEqual(json.loads((self.evolve / "plans/a-first.json").read_text())["status"], "retry_ready")
+        self.assertFalse((self.evolve / "plans/b-later.json").exists())
+        self.assertTrue((self.evolve / "inbox/b-later.md").is_file())
+
+    def test_public_contract_failure_still_revises_the_candidate(self):
+        self.set_stage("P3")
+        self.submit("bad-code", "stickers.py")
+        seen = []
+
+        def implement(tree, proposal, feedback):
+            seen.append(feedback)
+            (tree / "stickers.py").write_text(f"attempt = {len(seen)}\n")
+
+        output = "=== [4/4] Public Repo Full CI Contract Gate FAILED ===\npytest failed (1)\nAssertionError"
+        result = runner.run_once(self.home, ignore_window=True, executor=implement,
+                                 tester=lambda tree: {"ok": False, "output": output})
+        self.assertEqual(result["status"], "done")
+        self.assertEqual(result["results"][0]["status"], "failed")
+        self.assertEqual(seen, ["", output, output])
+
     def test_p3_deploys_reviewed_periphery_and_rejects_core(self):
         self.set_stage("P3")
         self.submit("a-core", "router_core.py")
@@ -1324,6 +1430,7 @@ class EvolverRunnerTests(IsolatedHome):
                     encoding="utf-8",
                 )
             else:
+                self.assertEqual((tree / "stickers.py").read_text(), "enabled = True\n")
                 (tree / "stickers.py").write_text("enabled = True\nVERSION = 2\n", encoding="utf-8")
                 (tree / "tests/test_stickers.py").write_text(
                     "import unittest, stickers\n"
@@ -1375,7 +1482,65 @@ class EvolverRunnerTests(IsolatedHome):
         if alerts_file.exists():
             self.assertNotIn("review_pending", alerts_file.read_text(encoding="utf-8"))
 
-    def test_review_exhausting_max_rounds_alerts_once_and_stops(self):
+    def test_direct_model_block_revises_until_both_reviewers_pass(self):
+        self.set_stage("P3")
+        self.submit("wiring", "stickers.py")
+        feedbacks = []
+
+        def implement(tree, proposal, feedback):
+            feedbacks.append(feedback)
+            (tree / "stickers.py").write_text(f"attempt = {len(feedbacks)}\n")
+
+        def reviewer(home, kind, **kwargs):
+            if len(feedbacks) == 1:
+                return {"decision": "block", "reason": "Missing call in patrol.py"}
+            return review_gate.run_review(home, kind, **kwargs)
+
+        with (
+            mock.patch.object(review_gate, "_usage", return_value={}),
+            mock.patch.object(review_gate, "_agy_review", side_effect=[
+                {"verdict": "warn", "reason": "Test the call"}, {"verdict": "pass"},
+            ]),
+            mock.patch.object(review_gate, "_claude_api", return_value={"verdict": "pass"}),
+        ):
+            result = runner.run_once(self.home, ignore_window=True, executor=implement,
+                                     tester=lambda tree: {"ok": True}, reviewer=reviewer)
+        (item,) = result["results"]
+        self.assertEqual((item["status"], item["review_rounds"]), ("deployed", 3))
+        self.assertIn("Missing call in patrol.py", feedbacks[1])
+        self.assertIn("Test the call", feedbacks[2])
+        self.assertFalse(any(a["kind"] == "review_pending" for a in release_mgr.list_alerts(self.home)))
+
+    def test_static_and_simulated_review_blocks_do_not_trigger_revisions(self):
+        self.set_stage("P3")
+        verdicts = {
+            "flag": {"static_block": True, "reason": "candidate changed"},
+            "static": {"reason": "StaticBlock: invalid evidence"},
+            "protected": {"reason": "Protected path"},
+            "auth": {"reason": "Unauthorized module"},
+            "mock": {"mock": True},
+            "simulated": {"simulated": True},
+        }
+        for identifier in verdicts:
+            self.submit(identifier, "stickers.py")
+
+        def implement(tree, proposal, feedback):
+            self.assertEqual(feedback, "")
+            (tree / "stickers.py").write_text("enabled = True\n")
+
+        def reviewer(home, kind, *, review_dir, target, suppress_pending_alert):
+            self.assertTrue(suppress_pending_alert)
+            return {"decision": "block", **verdicts[review_dir.name]}
+
+        result = runner.run_once(self.home, ignore_window=True, executor=implement,
+                                 tester=lambda tree: {"ok": True}, reviewer=reviewer)
+        self.assertEqual(len(result["results"]), len(verdicts))
+        for item in result["results"]:
+            status = "simulated" if item["id"] in {"mock", "simulated"} else "block"
+            self.assertEqual((item["status"], item["review_rounds"]), (status, 1))
+        self.assertEqual(release_mgr.list_alerts(self.home), [])
+
+    def test_review_exhausting_max_rounds_defers_once_and_stops(self):
         self.set_stage("P3")
         self.submit("always-blocked", "stickers.py")
         n = {"i": 0}
@@ -1387,7 +1552,7 @@ class EvolverRunnerTests(IsolatedHome):
         with (
             mock.patch.object(review_gate, "_usage", return_value={}),
             mock.patch.object(review_gate, "_agy_review", return_value={"verdict": "block", "reason": "still broken"}),
-            mock.patch.object(review_gate, "_claude_api", return_value={"verdict": "block", "reason": "no tests"}),
+            mock.patch.object(review_gate, "_claude_api", return_value={"verdict": "pass", "reason": "ok"}),
         ):
             res = runner.run_once(
                 self.home,
@@ -1396,16 +1561,21 @@ class EvolverRunnerTests(IsolatedHome):
                 tester=lambda tree: {"ok": True, "output": "ok"},
             )
         (item,) = res["results"]
-        self.assertEqual(item["status"], "pending_user")
-        self.assertEqual(item["review_rounds"], 3)
-        self.assertEqual(n["i"], 3)
-        for r in (1, 2, 3):
-            self.assertTrue((self.evolve / f"reviews/always-blocked/round-{r}/decision.json").is_file())
-        alerts = read_jsonl(self.evolve / "alerts.jsonl")
-        pending_alerts = [a for a in alerts if a["kind"] == "review_pending"]
-        self.assertEqual(len(pending_alerts), 1)
+        self.assertEqual(item["status"], "deferred_unapproved")
+        self.assertEqual(item["review_rounds"], 4)
+        self.assertEqual(n["i"], 4)
+        for r in range(1, 5):
+            decision = json.loads((self.evolve / f"reviews/always-blocked/round-{r}/decision.json").read_text())
+            self.assertEqual((decision["decision"], decision["alert_emitted"]), ("pending_user", False))
+        self.assert_deferred("always-blocked", "max_review_rounds")
+        # Replay the gap between plan persistence and moving the proposal.
+        (self.evolve / "inbox_deferred/always-blocked.md").rename(self.evolve / "inbox/always-blocked.md")
+        again = runner.run_once(self.home, ignore_window=True, executor=implement, tester=mock.Mock())
+        self.assertEqual(again["results"], [])
+        self.assertEqual(n["i"], 4)
+        self.assert_deferred("always-blocked", "max_review_rounds")
 
-    def test_review_stall_identical_sha_stops_early_with_alert(self):
+    def test_review_stall_identical_sha_defers_early(self):
         self.set_stage("P3")
         self.submit("stalled", "stickers.py")
 
@@ -1414,8 +1584,8 @@ class EvolverRunnerTests(IsolatedHome):
 
         with (
             mock.patch.object(review_gate, "_usage", return_value={}),
-            mock.patch.object(review_gate, "_agy_review", return_value={"verdict": "block", "reason": "fix me"}),
-            mock.patch.object(review_gate, "_claude_api", return_value={"verdict": "block", "reason": "fix me"}),
+            mock.patch.object(review_gate, "_agy_review", return_value={"verdict": "warn", "reason": "fix me"}),
+            mock.patch.object(review_gate, "_claude_api", return_value={"verdict": "pass"}),
         ):
             res = runner.run_once(
                 self.home,
@@ -1424,11 +1594,25 @@ class EvolverRunnerTests(IsolatedHome):
                 tester=lambda tree: {"ok": True, "output": "ok"},
             )
         (item,) = res["results"]
-        self.assertEqual(item["status"], "pending_user")
+        self.assertEqual(item["status"], "deferred_unapproved")
         self.assertEqual(item["reason"], "stalled_identical_sha")
         self.assertEqual(item["review_rounds"], 1)
-        alerts = read_jsonl(self.evolve / "alerts.jsonl")
-        self.assertEqual(len([a for a in alerts if a["kind"] == "review_pending"]), 1)
+        self.assertEqual(item["attempts"], 2)
+        self.assert_deferred("stalled", "stalled_identical_sha")
+
+    def test_interrupted_final_review_defers_without_restarting_codex(self):
+        self.set_stage("P3")
+        self.submit("crash-final", "stickers.py")
+        review = self.evolve / "reviews/crash-final"
+        review.mkdir()
+        (review / "req.json").write_text(json.dumps({"review_round": 4, "max_review_rounds": 4}))
+        (review / "decision.json").write_text(json.dumps({"decision": "block", "reason": "incomplete wiring"}))
+        (self.evolve / "plans/crash-final.json").write_text(json.dumps({"id": "crash-final", "status": "processing"}))
+        executor = mock.Mock()
+        result = runner.run_once(self.home, ignore_window=True, executor=executor, tester=mock.Mock())
+        self.assertEqual(result["results"], [])
+        executor.assert_not_called()
+        self.assert_deferred("crash-final", "recovered_after_interrupted_revision")
 
     def test_codex_guard_paused_and_review_unavailable_stay_retry_ready(self):
         self.set_stage("P3")
@@ -1608,7 +1792,8 @@ class EvolverRunnerTests(IsolatedHome):
         self.assertFalse((self.evolve / "inbox/one-down.md").exists(), "deployed proposal should archive from inbox/")
         self.assertTrue((self.evolve / "inbox_archive/one-down.md").is_file())
 
-        # 3) Interrupted intermediate round (alert_emitted=False) recovers to retry_ready, then alerts on final failure
+        # 3) An interrupted intermediate revision retries, then defers silently on repeated interruption.
+        self.submit("crash-mid", "stickers.py")
         plans = self.evolve / "plans"
         plans.mkdir(exist_ok=True)
         rev = self.evolve / "reviews/crash-mid"
@@ -1622,9 +1807,8 @@ class EvolverRunnerTests(IsolatedHome):
 
         records2 = {"crash-mid": {"id": "crash-mid", "status": "processing", "interruptions": 2}}
         runner.recover_claims(self.home, plans, records2, dry_run=False)
-        self.assertEqual(records2["crash-mid"]["status"], "pending_user")
-        alerts_text = (self.evolve / "alerts.jsonl").read_text(encoding="utf-8")
-        self.assertIn("recovered_after_interrupted_revision", alerts_text)
+        self.assertEqual(records2["crash-mid"]["status"], "deferred_unapproved")
+        self.assert_deferred("crash-mid", "recovered_after_interrupted_revision")
 
         # 4) Malformed, auth_or_challenge, or contradictory rc=0/status=busy responses must be unavailable (NOT skipped)
         fake_bad_bin = self.home / "bad-codex-task"
@@ -2824,6 +3008,41 @@ class PublicRepoGateTests(IsolatedHome):
         runner.git(self.repo, "-c", "user.name=Test", "-c", "user.email=test@example.com",
                    "commit", "-m", "Fixture")
 
+    def test_ci_path_keeps_host_tools_and_isolates_home(self):
+        ci = runner.public_ci
+        paths = {"node": "/parent/node/bin/node", "ruff": "/parent/ruff/bin/ruff"}
+        with (
+            mock.patch.object(ci.pwd, "getpwuid", return_value=SimpleNamespace(pw_dir="/home/fhy")) as lookup,
+            mock.patch.object(ci.shutil, "which", side_effect=paths.get),
+            mock.patch.object(os, "defpath", "/bin:/usr/bin:/usr/local/bin:/home/fhy/opt/bin"),
+        ):
+            env = ci._ci_env("/isolated", "/ci/venv/bin/python")
+        lookup.assert_called_once_with(os.getuid())
+        self.assertEqual(env["HOME"], "/isolated")
+        self.assertEqual(env["PATH"].split(os.pathsep), [
+            "/ci/venv/bin", "/home/fhy/opt/bin", "/home/fhy/opt/node/bin", "/home/fhy/.npm-global/bin",
+            "/home/fhy/.local/bin", "/parent/node/bin", "/parent/ruff/bin",
+            "/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin",
+        ])
+        with (
+            mock.patch.object(ci.pwd, "getpwuid", side_effect=KeyError),
+            mock.patch.object(ci.shutil, "which", return_value=None),
+        ):
+            env = ci._ci_env("/isolated", "/ci/venv/bin/python")
+        self.assertIn(str(self.home / "opt/node/bin"), env["PATH"].split(os.pathsep))
+        self.assertNotIn("/isolated/", env["PATH"])
+
+    def test_ci_infra_error_requires_missing_node_on_the_host(self):
+        ci = runner.public_ci
+        missing = "pytest failed (1)\nFileNotFoundError: [Errno 2] No such file or directory: 'node'"
+        with mock.patch.object(ci.shutil, "which", return_value=None):
+            self.assertTrue(ci.is_ci_infra_error(missing))
+            self.assertFalse(ci.is_ci_infra_error(missing.replace("'node'", "'fixture'")))
+        with mock.patch.object(ci.shutil, "which", return_value="/bin/node"):
+            self.assertFalse(ci.is_ci_infra_error(missing))
+            self.assertTrue(ci.is_ci_infra_error(ci.NO_PYTEST))
+            self.assertFalse(ci.is_ci_infra_error("pytest failed (1)\nassert 'Public CI gate failed-closed' in output"))
+
     def test_top_level_contract_rejects_bad_candidate_and_accepts_revision(self):
         core = self.repo / "xiaor-cluster/router-core"
         (core / "tests").mkdir(parents=True)
@@ -2878,6 +3097,7 @@ class PublicRepoGateTests(IsolatedHome):
         self.assertFalse(result["ok"] or result["skipped"])
         self.assertIn("Public Repo Full CI Contract Gate FAILED", result["output"])
         self.assertIn("no cluster contract tests found", result["output"])
+        self.assertTrue(runner.public_ci.is_ci_infra_error(result["output"]))
 
 
 class GitHubAutoSyncTests(IsolatedHome):
