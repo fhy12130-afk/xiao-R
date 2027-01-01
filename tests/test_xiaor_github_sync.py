@@ -168,8 +168,8 @@ class XiaorGithubSyncTests(unittest.TestCase):
         venv.parent.mkdir(parents=True)
         venv.write_text(f'#!/bin/sh\nexec {python} "$@"\n')
         venv.chmod(0o755)
-        # Ignore any CI interpreters installed globally on the host.
-        available = {str(legacy), str(venv), sys.executable}
+        # Ignore any CI interpreters installed globally on the host (e.g. fhy-center's ci-venv).
+        available = {str(legacy), str(venv)}
         with (
             patch.dict(os.environ, XIAOR_CI_PYTHON=str(legacy)),
             patch("shutil.which", side_effect=lambda name: name if name in available else None),

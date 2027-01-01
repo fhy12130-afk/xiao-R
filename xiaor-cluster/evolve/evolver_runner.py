@@ -499,7 +499,9 @@ def _overlay_public_files(snapshot, wt):
     for name, source in incoming.items():
         dest = core / name
         dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy(source, dest)
+        dest.unlink(missing_ok=True)
+        shutil.copyfile(source, dest)
+        dest.chmod(0o755 if (source.stat().st_mode & 0o100) else 0o644)
 
 
 def verify_public_repo_ci(snapshot):
