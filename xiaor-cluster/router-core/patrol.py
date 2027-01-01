@@ -41,7 +41,7 @@ import sys
 import tempfile
 import time
 import unicodedata
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -50,6 +50,7 @@ if str(Path(__file__).resolve().parent) not in sys.path:
 
 import casebook
 import evolve_client
+import router_memory
 import xiaor_config as xc
 
 CORE_DIR = Path(__file__).resolve().parent
@@ -1548,6 +1549,74 @@ def _evolve_id(alert):
     return "legacy-" + hashlib.sha256(_evolve_issue(alert).encode()).hexdigest()[:24]
 
 
+@contextmanager
+def _router_snapshot_db(cfg):
+    path = xc.resolve_state_dir(cfg, CORE_DIR) / "router.sqlite"
+    conn = None
+    if path.is_file():
+        with suppress(sqlite3.Error, OSError):
+            conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)
+    try:
+        yield conn
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def _infrastructure_issues(disks, services):
+    for disk in disks:
+        yield f"disk:{disk['mount']}:{disk['used_pct']}%"
+    for service in services:
+        yield f"service:{service['service']}:{service['state']}"
+
+
+def _notification_checks(checks, context, *, live=False):
+    """Filter notification inputs only. Preserve the probe and remediation evidence."""
+    if not isinstance(checks, dict):
+        return checks
+    result = checks.copy()
+    # A gateway line can quote a probe without being a delivery of this patrol.
+    # Only patrol's own signature and delivery state can cool down a live fault.
+    measured = set(_infrastructure_issues(checks.get("disk_alerts") or (),
+                                          checks.get("service_alerts") or ())) if live else set()
+    for key in ("high_issues", "decision_issues", "info_notes", "sampling_alerts", "gpu_idle_alerts"):
+        if isinstance(checks.get(key), list):
+            result[key] = [item for item in checks[key] if not isinstance(item, str)
+                           or (key == "high_issues" and item in measured)
+                           or not context.suppress(item)]
+    if checks.get("sampling_keys") and len(checks["sampling_keys"]) == len(checks.get("sampling_alerts") or []):
+        result["sampling_keys"] = [key for key, alert in zip(checks["sampling_keys"], checks["sampling_alerts"])
+                                   if alert in result["sampling_alerts"]]
+    # _pending_evolve rebuilds its own summaries from the structured records.
+    visible, skipped, ignored = [], set(), []
+    for alert in checks.get("evolve_alerts_detail") or []:
+        if not isinstance(alert, dict):
+            continue
+        # A title, body and extracted diagnosis can describe distinct failures.
+        title = alert.get("title") or alert.get("kind")
+        fields = [value for value in (title, alert.get("body"), alert.get("diagnosis")) if value]
+        issue = _evolve_issue(alert)
+        if ((fields and all(context.suppress(field) for field in fields))
+                or (not alert.get("diagnosis") and context.already_reported(issue))):
+            skipped.add(_evolve_id(alert))
+            ignored.append(issue)
+        else:
+            visible.append(alert)
+    if "evolve_alerts_detail" in checks:
+        result["evolve_alerts_detail"] = visible
+    if skipped:
+        skipped.difference_update(map(_evolve_id, visible))
+        if checks.get("evolve_alert_ids"):
+            result["evolve_alert_ids"] = [key for key in checks["evolve_alert_ids"] if key not in skipped]
+        # Distinct records can share a rendered title/body but differ in diagnosis.
+        decisions = list(result.get("decision_issues") or [])
+        for issue in ignored:
+            if issue in decisions:
+                decisions.remove(issue)
+        result["decision_issues"] = decisions
+    return result
+
+
 def _pending_evolve(checks, state):
     """Keep the unread count for diagnostics, but only surface newly observed alert IDs."""
     details = checks.get("evolve_alerts_detail") or []
@@ -2089,10 +2158,7 @@ def _run_zero_token_checks(cfg: dict) -> dict:
     for x in backup_alerts:
         detail = x.get("msg") if x.get("state") == "failed" else f"{x.get('age_h', 0)}h"
         high_issues.append(f"backup:{x['name']}:{x['state']}:{detail}")
-    for x in disk_alerts:
-        high_issues.append(f"disk:{x['mount']}:{x['used_pct']}%")
-    for x in service_alerts:
-        high_issues.append(f"service:{x['service']}:{x['state']}")
+    high_issues.extend(_infrastructure_issues(disk_alerts, service_alerts))
     for line in usage_1h["consecutive_failures"]:
         high_issues.append(f"failures:{line[:80]}")
     for line in gpu_idle_alerts:
@@ -2980,7 +3046,10 @@ def run_patrol(cfg: dict, *, dry: bool = False, if_due: bool = False, force: boo
             print(json.dumps({"ok": True, "enabled": True, "skipped": True, "message": msg}, ensure_ascii=False) if as_json else msg)
             return 0
 
-    checks = _pending_evolve(_run_zero_token_checks(cfg), state)
+    checks = _run_zero_token_checks(cfg)
+    with _router_snapshot_db(cfg) as conn:
+        context = router_memory.AlertContext(conn, cfg)
+    checks = _pending_evolve(_notification_checks(checks, context, live=True), state)
     _read_alert_details(cfg, checks)
     # Proactive push findings stay out of live alert signatures, verification and push text.
     findings = checks.get("push_findings", [])
@@ -3142,7 +3211,7 @@ def run_patrol(cfg: dict, *, dry: bool = False, if_due: bool = False, force: boo
         except (ValueError, OSError) as exc:
             print(f"[patrol-selfheal] 记录复检结果失败：{exc}", file=sys.stderr)
         if remediation.get("post_checks") is not None:
-            checks = remediation["post_checks"]
+            checks = _notification_checks(remediation["post_checks"], context, live=True)
             healed = list(healed) + list(remediation.get("post_healed") or [])
             heal_failed = list(remediation.get("post_heal_failed") or [])
             high_issues = list(checks["high_issues"]) + [f"heal_failed:{x}" for x in heal_failed]
@@ -3290,8 +3359,8 @@ def run_patrol(cfg: dict, *, dry: bool = False, if_due: bool = False, force: boo
             "- 只有严重故障（服务挂掉、磁盘告急、计费云卡异常卡空）才设 urgent=true。\n\n"
             f"=== 0-token 异常清单 ===\n{_checks_for_model(checks, high=high_issues, healed=healed)}\n\n"
             f"{tunnel_note}\n"
-            f"=== LIVE-STATE.md ===\n{_head(board_dir / 'LIVE-STATE.md', 70, 4000)}\n\n"
-            f"=== 最近巡检记录 ===\n{_tail(board_dir / 'patrol.md', 10, 2000)}\n"
+            f"=== LIVE-STATE.md ===\n{context.filtered(_head(board_dir / 'LIVE-STATE.md', 70, 4000))}\n\n"
+            f"=== 最近巡检记录 ===\n{context.filtered(_tail(board_dir / 'patrol.md', 10, 2000))}\n"
         )
         tier_name = (cfg.get("patrol") or {}).get("llm", {}).get("patrol_tier", "fast")
         if remediation and remediation.get("attempted"):
@@ -3305,7 +3374,7 @@ def run_patrol(cfg: dict, *, dry: bool = False, if_due: bool = False, force: boo
                 + "\n"
             )
         llm_res = _call_agy(cfg, "xiaor-patrol", tier_name, prompt, PATROL_SCHEMA, lane="interactive", lock_wait=30)
-        if llm_res:
+        if llm_res and not context.suppress(llm_res.get("wechat_text") or ""):
             notify_confirmed = wants_wechat and bool(sampling_alerts or llm_res.get("notify"))
             if notify_tier == "decision" and not sampling_alerts and llm_res.get("notify") is False:
                 record["last_vetoed"] = time.time()
@@ -3466,12 +3535,131 @@ def _probe_hpc_readonly(cfg: dict) -> dict:
     }
 
 
+_JOB_REFERENCE = re.compile(
+    r"(?:作业(?:号|编号|ID)?|冒烟|提交(?:了)?|(?<!\w)(?:job(?:[ _-]?id)?|slurm|(?P<probe>bjobs|squeue(?:\s+-j)?)))"
+    r"\s*[:：=]?\s*#?(?P<jid>\d{5,12})(?![\w-]|\.\d)", re.ASCII | re.I,
+)
+_NO_JOBS = re.compile(r"(?:无|没有?|未见)(?:任何|新的|正在运行的)?\s*(?:在途|在跑|运行中|排队中|未完成|未完结)(?:的|流水线)?(?:作业|任务)")
+_FINISHED_JOB = re.compile(
+    r"\s*(?:(?:状态(?:为)?|state|status|is|has)\s*)?[:：=]?\s*"
+    r"(?:已(?:经)?(?:完成|结束|撤销|取消|失败|跑完)|(?:COMPLETED|CANCELLED|FAILED)\b)", re.ASCII | re.I,
+)
+
+
+def _job_mentions(text):
+    """Bind status to the preceding job, never to a date, port or probe result."""
+    matches = list(_JOB_REFERENCE.finditer(text))
+    for i, match in enumerate(matches):
+        jid = match["jid"]
+        if re.fullmatch(r"(?:19|20)\d\d(?:0[1-9]|1[012])(?:0[1-9]|[12]\d|3[01])", jid):
+            continue
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
+        detail = text[match.end():end]
+        # A submission clock or running state can precede the ID. Keep the
+        # full note for single-job timers, but never share status across IDs.
+        terminal = not match["probe"] and bool(_FINISHED_JOB.match(detail))
+        yield jid, terminal, text if len(matches) == 1 else detail
+
+
+def _contradicts_activity(text, activity, workers):
+    """Check denials against their named worker, or all jobs for unscoped claims."""
+    if not activity or not _NO_JOBS.search(text):
+        return False
+    for clause in re.split(r"[，,；;。！？\n]", text):
+        if not _NO_JOBS.search(clause):
+            continue
+        named = [name for name in workers if router_memory._named(clause, name)]
+        if not named or any(router_memory._named(line, name) for name in named for line in activity):
+            return True
+    return False
+
+
+def _router_activity(conn, cfg, checks, now):
+    """A timer tracks an external job independently of its worker's PAUSE flag."""
+    import alwayson
+
+    if conn is None:
+        return []
+    tz = xc.get_tz(cfg)
+    tracked = {}
+    finished = {}
+    with suppress(sqlite3.Error):
+        for stamp, text in conn.execute(
+                """select ts,text from turns where role='assistant' and sid like 'self-%'
+                   and ts between ? and ? order by ts""", (now - 86400, now)):
+            for clause in re.split("[，,；;。\n]", text or ""):
+                for jid, terminal, _ in _job_mentions(clause):
+                    if terminal:
+                        finished[jid] = stamp
+    with suppress(sqlite3.Error):
+        rows = conn.execute(
+            """select id,created_at,note,status from router_timers
+               where kind!='confirmation' and status in ('open','starting','running','executing','done','fired')
+               and created_at between ? and ? order by created_at desc,id desc""", (now - 86400, now))
+        for tid, stamp, note, status in rows:
+            note = alwayson._redact_preserve_format(note or "")
+            for jid, terminal, detail in _job_mentions(note):
+                if jid in tracked or finished.get(jid, 0) >= stamp:
+                    continue
+                if terminal:
+                    tracked[jid] = None
+                    continue
+                running = re.search(r"运行中|正在跑|在跑中|\b(?:RUN|RUNNING)\b", detail, re.I)
+                if re.search(r"是否|有没有|还在跑吗|未运行|如果|[?？]", detail):
+                    running = None
+                if status in ("done", "fired") and not running:
+                    continue
+                state = "记录为运行中" if running else "跟踪中，运行状态待复核"
+                when = datetime.datetime.fromtimestamp(stamp, tz).strftime("%m-%d %H:%M")
+                # Include the submission clock when available, never the timer's raw instructions.
+                submitted = re.search(r"(\d{1,2}:\d\d)\s*(?:新|已)?提交", detail)
+                start = submitted[1] + " 提交，" if submitted else ""
+                label = re.search(r"(?:复查|跟踪|检查|提交|^)\s*([\w-]{1,16}冒烟)作业\s*#?" + jid, note)
+                name = label[1] if label else ""
+                tracked[jid] = f"{name}作业 {jid}（{start}{when} 闹钟 T{tid} {state}）"
+    activity = [line for line in tracked.values() if line]
+    states = checks.get("job_states", {}) if isinstance(checks, dict) else {}
+    jobs = xc.resolve_path(cfg, "jobs_dir", "jobs")
+    with suppress(sqlite3.Error):
+        for jid, worker in conn.execute("select id,worker from jobs where reported=0 order by rowid desc"):
+            if not jid or not re.fullmatch(r"[\w-][\w.-]{0,199}", jid) or jid in tracked:
+                continue
+            path = jobs / jid
+            if (path / "exit").exists() or (path / "cancelled").exists() or states.get(jid) == "dead":
+                continue
+            state = "在跑" if states.get(jid) == "alive" else "待回收，运行状态未核实"
+            activity.append(alwayson._redact_preserve_format(f"{worker} 任务 {jid}（{state}）"))
+    return activity
+
+
+def _activity_line(snap):
+    activity = snap.get("router_activity") or []
+    if not activity:
+        return ""
+    stale = any("未更新" in w.get("board_mtime", "") for w in snap.get("workers", ()))
+    prefix = "部分看板已过期，按 Router 最新记录补充" if stale else "Router 跟踪"
+    return prefix + "：" + "；".join(activity) + "。"
+
+
+def _missing_activity(snap, draft):
+    """A paraphrase can cover some jobs and leave others out."""
+    missing = []
+    for line in snap.get("router_activity") or ():
+        match = re.search(r"(?:作业|任务) ([\w.-]+)（", line)
+        if match and re.search(r"(?<![a-z0-9_.-])" + re.escape(match[1]) + r"(?![a-z0-9_-]|\.[a-z0-9])",
+                               draft, re.I):
+            continue
+        if line not in draft:
+            missing.append(line)
+    return _activity_line(dict(snap, router_activity=missing))
+
+
 def _collect_briefing_snapshot(cfg: dict, slot: str) -> dict:
     import alwayson
     import session_history
 
     tz = xc.get_tz(cfg)
-    now_dt = datetime.datetime.now(tz)
+    now_dt = datetime.datetime.fromtimestamp(time.time(), tz)
     board_dir = xc.resolve_path(cfg, "board_dir", "board")
     workers_dir = xc.resolve_path(cfg, "workers_dir", "workers")
 
@@ -3505,47 +3693,61 @@ def _collect_briefing_snapshot(cfg: dict, slot: str) -> dict:
     except (OSError, ValueError, AttributeError, RecursionError) as exc:
         print(f"[briefing] 近期微信读取失败：{type(exc).__name__}", file=sys.stderr)
         history = []
+    checks = _run_zero_token_checks(cfg)
+    timers = []
+    confirmed_facts = []
+    with _router_snapshot_db(cfg) as con:
+        context = router_memory.AlertContext(con, cfg, history)
+        activity = _router_activity(con, cfg, checks, context.now)
+        if con is not None:
+            with suppress(sqlite3.Error, ValueError, TypeError):
+                timers = alwayson.list_timers(con)[:8]
+            with suppress(sqlite3.Error):
+                for r in con.execute(
+                        "SELECT id, subject, quote, recorded FROM confirmed_facts ORDER BY id DESC LIMIT 20"):
+                    confirmed_facts.append({
+                        "id": r[0], "subject": r[1], "quote": (r[2] or "")[:160], "recorded": r[3]
+                    })
+
+    workers = []
+    if workers_dir.is_dir():
+        workers = [entry for entry in sorted(workers_dir.iterdir(), key=lambda path: path.name)
+                   if entry.is_dir() and (entry / "worker.env").is_file()]
+    worker_names = {entry.name for entry in workers}
+
+    def board_text(text, worker="", path=None):
+        stamp = None
+        if path is not None:
+            with suppress(OSError):
+                stamp = int(path.stat().st_mtime)
+        filtered = context.filtered(text, worker, stamp)
+        if activity:
+            filtered = "\n".join(line for line in filtered.split("\n")
+                                 if not _contradicts_activity(line, activity, worker_names))
+        return filtered
+
     wechat = []
     for item in history:
         stamp = alwayson.format_turn_ts(item.get("_ts"), tz=tz) or "时间未知"
         role = "用户" if item["role"] == "user" else ("小r主动汇报" if item.get("_proactive") else "小r")
-        wechat.append(f"[{stamp}] {role}：{alwayson._redact_preserve_format(item['content'])}")
+        content = alwayson._redact_preserve_format(item["content"])
+        if item.get("_proactive"):
+            origin = alwayson.parse_ts_epoch(item.get("_created_at"), tz=tz)
+            content = context.filtered(content, created_at=origin or alwayson.parse_ts_epoch(item.get("_ts"), tz=tz))
+        if content:
+            wechat.append(f"[{stamp}] {role}：{content}")
 
     worker_infos = []
-    if workers_dir.is_dir():
-        for entry in sorted(workers_dir.iterdir(), key=lambda p: p.name):
-            if not entry.is_dir() or not (entry / "worker.env").is_file():
-                continue
-            paused = (entry / "sched" / "PAUSE").is_file()
-            bpath = board_dir / f"{entry.name}.md"
-            tail_txt = _tail(bpath, 8, 1600)
-            worker_infos.append({
-                "name": entry.name,
-                "paused": paused,
-                "board_mtime": _mtime_label(bpath),
-                "board_tail": tail_txt,
-            })
-
-    timers = []
-    confirmed_facts = []
-    db_path = _state_dir(cfg) / "router.sqlite"
-    if db_path.is_file():
-        try:
-            con = sqlite3.connect(str(db_path))
-            timers = alwayson.list_timers(con)[:8]
-            try:
-                rows = con.execute(
-                    "SELECT id, subject, quote, recorded FROM confirmed_facts ORDER BY id DESC LIMIT 20"
-                ).fetchall()
-                for r in rows:
-                    confirmed_facts.append({
-                        "id": r[0], "subject": r[1], "quote": (r[2] or "")[:160], "recorded": r[3]
-                    })
-            except sqlite3.Error:
-                pass
-            con.close()
-        except (sqlite3.Error, ValueError, TypeError):
-            pass
+    for entry in workers:
+        paused = (entry / "sched" / "PAUSE").is_file()
+        bpath = board_dir / f"{entry.name}.md"
+        tail_txt = _tail(bpath, 8, 1600)
+        worker_infos.append({
+            "name": entry.name,
+            "paused": paused,
+            "board_mtime": _mtime_label(bpath),
+            "board_tail": board_text(tail_txt, entry.name, bpath),
+        })
 
     reviews = []
     try:
@@ -3554,26 +3756,35 @@ def _collect_briefing_snapshot(cfg: dict, slot: str) -> dict:
         pass
 
     usage_24h = collect_usage(cfg, hours=24.0)
-    checks = _run_zero_token_checks(cfg)
-    recent_hist = _recent_history(cfg, limit=10)
+    checks = _notification_checks(checks, context)
+    recent_hist = [dict(row, summary=board_text(str(row.get("summary") or "")))
+                   for row in _recent_history(cfg, limit=10)
+                   if isinstance(row, dict) and not context.suppress(str(row.get("title") or ""))]
+    if not isinstance(live_json, dict):
+        live_json = {}
+    gpu = live_json.get("gpu")
+    if isinstance(gpu, dict) and isinstance(gpu.get("cards"), list):
+        gpu["cards"] = [card for card in gpu["cards"] if isinstance(card, dict)
+                        and str(card.get("host", "")).casefold() not in context.inactive]
     hpc_live = _probe_hpc_readonly(cfg)
 
     return {
         "now_str": now_dt.strftime("%Y-%m-%d %H:%M"),
         "slot": slot,
         "node": xc.node_name(cfg),
-        "live_md": live_md,
+        "live_md": board_text(live_md, path=live_path),
         "live_md_mtime": _mtime_label(live_path),
         "live_json": live_json,
         "live_json_mtime": _mtime_label(ls_p),
         "hpc_live": hpc_live,
-        "summary": _head(summary_path, 60, 2600),
+        "summary": board_text(_head(summary_path, 60, 2600), path=summary_path),
         "summary_mtime": _mtime_label(summary_path),
-        "open_decisions": open_dec,
+        "open_decisions": board_text(open_dec, path=open_dec_path),
         "open_decisions_mtime": open_dec_mtime,
         "recent_wechat": "\n".join(wechat),
         "confirmed_facts": confirmed_facts,
         "workers": worker_infos,
+        "router_activity": activity,
         "timers": timers,
         "pending_reviews": reviews,
         "usage_24h": usage_24h,
@@ -3629,6 +3840,9 @@ def _deterministic_briefing(cfg: dict, snap: dict) -> dict:
         notice = "巡检数据不完整。" if checks else "未获取巡检数据。"
         headline = f"{slot_label}（{now_str}）：{notice}"
     wechat_lines.append(f"生产线状态：{w_line}。")
+    activity = _activity_line(snap)
+    if activity:
+        wechat_lines.append(activity)
 
     # GPU / infra snippet from LIVE-STATE.json if available
     gpu_cards = ((snap.get("live_json") or {}).get("gpu") or {}).get("cards") or []
@@ -3681,6 +3895,8 @@ def _deterministic_briefing(cfg: dict, snap: dict) -> dict:
             md.append(f"| {w['name']} | {st} | [看板更新于 {w.get('board_mtime', '未知')}] {last_ln} |")
     else:
         md.append("| (无重型 Worker) | - | 单机轻量模式 |")
+    if activity:
+        md.extend(["", activity])
     md.extend([
         "",
         "## 3. 实时实况摘录（自有设备与可选超算只读队列）",
@@ -3780,6 +3996,8 @@ def _briefing_prompt(snap: dict, persona: str, rules: list[str], profile: str, m
     add("稳定画像", profile, 300)
     add("confirmed_facts", compact(snap.get("confirmed_facts") or []), 1200)
     add("近期微信对话与主动汇报", snap.get("recent_wechat") or "未读取到对话，勿据旧记录催问", 1800, latest=True)
+    add("Router 在途记录，优先于旧看板。暂停仅指 worker，保留作业号和跟踪时间，区分记录与实测",
+        _activity_line(snap), 900)
     hpc = snap.get("hpc_live") or {}
     if hpc.get("enabled"):
         add("超算实时只读", hpc.get("summary") or "未连通", 700)
@@ -3891,6 +4109,16 @@ def run_briefing(cfg: dict, *, dry: bool = False, if_due: bool = False, force: b
         model = BRIEFING_FAST_MODEL if tier_name == "fast" else None
         llm_res = _call_agy(cfg, "xiaor-briefing", tier_name, prompt, BRIEFING_SCHEMA,
                             lane="xiaor-bg", lock_wait=300, fallback_interactive=True, model=model)
+        if llm_res:
+            # A draft may copy an obsolete alert from the previous digest or owner notes.
+            with _router_snapshot_db(cfg) as conn:
+                context = router_memory.AlertContext(conn, cfg)
+            workers = {worker["name"] for worker in snap["workers"]}
+            if any(_contradicts_activity(line, snap.get("router_activity"), workers)
+                   or context.suppress(line, briefing=True)
+                   for value in llm_res.values() if isinstance(value, str)
+                   for line in re.split(r"[。；\n]", value)):
+                llm_res = None
         if llm_res and (draft := _patrol_draft(llm_res.get("wechat_text"))):
             data = _include_morning_diff(cfg, {
                 "headline": (llm_res.get("headline") or "").strip(),
@@ -3898,6 +4126,9 @@ def run_briefing(cfg: dict, *, dry: bool = False, if_due: bool = False, force: b
                 "summary_md": (llm_res.get("summary_md") or "").strip() + "\n",
                 "board_line": (llm_res.get("board_line") or "").strip(),
             }, snap.get("morning_diff"))
+            for field in ("wechat_text", "summary_md"):
+                if activity := _missing_activity(snap, data[field]):
+                    data[field] = data[field].rstrip() + "\n" + activity + "\n"
             used_llm = True
 
     if data is None:

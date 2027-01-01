@@ -1,4 +1,5 @@
 """Owner preferences, confirmed facts and concrete decisions."""
+import contextlib
 import json
 import re
 import sqlite3
@@ -29,6 +30,9 @@ def is_option_reply(text):
 
 
 def initialize(c):
+    c.execute("""create table if not exists asset_states(
+        asset text primary key collate nocase, state text not null
+        check(state in ('retired','frozen','active')), recorded integer not null)""")
     c.execute("""create table if not exists memory_notes(
         id integer primary key autoincrement, rule text unique not null, source text not null,
         session text not null, quote text not null, created integer not null, updated integer not null)""")
@@ -43,6 +47,180 @@ def initialize(c):
             c.execute("""insert or ignore into memory_notes(rule,source,session,quote,created,updated)
                 select text,'旧版记忆','','',coalesce(created,0),coalesce(created,0) from memory""")
         casebook.initialize_rules(c)
+
+
+def record_asset_state(c, asset, state, recorded=None):
+    """Record one exact asset name. Recommissioning overrides older retirement facts."""
+    asset = asset.strip()
+    if not asset or state not in {"retired", "frozen", "active"}:
+        raise ValueError("需要资产名和 retired、frozen 或 active 状态")
+    with contextlib.nullcontext() if c.in_transaction else c:
+        c.execute("""insert into asset_states values(?,?,?)
+                     on conflict(asset) do update set state=excluded.state,recorded=excluded.recorded
+                     where excluded.recorded>=asset_states.recorded""",
+                  (asset, state, int(time.time() if recorded is None else recorded)))
+
+
+def _asset_fact(subject, quote):
+    if not isinstance(subject, str) or not isinstance(quote, str) or subject.startswith("选项确认"):
+        return None
+    # A refusal to restart may accompany an affirmative retirement in the same fact.
+    quote = re.sub(r"(?:还没|没有|未|不|别|勿)\s*(?:(?:再|要|用|是|会|能|想|打算|需要|重新|继续)\s*)*"
+                   r"(?:启用|复租|解冻)", "", quote)
+    if re.search(r"是否|如果|准备|计划|还没|未|没有|不(?:再|要|用|是)?(?:冻结|退役|停租)|[?？吗]", quote):
+        return None
+    name = re.sub(r"^(?:资产|主机|云卡)[/：: ]+", "", subject.strip()).casefold()
+    if not name or name in {"主机", "云卡", "资产", "远程", "gpu", "服务器"}:
+        return None
+    states = re.findall(r"启用|复租|解冻|退役|停租|冻结", quote)
+    if not states:
+        return None
+    return name, {"退役": "retired", "停租": "retired", "冻结": "frozen"}.get(states[-1], "active")
+
+
+def _inactive_assets(c, now):
+    from alwayson import parse_ts_epoch
+
+    states = {}
+    if c is not None:
+        # Include legacy owner facts without rewriting them or relying on top-k recall.
+        with contextlib.suppress(sqlite3.Error):
+            for subject, quote, recorded in c.execute(
+                    """select subject,quote,recorded from confirmed_facts
+                       where quote like '%退役%' or quote like '%停租%' or quote like '%冻结%'
+                       or quote like '%启用%' or quote like '%复租%' or quote like '%解冻%' order by id"""):
+                stamp = parse_ts_epoch(recorded)
+                fact = _asset_fact(subject, quote)
+                if not stamp or stamp > now or not fact:
+                    continue
+                name, state = fact
+                if stamp >= states.get(name, (0,))[0]:
+                    states[name] = (stamp, state != "active")
+        with contextlib.suppress(sqlite3.Error):
+            for name, state, stamp in c.execute("select asset,state,recorded from asset_states where recorded<=?", (now,)):
+                name = name.casefold()
+                if stamp >= states.get(name, (0,))[0]:
+                    states[name] = (stamp, state != "active")
+    return {name for name, (_, inactive) in states.items() if inactive}
+
+
+_IDLE = re.compile(r"空队列|队列(?:为|已|是)?空|队列[：: ]*0(?:个|条|$)|无在途作业|卡空|空闲|gpu_idle:", re.I)
+_OFFLINE = re.compile(r"离线|断连|失联|掉线|无法连接|连接失败|连不上|正常停租|offline|unreachable", re.I)
+_INTENTIONAL = re.compile(r"(?:主动|刻意|有意|按计划)(?:将)?(?:队列|训练队列)?(?:保持)?(?:留空|空置|空闲|暂空)|留空等(?:待)?(?:新)?数据")
+_STATUS_WORDS = re.compile(
+    r"高优先级|高优|告警|提醒|远程|云卡|主机|训练|当前|目前|已经|仍然|是否|如果|就不用管|"
+    r"已|仍|都|了|吗|和|及|与|[ \t，,、：:？！?!【】()（）·]+"
+)
+
+
+def _name_pattern(name):
+    return re.compile(r"(?<![a-z0-9_.-])" + re.escape(name) + r"(?![a-z0-9_.-])", re.I)
+
+
+def _named(text, name):
+    return bool(_name_pattern(name).search(text))
+
+
+class AlertContext:
+    """A single read of the facts and delivery clocks used by both notification paths."""
+
+    def __init__(self, c=None, cfg=None, history=()):
+        from session_history import notice_keys
+
+        self.now = time.time()
+        self.inactive = _inactive_assets(c, self.now)
+        self.recent, self.resolved = notice_keys(c, self.now, cfg, history)
+        self.board = xc.resolve_path(cfg, "board_dir", "board")
+        self.summaries = {}
+        self.checked = set()
+        if c is not None:
+            with contextlib.suppress(sqlite3.Error):
+                for worker, body, stamp in c.execute(
+                        """select worker,body,created_at from events where created_at between ? and ?
+                           and (source like 'job:%' or source like 'worker:%') order by created_at,id""",
+                        (self.now - 86400, self.now)):
+                    self._summary(worker, body, stamp)
+            with contextlib.suppress(sqlite3.Error):
+                for worker, body, stamp in c.execute(
+                        """select actor,evidence,at from case_receipts r join events e on e.id=r.event
+                           where actor=e.worker and at between ? and ? order by at,r.id""",
+                        (self.now - 86400, self.now)):
+                    self._summary(worker, body, stamp)
+
+    def _summary(self, worker, body, stamp):
+        if not worker or not body or stamp < self.summaries.get(worker, (0,))[0]:
+            return
+        # A probe that merely repeats the symptom is not a change of plan.
+        if (_IDLE.search(body) or _OFFLINE.search(body)) and not (
+                _INTENTIONAL.search(body) or re.search("恢复训练|恢复提交|数据已到|重新开跑", body)):
+            return
+        self.summaries[worker] = (stamp, body)
+
+    def intentionally_idle(self, worker):
+        if not worker or not re.fullmatch(r"[\w-]+", worker):
+            return False
+        if worker not in self.checked:
+            self.checked.add(worker)
+            path = self.board / f"{worker}.md"
+            with contextlib.suppress(OSError):
+                stamp = path.stat().st_mtime
+                if max(self.now - 86400, self.summaries.get(worker, (0,))[0]) <= stamp <= self.now + 1:
+                    with path.open("rb") as stream:
+                        stream.seek(max(0, stream.seek(0, os.SEEK_END) - 8192))
+                        tail = stream.read().decode("utf-8", "replace").rstrip()
+                    if tail:
+                        self.summaries[worker] = (stamp, tail.splitlines()[-1])
+        summary = self.summaries.get(worker, (0, ""))[1]
+        return bool(_INTENTIONAL.search(summary) and not re.search(r"不再留空|恢复提交|恢复训练|重新开跑", summary))
+
+    def already_reported(self, text, created_at=None):
+        from session_history import alert_key
+
+        key = alert_key(text)
+        return bool(key and (key in self.recent or (key in self.resolved and created_at is not None
+                                                    and created_at <= self.resolved[key])))
+
+    def suppress(self, text, worker="", created_at=None, *, briefing=False):
+        from session_history import strip_alert_bullets
+
+        if not isinstance(text, str) or not text:
+            return False
+        if self.already_reported(text, created_at):
+            return True
+        if not (_IDLE.search(text) or _OFFLINE.search(text)):
+            return False
+        text = strip_alert_bullets(text)
+        if not worker and _IDLE.search(text):
+            # A standalone patrol may have no event rows for the worker yet.
+            names = set(re.findall(r"[a-zA-Z][a-zA-Z0-9_-]*", text))
+            matches = [w for w in names if w in self.summaries
+                       or (len(w) <= 100 and (self.board / f"{w}.md").is_file())]
+            if len(matches) == 1:
+                worker = matches[0]
+        planned = bool(_IDLE.search(text) and self.intentionally_idle(worker))
+        # Keep a rental follow-up with its host. Other list entries must each
+        # name an inactive asset or describe the worker's planned idle state.
+        for part in re.split(r"[；;。\n]+|[，,、](?!\s*(?:是否|如果)?正常停租)", text):
+            if not part.strip():
+                continue
+            # Account for *all* subjects and symptoms. Unknown hosts and extra
+            # details must survive even when they share a label or punctuation.
+            rest = part
+            for name in self.inactive:
+                rest = _name_pattern(name).sub(" ", rest)
+            if rest == part:
+                if not planned or not _IDLE.search(part) or _OFFLINE.search(part):
+                    return False
+                if briefing and (_INTENTIONAL.search(part) or re.search("无在途作业|空闲", part)):
+                    return False
+                rest = _name_pattern(worker).sub(" ", rest)
+            rest = _OFFLINE.sub(" ", _IDLE.sub(" ", rest))
+            if _STATUS_WORDS.sub("", rest):
+                return False
+        return True
+
+    def filtered(self, text, worker="", created_at=None):
+        return "\n".join(line for line in text.split("\n") if not self.suppress(line, worker, created_at))
 
 
 def stamp(ts):
@@ -241,8 +419,13 @@ def record_option_confirmation(c, history, user_reply, source, turn_id):
 def _store_fact(c, subject, quote, source, recorded=None, *, evidence=None):
     recorded = recorded or datetime.now(xc.get_tz()).isoformat(timespec="seconds")
     with c:
-        c.execute("insert or ignore into confirmed_facts(subject,quote,source,recorded) values(?,?,?,?)",
-                  (subject,quote,source,recorded))
+        inserted = c.execute("insert or ignore into confirmed_facts(subject,quote,source,recorded) values(?,?,?,?)",
+                             (subject,quote,source,recorded))
+        if inserted.rowcount and subject.startswith("资产/") and (fact := _asset_fact(subject, quote)):
+            from alwayson import parse_ts_epoch
+
+            if stamp := parse_ts_epoch(recorded):
+                record_asset_state(c, *fact, recorded=stamp)
         row = c.execute("select * from confirmed_facts where source=? and subject=? and quote=?",
                         (source,subject,quote)).fetchone()
     if row is None:  # The menu was already answered with a different reply.

@@ -481,6 +481,10 @@ def owner_messages(record, owner):
             if isinstance(record.get(key), str) and record[key].strip()]
 
 
+_NOT_DELIVERED = {"failed", "error", "pending", "queued", "outbox", "unknown", "partial_queued",
+                  "deferred_retry", "deferred_window"}
+
+
 def proactive_wechat(cfg, since, until):
     """Stream owner deliveries without the conversation prompt's size and turn limits."""
     from alwayson import parse_ts_epoch
@@ -511,7 +515,7 @@ def proactive_wechat(cfg, since, until):
                         continue
                     if not isinstance(record, dict) or record.get("direction") != "proactive":
                         continue
-                    if record.get("status") in ("failed", "error", "pending", "queued", "outbox"):
+                    if str(record.get("status")).casefold() in _NOT_DELIVERED:
                         continue
                     stamp = parse_ts_epoch(record.get("ts"), tz=tz)
                     if stamp is not None and since <= stamp <= until:
@@ -521,7 +525,171 @@ def proactive_wechat(cfg, since, until):
             continue
 
 
-def record_proactive_turn(c, text, *, now=None, delivered=True):
+ALERT_WINDOW = 600
+_ALERT = re.compile(r"告警|警报|预警|报错|异常|离线|断连|宕机|空队列|队列为空|余额不足|超时|失败|gpu_idle:|disk:|service:", re.I)
+_REFERENCE = re.compile(r"(?:#|(?<![a-zA-Z0-9])E)\d+(?!\d)")
+_SETTLED = re.compile(r"先(?:不动|观察|别动)|观察不动|不用管|已(?:经)?(?:处理|解决|修复)|不再提醒")
+
+
+def initialize_notices(c):
+    c.execute("""create table if not exists wechat_notices(
+        body text not null, created_at integer not null, delivered_at integer not null,
+        resolved_at integer, primary key(delivered_at,body))""")
+
+
+def strip_alert_bullets(body):
+    """Ignore list prefixes while keeping hyphens inside host and worker names."""
+    return re.sub(r"(?m)^[ \t]*[-*•][ \t]+", "", body)
+
+
+def alert_key(body):
+    """Keep measurements, account numbers and failure details in the identity."""
+    if not isinstance(body, str) or not _ALERT.search(body):
+        return ""
+    key = re.sub(r"\s+", "", strip_alert_bullets(body).casefold()).strip("⚠️！!。")
+    key = re.sub(r"^(?:【?(?:高优先级|高优|紧急|告警|预警)】?[:：]?)+", "", key)
+    # The shop gateway and worker use different introductory labels.
+    key = re.sub(r"^(?:shop-ops|小店)(?:那边)?(?:刚才|刚刚)?(?:报了|上报)?[:：]?(?=#)", "", key)
+    return key if len(key) >= 5 else ""
+
+
+def _record_notices(c, text, stamp, created_at=None):
+    for line in text.splitlines():
+        if alert_key(line):
+            c.execute("""insert or ignore into wechat_notices(body,created_at,delivered_at)
+                         values(?,?,?)""", (line.strip(), created_at or stamp, stamp))
+
+
+def notice_keys(c, now, cfg=None, history=()):
+    """Only confirmed deliveries count. The gateway may lead or lag SQLite."""
+    from alwayson import parse_ts_epoch
+
+    since = now - ALERT_WINDOW
+    tz = xc.get_tz(cfg)
+    recent = {alert_key(line) for _, body in proactive_wechat(cfg, since, now)
+              for line in body.splitlines()}
+    for item in history:
+        if (item.get("_proactive") and item.get("role") != "user" and not item.get("_pending")
+                and since <= (parse_ts_epoch(item.get("_ts"), tz=tz) or 0) <= now):
+            recent.update(alert_key(line) for line in item["content"].splitlines())
+    resolved = {}
+    if c is not None:
+        with contextlib.suppress(sqlite3.Error):
+            for body, delivered, closed in c.execute(
+                    """select body,delivered_at,resolved_at from wechat_notices
+                       where delivered_at between ? and ?""", (now - 3 * 86400, now)):
+                key = alert_key(body)
+                if delivered >= since:
+                    recent.add(key)
+                if closed and closed <= now:
+                    resolved[key] = max(closed, resolved.get(key, 0))
+        with contextlib.suppress(sqlite3.Error):
+            for (body,) in c.execute("select message from inbox_batch where state='sent' and sent_at between ? and ?",
+                                     (since, now)):
+                if not body:
+                    continue
+                recent.update(alert_key(line) for line in body.splitlines())
+    recent.discard("")
+    return recent, resolved
+
+
+def notice_history(c, messages, question, received_ts, tz=None):
+    """Reconcile an owner decision with a single alert, preserving the raw transcript."""
+    from alwayson import parse_ts_epoch
+
+    since = received_ts - 3 * 86400
+    previous = None
+    with contextlib.nullcontext() if c.in_transaction else c:
+        for item in [*messages, {"role": "user", "content": question, "_ts": received_ts}]:
+            stamp = parse_ts_epoch(item.get("_ts"), tz=tz)
+            if not stamp or not since <= stamp <= received_ts:
+                previous = None
+                continue
+            body = item["content"].strip()
+            if item.get("_proactive") and item.get("role") == "assistant":
+                if not item.get("_pending"):
+                    created = parse_ts_epoch(item.get("_created_at"), tz=tz)
+                    # Delivery keys use whole seconds. Keep the decision's precision
+                    # so it cannot predate its own turn in the history filter below.
+                    _record_notices(c, body, int(stamp), int(created) if created and created <= stamp else None)
+            elif (item["role"] == "user" and _SETTLED.search(body)
+                  and not re.search(r"吗|[?？]|是否|还没|未解决|如果|不是", body)):
+                refs = set(_REFERENCE.findall(body))
+                direct = (previous and previous.get("role") == "assistant" and not previous.get("_pending")
+                          and re.fullmatch(r"(?:好[的吧]?[,，]?)?(?:先|就|不动|别动|观察|不用管|了|吧|[ 、，。！!])+", body))
+                if direct and not previous.get("_proactive"):
+                    refs = set(_REFERENCE.findall(previous["content"]))
+                    direct = False
+                if len(refs) == 1 or direct:
+                    candidates = []
+                    for line, delivered in c.execute(
+                            """select body,delivered_at from wechat_notices
+                               where resolved_at is null and delivered_at between ? and ? order by delivered_at desc""",
+                            (since, stamp)):
+                        if refs:
+                            if refs != set(_REFERENCE.findall(line)):
+                                continue
+                        elif (line != previous["content"].strip() or stamp - delivered > ALERT_WINDOW
+                              or len(_REFERENCE.findall(line)) > 1):
+                            continue
+                        candidates.append((line, delivered))
+                    if len({alert_key(line) for line, _ in candidates}) == 1:
+                        c.executemany("""update wechat_notices set resolved_at=?
+                                         where body=? and delivered_at=? and resolved_at is null""",
+                                      [(stamp, *row) for row in candidates])
+            previous = item
+        records = c.execute("""select body,created_at,delivered_at,resolved_at from wechat_notices
+                               where delivered_at between ? and ? order by delivered_at""",
+                            (since, received_ts)).fetchall()
+
+    closed = {(line, delivered): created for line, created, delivered, resolved in records
+              if resolved and resolved < received_ts}
+    history = []
+    for item in messages:
+        if item.get("_proactive") and item.get("role") == "assistant" and closed:
+            stamp = int(parse_ts_epoch(item.get("_ts"), tz=tz) or 0)
+            lines = []
+            for line in item["content"].splitlines():
+                created = closed.get((line.strip(), stamp))
+                if created:
+                    when = dt.datetime.fromtimestamp(created, tz).strftime("%m-%d %H:%M")
+                    related = set(_REFERENCE.findall(question)).intersection(_REFERENCE.findall(line))
+                    line = f"（{when} 提醒已闭环）" + (line if related else "")
+                lines.append(line)
+            item = dict(item, content="\n".join(lines))
+        history.append(item)
+    return history, records
+
+
+_ALERT_RECENCY = re.compile(
+    r"(?:刚才|刚刚)(?=\s*(?:小店(?:那边)?|shop-ops|系统)?\s*"
+    r"(?:上报|报了|发来|触发|收到|推送|出现|发生|升级|[#E]\d+|" + _ALERT.pattern + r"))", re.I
+)
+
+
+def date_old_alerts(reply, records, now, tz=None):
+    """Correct false recency in a generated reply without dropping any of its content."""
+    if not records or not re.search("刚才|刚刚", reply):
+        return reply
+    latest = {}
+    for body, created, delivered, resolved in records:
+        for ref in _REFERENCE.findall(body):
+            latest[ref] = (created, resolved)
+
+    def correct(match):
+        sentence = match.group()
+        refs = set(_REFERENCE.findall(sentence))
+        if len(refs) == 1 and _ALERT.search(sentence):
+            created, closed = latest.get(next(iter(refs)), (now, None))
+            if closed and now - created > ALERT_WINDOW:
+                when = dt.datetime.fromtimestamp(created, tz).strftime("%m-%d %H:%M")
+                return _ALERT_RECENCY.sub(when, sentence)
+        return sentence
+
+    return re.sub(r"[^，,；;。！？\n]+", correct, reply)
+
+
+def record_proactive_turn(c, text, *, now=None, delivered=True, created_at=None):
     """Record acceptance once, independently of later pending-message retries."""
     if not isinstance(text, str) or not (body := text.strip()) or body.startswith("[SILENT]"):
         return
@@ -529,6 +697,19 @@ def record_proactive_turn(c, text, *, now=None, delivered=True):
         stamp = int(time.time() if now is None else now)
         # Never commit or roll back an enclosing outbox transaction.
         with contextlib.nullcontext() if c.in_transaction else c:
+            if delivered and alert_key(body):
+                # An inbox push can be delayed. Only inherit a single unambiguous
+                # origin, never assign the oldest event time to an entire digest.
+                if created_at is None:
+                    with contextlib.suppress(sqlite3.Error):
+                        row = c.execute(
+                            """select min(q.created_at) from inbox_batch b join inbox_queue q on q.batch=b.id
+                               where b.state='sent' and b.sent_at between ? and ? and b.message=?
+                               and q.suppressed=0 having count(*)=1""", (stamp - 1, stamp, body)).fetchone()
+                        if row:
+                            created_at = row[0]
+                with contextlib.suppress(sqlite3.Error):
+                    _record_notices(c, body, stamp, created_at)
             row = c.execute(
                 """insert into turns(sid,role,text,ts)
                    select 'wechat-owner','assistant',?,?
@@ -560,6 +741,8 @@ def supplement_wechat_notices(c, messages, *, wechat_log, received_ts):
             for msg in messages:
                 if msg["role"] == "assistant" and msg["content"] in notices:
                     msg["_proactive"] = True
+                    if notices[msg["content"]] == "pending_notice":
+                        msg["_pending"] = True
             return
         latest = parse_ts_epoch(messages[-1].get("_ts")) if messages else None
         logged = {m["content"].strip() for m in messages if m["role"] == "assistant"}
@@ -609,8 +792,13 @@ def recent_wechat(max_items=32, max_chars=32000, cfg=None, *, redact=None):
                 if not isinstance(record, dict):
                     continue
                 stamp = record.get("ts")
-                stamp = stamp.strip() if isinstance(stamp, str) and stamp.strip() else ""
+                if isinstance(stamp, str):
+                    stamp = stamp.strip()
+                elif not isinstance(stamp, (float, int)) or isinstance(stamp, bool):
+                    stamp = ""
                 is_proactive = record.get("direction") == "proactive"
+                if is_proactive and str(record.get("status")).casefold() in _NOT_DELIVERED:
+                    continue
                 for role, content in reversed(owner_messages(record, owner)):
                     if redact is not None:
                         content = redact(content)
@@ -619,6 +807,8 @@ def recent_wechat(max_items=32, max_chars=32000, cfg=None, *, redact=None):
                         item["_ts"] = stamp
                     if is_proactive and role == "assistant":
                         item["_proactive"] = True
+                        if record.get("created_at"):
+                            item["_created_at"] = record["created_at"]
                     recent.append(item)
                     remaining -= len(recent[-1]["content"])
                     if len(recent) >= max_items or not remaining:

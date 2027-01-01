@@ -67,6 +67,8 @@ def _is_memory_feedback(c, sid, text):
 
 
 def db():
+    from session_history import initialize_notices
+
     STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
     c = sqlite3.connect(STATE / "router.sqlite", timeout=15)
     c.row_factory = sqlite3.Row
@@ -109,6 +111,7 @@ def db():
                     if "duplicate column name" not in str(exc).lower():
                         raise
     casebook.initialize(c)
+    initialize_notices(c)
     memory.initialize(c)
     alwayson.initialize(c)
     return c
@@ -558,7 +561,9 @@ TOOLS = [
             "escalate": "需请用户判断的具体情形",
         },
     ),
-    tool_spec("record_fact", "归档用户明确陈述的事实或已核实的选项确认，不派工。确认不代表已执行", {"subject":"含对象的事项名","quote":"当前用户原话，短确认照抄，勿改写成方案内容"}),
+    tool_spec("record_fact", "归档用户明确陈述的事实或已核实的选项确认，不派工。确认不代表已执行",
+              {"subject":"含对象的事项名。明确退役、停租、冻结或重新启用时用 资产/精确主机名",
+               "quote":"当前用户原话，短确认照抄，勿改写成方案内容"}),
     tool_spec("recall", "按主题查长期偏好、以往实际决定和长期记忆片段，可换同义词或 worker 名再查", {"query": "简短关键词"}),
     tool_spec("memory_search", "在长期记忆库里检索切片（历史微信对话、共享记忆文档、工作区笔记、日记、事实、规则），返回带出处的片段。回忆“之前怎么定的/配置在哪/上次聊过什么”时先用它，关键词可换同义词多查几次",
               {"query": "关键词或短句",
@@ -1225,7 +1230,7 @@ ROOT_CAUSE_PROMPT = (
 
 
 def ask(c, sid, text, origin, *, review=None, long=False, model_override=None):
-    from session_history import ToolTrace, finish_recovery, previous_stall
+    from session_history import ToolTrace, date_old_alerts, finish_recovery, notice_history, previous_stall
 
     if not text.strip():
         raise ValueError("消息为空")
@@ -1274,6 +1279,7 @@ def ask(c, sid, text, origin, *, review=None, long=False, model_override=None):
     sysmsg += "\n\n## 待拍板事项与二次确认\n" + alwayson.DECISION_PROMPT
     sysmsg += ROOT_CAUSE_PROMPT + report_prompt
     background = alwayson.is_selfrun(sid, origin)
+    notices = []
     messages = []
     if background:
         sysmsg += "\n后台任务只汇报本次任务的结果。无关待办另行通知，不拼接事件编号、内部引用或原文。"
@@ -1305,6 +1311,10 @@ def ask(c, sid, text, origin, *, review=None, long=False, model_override=None):
         if sid == "wechat-owner":
             from session_history import supplement_wechat_notices
             supplement_wechat_notices(c, messages, wechat_log=wechat_log, received_ts=turn_user_ts)
+            with contextlib.suppress(sqlite3.Error):
+                messages, notices = notice_history(c, messages, text, turn_user_ts, cur_tz)
+            sysmsg += ("\n只回应本次话题，不附带无关提醒。已闭环或决定先观察的事不再主动提起，"
+                       "包括旧批报里的同一事项。追问时按原始时间说明，不把旧提醒称为刚才。")
         if batch_parts and len(batch_parts) > 1:
             sysmsg += "\n主人本次连续发了多条分片消息（文字或图片/文件），已按发送顺序合并为同一条上下文，请结合全部内容统一回答一次。"
         sysmsg += ("\n下面是最近的微信对话和主动提醒记录，排队中的通知未必已送达。历史消息只用来理解指代。"
@@ -1415,7 +1425,7 @@ def ask(c, sid, text, origin, *, review=None, long=False, model_override=None):
         if patrol_history:
             import patrol
             reply = patrol.guard_status_reply(reply, patrol_history, question)
-        return reply
+        return date_old_alerts(reply, notices, turn_user_ts, cur_tz)
 
     def _format_report(reply):
         if background:

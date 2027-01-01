@@ -29,7 +29,7 @@ from router_core import (
     tool,
     tool_spec,
 )
-from session_history import model_request, recent_wechat, record_proactive_turn
+from session_history import ALERT_WINDOW, alert_key, model_request, recent_wechat, record_proactive_turn
 
 INBOX_MESSAGE_BYTES = 1800
 # Allow space for the four local report excerpts, account labels and alerts.
@@ -205,6 +205,17 @@ def _recent_reports(c):
     )
 
 
+class _Reports(list):
+    """Carry delivery timestamps alongside the existing full-text readback list."""
+
+    def __init__(self, history):
+        super().__init__(body for _, label, body in history if label != "user")
+        self.deliveries = [{"_ts": ts, "content": body, "_proactive": True}
+                           for ts, label, body in history if label == "小r主动汇报"]
+        cutoff = time.time() - ALERT_WINDOW
+        self.recent = [body for ts, label, body in history if label != "user" and ts >= cutoff]
+
+
 def _wechat_context(c, questions=None):
     now = time.time()
     cutoff = now - REPORT_WINDOW
@@ -241,7 +252,7 @@ def _wechat_context(c, questions=None):
         remaining[role] -= len(line) + 1
         if remaining[role] >= 0:
             lines.append(line)
-    return "\n".join(reversed(lines)), [body for _, label, body in history if label != "user"]
+    return "\n".join(reversed(lines)), _Reports(history)
 
 
 def _dispatch_context(c, batch_workers=()):
@@ -316,6 +327,8 @@ def _already_reported(worker, source, body, reports):
     result = _result_text(body)
     if len(result) < 6:
         return False
+    if alert_key(body):
+        reports = getattr(reports, "recent", reports)
     for report in reports:
         if not (_mentions(report, worker) or
                 (source.startswith("job:") and _mentions(report, source[4:]))):
@@ -328,6 +341,7 @@ def _already_reported(worker, source, body, reports):
 def _review_rows(c, sid, evidence=None):
     questions = []
     history, reports = _wechat_context(c, questions)
+    context = router_memory.AlertContext(c, history=getattr(reports, "deliveries", ()))
     question = "\n".join(questions[-3:])
     if evidence is not None:
         evidence.update(question=question, reports=[], workers=set(), observations=[])
@@ -335,7 +349,7 @@ def _review_rows(c, sid, evidence=None):
         """select q.rowid,q.version,e.id,e.worker,e.status,e.source,
                   case when q.version>0 and coalesce(original.created_at,e.created_at) < ?
                        then '' else e.body end,r.action,r.evidence,
-                  exists(select 1 from jobs where origin='event:'||e.id)
+                  exists(select 1 from jobs where origin='event:'||e.id),q.created_at,e.sent
            from inbox_queue q join events e on e.id=q.event
            left join inbox_queue original on original.event=e.id and original.version=0
            left join case_receipts r on r.id=q.version
@@ -345,7 +359,7 @@ def _review_rows(c, sid, evidence=None):
     sampled = {}
     kiro_refs = set()
     comparisons = 0
-    for key, version, event, worker, status, source, body, action, note, assigned in rows:
+    for key, version, event, worker, status, source, body, action, note, assigned, created, sent in rows:
         worker, source, body, note = worker or "", source or "", body or "", note or ""
         # A dispatch settles the original request and repeats of that request.
         # A later receipt on the same stable ID can still contain new evidence.
@@ -363,11 +377,15 @@ def _review_rows(c, sid, evidence=None):
         result = preview
         if not action and full and record["truncated"]:
             result = body.partition("\n")[0] + "\n" + full if source.startswith("job:") else full
-        if _already_reported(worker, source, result, reports):
+        # A direct push may have marked this exact event before the gateway log arrived.
+        direct = (not version and sent and created and context.now - ALERT_WINDOW <= created <= context.now)
+        if (context.suppress(result, worker, created) or (direct and alert_key(result))
+                or _already_reported(worker, source, result, reports)):
             stale.append((key,))
             continue
         part = f"E{event} · {worker} · {status}"
-        if not action or not (taken_over or _already_reported(worker, source, body, reports)):
+        if not action or not (taken_over or context.suppress(body, worker, created)
+                              or _already_reported(worker, source, body, reports)):
             part += f"\n{body}"
         if action:
             part += f"\n后续 {action}：{note}"
