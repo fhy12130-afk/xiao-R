@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
@@ -422,25 +423,30 @@ class CodexTaskGuardTests(unittest.TestCase):
         self.assertEqual(p3.returncode, 75)
         self.assertEqual(json.loads(p3.stdout)["status"], "not_logged_in")
 
+    def _wait_for_launches(self, log_file, count):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if log_file.exists() and log_file.read_text().count("\n") >= count:
+                return
+            time.sleep(0.01)
+        self.fail(f"Timed out waiting for {count} fake Codex launches in {log_file}")
+
     def test_concurrency_cap_two_slots(self):
-        results = [None, None]
+        log_file = self.root / "launches.jsonl"
 
         def worker(idx):
-            results[idx] = self._run(
+            return self._run(
                 ["ask", "-C", str(self.work), "--name", f"w{idx}", "--lock-wait", "5"],
                 prompt=f"task-{idx}",
-                env_extra={"FAKE_CODEX_SLEEP": "1.2"},
+                env_extra={"FAKE_CODEX_SLEEP": "2.0", "FAKE_CODEX_LOG": log_file},
             )
 
-        t1 = threading.Thread(target=worker, args=(0,))
-        t2 = threading.Thread(target=worker, args=(1,))
-        t1.start()
-        t2.start()
-        time.sleep(0.35)
-        # Third concurrent caller with --lock-wait 0 must immediately get busy (exit 75)
-        p3 = self._run(["ask", "-C", str(self.work), "--name", "w2", "--lock-wait", "0"], prompt="task-2")
-        t1.join()
-        t2.join()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            workers = [pool.submit(worker, idx) for idx in range(2)]
+            self._wait_for_launches(log_file, 2)
+            # Third concurrent caller with --lock-wait 0 must immediately get busy (exit 75)
+            p3 = self._run(["ask", "-C", str(self.work), "--name", "w2", "--lock-wait", "0"], prompt="task-2")
+            results = [future.result() for future in workers]
 
         self.assertEqual(p3.returncode, 75, p3.stdout)
         self.assertEqual(json.loads(p3.stdout)["status"], "busy")
@@ -533,25 +539,22 @@ class CodexTaskGuardTests(unittest.TestCase):
         self.assertEqual(p5.returncode, 0, p5.stdout)
 
     def test_inflight_quota_reservation_blocks_second_slot(self):
-        res0 = [None]
-
-        def slow():
-            res0[0] = self._run(
+        log_file = self.root / "launches.jsonl"
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            slow = pool.submit(
+                self._run,
                 ["ask", "-C", str(self.work), "--name", "slow0", "--lock-wait", "5"],
                 prompt="first",
-                env_extra={"CODEX_TASK_MAX_5H": "1", "FAKE_CODEX_SLEEP": "1.2"},
+                env_extra={"CODEX_TASK_MAX_5H": "1", "FAKE_CODEX_SLEEP": "2.0", "FAKE_CODEX_LOG": log_file},
             )
-
-        t = threading.Thread(target=slow)
-        t.start()
-        time.sleep(0.35)
-        p1 = self._run(
-            ["ask", "-C", str(self.work), "--name", "fast1", "--lock-wait", "5"],
-            prompt="second",
-            env_extra={"CODEX_TASK_MAX_5H": "1"},
-        )
-        t.join()
-        self.assertEqual(res0[0].returncode, 0, res0[0].stdout)
+            self._wait_for_launches(log_file, 1)
+            p1 = self._run(
+                ["ask", "-C", str(self.work), "--name", "fast1", "--lock-wait", "5"],
+                prompt="second",
+                env_extra={"CODEX_TASK_MAX_5H": "1"},
+            )
+            p0 = slow.result()
+        self.assertEqual(p0.returncode, 0, p0.stdout)
         self.assertEqual(p1.returncode, 75, p1.stdout)
         self.assertEqual(json.loads(p1.stdout)["status"], "quota_cap")
 

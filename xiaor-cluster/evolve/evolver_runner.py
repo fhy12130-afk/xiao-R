@@ -158,9 +158,9 @@ def check_modules(home, policy, paths):
     return ""
 
 
-def git(cwd, *args, **kw):
+def git(cwd, *args, timeout=120, **kw):
     return subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-C", cwd, *args],
-                          check=True, capture_output=True, timeout=120, **kw).stdout
+                          check=True, capture_output=True, timeout=timeout, **kw).stdout
 
 
 def redact(text):
@@ -394,23 +394,13 @@ def staging_host():
     return host
 
 
-def _find_ruff_bin():
+def _find_ruff_bin(ci_py=""):
     if os.getenv("XIAOR_DISABLE_RUFF_LINT") == "1":
         return ""
     explicit = os.getenv("XIAOR_RUFF_BIN", "").strip()
     if explicit:
         return explicit if os.path.isfile(explicit) and os.access(explicit, os.X_OK) else ""
-    found = shutil.which("ruff")
-    if found:
-        return found
-    for candidate in (
-        Path.home() / "opt/bin/ruff",
-        Path.home() / ".local/bin/ruff",
-        Path("/data/agents/router/bin/ruff"),
-    ):
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return str(candidate)
-    return ""
+    return public_ci.find_host_tool("ruff", ci_py) or shutil.which("/data/agents/router/bin/ruff") or ""
 
 
 def lint_candidate(snapshot, entries=None):
@@ -449,6 +439,36 @@ def _public_ci_repo(home):
 
 def _find_ci_python(home):
     return public_ci.find_ci_python(home, _public_ci_repo(home))
+
+
+def _refresh_public_ci_repo(repo):
+    """Fast-forward only the clean managed checkout. Offline runs can still check HEAD."""
+    if os.getenv("XIAOR_PUBLIC_CI_REPO", "").strip():
+        return
+    try:
+        if git(repo, "status", "--porcelain", "--untracked-files=normal", timeout=20):
+            return
+        if not git(repo, "remote", "get-url", "origin", timeout=20).strip():
+            return
+
+        env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+        # Match xiaor-github-sync's deploy key and optional HTTPS CONNECT proxy.
+        key = env.get("XIAOR_PUBLIC_GIT_SSH_KEY", "").strip()
+        default_key = Path.home() / ".ssh/id_ed25519_xiaor_deploy"
+        if not key and default_key.is_file():
+            key = str(default_key)
+        if key and "GIT_SSH_COMMAND" not in env:
+            ssh = ["ssh", "-i", key, "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
+                   "-o", "ConnectTimeout=15", "-o", "StrictHostKeyChecking=accept-new"]
+            proxy = env.get("XIAOR_PUBLIC_GIT_PROXY", "127.0.0.1:7890").strip()
+            if proxy and env.get("XIAOR_PUBLIC_GIT_NO_PROXY") != "1" and shutil.which("nc"):
+                ssh.extend(["-o", "HostName=ssh.github.com", "-o", "Port=443",
+                            "-o", f"ProxyCommand=nc -X connect -x {proxy} %h %p"])
+            env["GIT_SSH_COMMAND"] = shlex.join(ssh)
+        git(repo, "fetch", "origin", "main", env=env, timeout=20)
+        git(repo, "merge", "--ff-only", "FETCH_HEAD", env=env, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        pass
 
 
 def _public_files(root):
@@ -490,7 +510,10 @@ def verify_public_repo_ci(snapshot):
     try:
         home = Path(os.getenv("XIAOR_HOME") or "~/.xiaor").expanduser()
         repo = _public_ci_repo(home)
-        if not (repo / ".git").exists() or not (repo / ".github/workflows/ci.yml").is_file():
+        if not (repo / ".git").exists():
+            return skipped
+        _refresh_public_ci_repo(repo)
+        if not (repo / ".github/workflows/ci.yml").is_file():
             return skipped
         ci_py = _find_ci_python(home)
         if not ci_py:
@@ -500,7 +523,7 @@ def verify_public_repo_ci(snapshot):
             git(repo, "worktree", "add", "--detach", wt, "HEAD")
             try:
                 _overlay_public_files(Path(snapshot), wt)
-                result = public_ci.run_contracts(wt, ci_py, ruff_bin=_find_ruff_bin(), stage_overlay=True)
+                result = public_ci.run_contracts(wt, ci_py, ruff_bin=_find_ruff_bin(ci_py), stage_overlay=True)
             finally:
                 git(repo, "worktree", "remove", "--force", wt)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:

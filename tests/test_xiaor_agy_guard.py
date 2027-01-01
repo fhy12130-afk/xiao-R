@@ -197,6 +197,15 @@ def wait_until(check):
         time.sleep(.02)
 
 
+def wait_for_running(state, count=1):
+    # The child can write starts before Popen returns. The parent publishes
+    # running only after writing the batch timestamp and registering the PID.
+    ledger = state / "inflight.json"
+    wait_until(lambda: ledger.exists() and sum(
+        entry.get("phase") == "running" for entry in json.loads(ledger.read_bytes()).values()
+    ) == count)
+
+
 def start(cmd, commands):
     p = subprocess.Popen(cmd, **commands, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     p.stdin.write("offline")
@@ -239,9 +248,12 @@ def test_batch_pacing_without_serial_execution_lock(state, commands, tmp_path):
     procs = [start(AGY, commands)]
     try:
         wait_until(starts.exists)
+        wait_until((state / ".last-batch-ts").exists)
+        wait_for_running(state)
         t0 = float((state / ".last-batch-ts").read_text())
         procs.append(start(CTL, commands))
         wait_until(lambda: len(starts.read_text().splitlines()) == 2)
+        wait_for_running(state, count=2)
         assert float((state / ".last-batch-ts").read_text()) - t0 >= 1
         assert guard.status(state)[0]["inflight_by_lane"]["batch"] == 2
         assert not (state / ".lock").exists()
@@ -259,6 +271,7 @@ def test_sigterm_releases_reservation_and_records_once(state, tmp_path, commands
     proc = start(cmd, commands)
     try:
         wait_until((tmp_path / "starts").exists)
+        wait_for_running(state)
         proc.terminate()
         proc.communicate(timeout=7)
         assert proc.returncode == 143
@@ -540,6 +553,7 @@ def test_fifo_at_append_after_launch_retains_recoverable_charge(state, commands,
     proc = start(CTL, commands)
     try:
         wait_until((tmp_path / "starts").exists)
+        wait_for_running(state)
         (state / name).unlink()
         os.mkfifo(state / name, mode=0o600)
         hold.unlink()
@@ -761,7 +775,7 @@ def test_killed_wrapper_keeps_live_child_reserved_then_charges_once(state, comma
     path = state / "inflight.json"
     try:
         wait_until((tmp_path / "starts").exists)
-        wait_until(lambda: any("child_pid" in r for r in json.loads(path.read_bytes()).values()))
+        wait_for_running(state)
         (token, info), = json.loads(path.read_bytes()).items()
         child = info["child_pid"]
         assert child != info["pid"] == proc.pid
@@ -820,7 +834,7 @@ def test_deadline_bounds_guard_lock_waits(state, commands, tmp_path, lock):
 
 @pytest.mark.parametrize("queue", ["pacing", "execution", "running"])
 def test_agentctl_batch_deadline_covers_queue_and_child(state, commands, tmp_path, queue):
-    commands["env"].update(AGY_EXEC_TIMEOUT="1", AGY_TOOL_STALL_SEC="0")
+    commands["env"].update(AGY_EXEC_TIMEOUT="2" if queue == "running" else "1", AGY_TOOL_STALL_SEC="0")
     if queue == "pacing":
         guard.tunables.atomic_json(state / ".last-batch-ts", time.time())
         commands["env"]["AGY_BATCH_PACING_SEC"] = "12"
@@ -828,7 +842,7 @@ def test_agentctl_batch_deadline_covers_queue_and_child(state, commands, tmp_pat
         commands["env"]["AGY_LOCK_ENABLED"] = "1"
     (tmp_path / "hold").touch()
     with guard.tunables.file_lock(state / ".lock"):
-        result = subprocess.run(CTL, **commands, input="offline", capture_output=True, timeout=5, check=False)
+        result = subprocess.run(CTL, **commands, input="offline", capture_output=True, timeout=8, check=False)
     assert result.returncode == 124, result.stderr
     assert "总时限" in result.stderr
     assert (tmp_path / "starts").exists() is (queue == "running")
@@ -949,7 +963,7 @@ def test_finish_lock_timeout_preserves_result_and_one_charge(state, commands, tm
     proc = start([*AGY, "--timeout", "2"], commands)
     try:
         wait_until((tmp_path / "starts").exists)
-        wait_until(lambda: any(i.get("phase") == "running" for i in json.loads(ledger.read_bytes()).values()))
+        wait_for_running(state)
         token, = json.loads(ledger.read_bytes())
         # An error must complete the chain. A success must break it even if
         # three failures were recorded by other tasks while this one ran.
@@ -1081,8 +1095,10 @@ runpy.run_path(sys.argv[0], run_name="__main__")
     proc = start(argv, commands)
     try:
         wait_until((tmp_path / "starts").exists)
-        wait_until((tmp_path / "spawned").exists)
-        child = int((tmp_path / "spawned").read_text())
+        # This fault targets launching, before the parent registers the child.
+        spawned = tmp_path / "spawned"
+        wait_until(lambda: spawned.exists() and spawned.read_text().isdigit())
+        child = int(spawned.read_text())
         (token, info), = json.loads(ledger.read_bytes()).items()
         assert info["phase"] == "launching" and info["launch_started_at"] <= time.time()
         assert "child_pid" not in info and not stamp.exists()

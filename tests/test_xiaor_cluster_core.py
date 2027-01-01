@@ -8,6 +8,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -2019,14 +2020,35 @@ def test_wechat_default_debounce_and_interject_defaults(router_db, monkeypatch):
     assert cfg["interject_max_rounds"] == 3
 
 
+def _run_with_tool_interrupt(cmd, *, signal_file, env, **kwargs):
+    ready = signal_file.with_suffix(".ready")
+
+    def _trigger():
+        deadline = time.monotonic() + 5
+        while not ready.exists():
+            if time.monotonic() >= deadline:
+                pytest.fail(f"Timed out waiting for first tool event at {ready}")
+            time.sleep(0.01)
+        time.sleep(0.05)  # Give agy-task time to consume the flushed tool event.
+        sent_at = time.monotonic()
+        signal_file.write_text("changed", encoding="utf-8")
+        return sent_at
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        trigger = pool.submit(_trigger)
+        proc = subprocess.run(cmd, env={**env, "FAKE_TOOL_READY": str(ready)}, **kwargs)
+        finished_at = time.monotonic()
+        sent_at = trigger.result()
+        assert sent_at < finished_at, "agy-task exited before the interrupt was sent"
+        return proc, finished_at - sent_at
+
+
 def test_agy_task_interrupt_readonly_preempt_vs_side_effect_guard_and_force(tmp_path):
     """验证 agy-task 三条安全契约：
     1) 纯思考/只读 read_file 阶段收到 --interrupt-file 信号立即安全中止（status=interrupted）；
     2) 一旦调用 run_command，普通 --interrupt-file 绝不强杀半截命令（正常完成 status=ok）；
     3) 收到 --force-interrupt-file（/打断）即使在 run_command 中也立即中止（status=force_interrupted, had_side_effect_tool=True）。
     """
-    import threading
-
     home = tmp_path / "home"
     opt_bin = home / "opt" / "bin"
     opt_bin.mkdir(parents=True)
@@ -2038,21 +2060,26 @@ def test_agy_task_interrupt_readonly_preempt_vs_side_effect_guard_and_force(tmp_
     fake_agy.write_text(
         """#!/usr/bin/env python3
 import json, os, sys, time
+from pathlib import Path
 if len(sys.argv) > 1 and sys.argv[1] == "usage":
     print(json.dumps({"command": {"data": {"groups": [{"buckets": [{"id": "gemini-weekly", "remaining_fraction": 0.8, "reset_time": "2099-01-01T00:00:00Z"}, {"id": "gemini-5h", "remaining_fraction": 0.9, "reset_time": "2099-01-01T00:00:00Z"}]}]}}}), flush=True)
     sys.exit(0)
 mode = os.environ.get("FAKE_AGY_MODE", "readonly")
+ready = Path(os.environ["FAKE_TOOL_READY"])
 if mode == "readonly":
     print(json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "state": "ACTIVE", "tool_name": "read_file", "tool_info": {"name": "read_file"}}}), flush=True)
+    ready.touch()
     print(json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "state": "DONE", "tool_name": "read_file"}}), flush=True)
     time.sleep(10)
 elif mode == "run_cmd_finish":
     print(json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "state": "ACTIVE", "tool_name": "run_command", "tool_info": {"name": "run_command"}}}), flush=True)
+    ready.touch()
     time.sleep(1.2)
     print(json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "state": "DONE", "tool_name": "run_command"}}), flush=True)
     print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "done", "usage": {}}}), flush=True)
 elif mode == "run_cmd_hang":
     print(json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "state": "ACTIVE", "tool_name": "run_command", "tool_info": {"name": "run_command"}}}), flush=True)
+    ready.touch()
     time.sleep(10)
 """,
         encoding="utf-8",
@@ -2061,21 +2088,12 @@ elif mode == "run_cmd_hang":
     agy_task = PLANE / "agy-task"
     base_env = {**os.environ, **_guard_paths(home), "HOME": str(home), "AGENTS": str(agents), "XIAOR_HOME": str(agents)}
 
-    def _run_case(mode, touch_file, delay=0.35, use_force=False):
+    def _run_case(mode, use_force=False):
         sig = tmp_path / f"sig-{mode}"
         sig.write_text("base", encoding="utf-8")
         force = tmp_path / f"force-{mode}"
         force.write_text("fbase", encoding="utf-8")
-        target_file = force if use_force else sig
-
-        def _trigger():
-            time.sleep(delay)
-            target_file.write_text("changed", encoding="utf-8")
-
-        t = threading.Thread(target=_trigger, daemon=True)
-        t.start()
-        t0 = time.time()
-        p = subprocess.run(
+        p, elapsed = _run_with_tool_interrupt(
             [
                 sys.executable, str(agy_task),
                 "--name", f"test-{mode}", "--lane", "interactive", "--model", "gemini-test",
@@ -2083,26 +2101,26 @@ elif mode == "run_cmd_hang":
                 "--force-interrupt-file", str(force), "--force-interrupt-baseline", "fbase",
                 "--timeout", "15",
             ],
+            signal_file=force if use_force else sig,
             check=False, input="测试消息",
             text=True,
             capture_output=True,
             env={**base_env, "FAKE_AGY_MODE": mode},
             timeout=20,
         )
-        t.join(timeout=2)
-        return json.loads(p.stdout.strip().splitlines()[-1]), time.time() - t0
+        return json.loads(p.stdout.strip().splitlines()[-1]), elapsed
 
     # 1) 只读阶段插话 -> 立即安全打断
-    r1, dt1 = _run_case("readonly", "sig", delay=0.35, use_force=False)
+    r1, dt1 = _run_case("readonly")
     assert r1["status"] == "interrupted" and r1["had_side_effect_tool"] is False
     assert dt1 < 4.0
 
     # 2) 已调用 run_command -> 普通插话不得强杀，正常完成
-    r2, _ = _run_case("run_cmd_finish", "sig", delay=0.35, use_force=False)
+    r2, _ = _run_case("run_cmd_finish")
     assert r2["ok"] is True and r2["status"] == "ok"
 
     # 3) 已调用 run_command 但收到 /打断 强制信号 -> 立即打断并标明可能有副作用
-    r3, dt3 = _run_case("run_cmd_hang", "force", delay=0.35, use_force=True)
+    r3, dt3 = _run_case("run_cmd_hang", use_force=True)
     assert r3["status"] == "force_interrupted" and r3["had_side_effect_tool"] is True
     assert dt3 < 4.0
 
@@ -2333,8 +2351,6 @@ def test_agy_task_quota_guard_and_opencode_cascade(tmp_path):
     4) --status 同时完整展示四锁道 + quota + opencode（含 runs_24h）；
     5) OpenCode 路径同样遵守 --interrupt-file（只读可断、写命令保护）与 --force-interrupt-file 契约。
     """
-    import threading
-
     home = tmp_path / "home"
     opt_bin = home / "opt" / "bin"
     opt_bin.mkdir(parents=True)
@@ -2371,6 +2387,7 @@ print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response":
     fake_oc.write_text(
         """#!/usr/bin/env python3
 import json, os, sys, time
+from pathlib import Path
 prompt = sys.stdin.read()
 mode = os.environ.get("FAKE_OC_MODE", "schema")
 model = sys.argv[sys.argv.index("--model") + 1] if "--model" in sys.argv else ""
@@ -2381,9 +2398,11 @@ if mode == "schema":
     print(json.dumps({"sessionID": "ses_oc_1", "type": "step_finish", "part": {"tokens": {"input": 100, "output": 20, "reasoning": 5, "cache": {"read": 10}}}}), flush=True)
 elif mode == "readonly_hang":
     print(json.dumps({"sessionID": "ses_oc_2", "type": "tool_use", "part": {"tool": "read", "state": {"status": "completed", "input": {"path": "/tmp/a"}}}}), flush=True)
+    Path(os.environ["FAKE_TOOL_READY"]).touch()
     time.sleep(10)
 elif mode == "bash_finish":
     print(json.dumps({"sessionID": "ses_oc_3", "type": "tool_use", "part": {"tool": "bash", "state": {"status": "completed", "input": {"command": "echo hi > result.txt"}}}}), flush=True)
+    Path(os.environ["FAKE_TOOL_READY"]).touch()
     time.sleep(1.0)
     print(json.dumps({"sessionID": "ses_oc_3", "type": "text", "part": {"text": "bash-done"}}), flush=True)
 elif mode == "quota_err":
@@ -2440,41 +2459,30 @@ elif mode == "quota_err":
     sig = tmp_path / "oc-sig"
     sig.write_text("base", encoding="utf-8")
 
-    def _touch(path, delay=0.3):
-        time.sleep(delay)
-        path.write_text("changed", encoding="utf-8")
-
-    t1 = threading.Thread(target=_touch, args=(sig,), daemon=True)
-    t1.start()
-    t0 = time.time()
-    p_int = subprocess.run(
+    p_int, elapsed = _run_with_tool_interrupt(
         [
             sys.executable, str(agy_task),
             "--name", "oc-int", "--lane", "interactive", "--model", "gemini-4-neon-medium",
             "--interrupt-file", str(sig), "--interrupt-baseline", "base", "--timeout", "15",
         ],
-        check=False, input="插话测试", text=True, capture_output=True,
+        signal_file=sig, check=False, input="插话测试", text=True, capture_output=True,
         env={**base_env, "FAKE_OC_MODE": "readonly_hang"}, timeout=15,
     )
-    t1.join(timeout=2)
     r_int = json.loads(p_int.stdout.strip().splitlines()[-1])
     assert r_int["engine"] == "opencode" and r_int["status"] == "interrupted" and r_int["had_side_effect_tool"] is False
-    assert time.time() - t0 < 4.0
+    assert elapsed < 4.0
 
     sig2 = tmp_path / "oc-sig2"
     sig2.write_text("base", encoding="utf-8")
-    t2 = threading.Thread(target=_touch, args=(sig2,), daemon=True)
-    t2.start()
-    p_bash = subprocess.run(
+    p_bash, _ = _run_with_tool_interrupt(
         [
             sys.executable, str(agy_task),
             "--name", "oc-bash", "--lane", "interactive", "--model", "gemini-4-neon-medium",
             "--interrupt-file", str(sig2), "--interrupt-baseline", "base", "--timeout", "15",
         ],
-        check=False, input="副作用保护测试", text=True, capture_output=True,
+        signal_file=sig2, check=False, input="副作用保护测试", text=True, capture_output=True,
         env={**base_env, "FAKE_OC_MODE": "bash_finish"}, timeout=15,
     )
-    t2.join(timeout=2)
     r_bash = json.loads(p_bash.stdout.strip().splitlines()[-1])
     assert r_bash["ok"] is True and r_bash["engine"] == "opencode" and r_bash["text"] == "bash-done"
 

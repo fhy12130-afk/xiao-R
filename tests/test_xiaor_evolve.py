@@ -3084,6 +3084,71 @@ class PublicRepoGateTests(IsolatedHome):
         self.assertEqual(runner.git(self.repo, "status", "--porcelain"), b"")
         self.assertEqual(runner.git(self.repo, "worktree", "list", "--porcelain").count(b"worktree "), 1)
 
+    def test_candidate_companion_cannot_depend_on_private_files(self):
+        (self.repo / "tests").mkdir()
+        (self.repo / "tests/test_xiaor_cluster_core.py").write_text("def test_public(): pass\n")
+        self.commit_fixture()
+        # This test passes in private staging. The public overlay omits persona.md.
+        (self.candidate / "persona.md").write_text("private")
+        (self.candidate / "tests").mkdir()
+        companion = self.candidate / "tests/test_delivery.py"
+        companion.write_text(
+            "import unittest\nfrom pathlib import Path\n"
+            "class Delivery(unittest.TestCase):\n"
+            "    def test_private_dependency(self):\n"
+            "        self.assertTrue((Path(__file__).parents[1] / 'persona.md').is_file())\n"
+        )
+        result = runner.test_candidate(self.candidate)
+        self.assertFalse(result["ok"], result["output"])
+        self.assertIn("Public Repo Full CI Contract Gate FAILED", result["output"])
+        self.assertIn("unittest failed", result["output"])
+        self.assertIn("test_private_dependency", result["output"])
+        self.assertFalse(runner.public_ci.is_ci_infra_error(result["output"]))
+        self.assertEqual(runner.git(self.repo, "status", "--porcelain"), b"")
+
+    def test_refresh_only_fast_forwards_clean_managed_checkout_before_contracts(self):
+        self.commit_fixture()
+        managed = self.evolve / "public-repo"
+        self.evolve.mkdir(parents=True)
+        runner.git(self.home, "clone", self.repo, managed)
+        old = runner.git(managed, "rev-parse", "HEAD")
+        (self.repo / "tests").mkdir()
+        (self.repo / "tests/test_xiaor_cluster_core.py").write_text("def test_updated(): pass\n")
+        self.commit_fixture()
+
+        os.environ["XIAOR_PUBLIC_CI_REPO"] = str(managed)
+        runner._refresh_public_ci_repo(managed)
+        self.assertEqual(runner.git(managed, "rev-parse", "HEAD"), old)
+        del os.environ["XIAOR_PUBLIC_CI_REPO"]
+        dirty = managed / "unfinished"
+        dirty.touch()
+        runner._refresh_public_ci_repo(managed)
+        self.assertEqual(runner.git(managed, "rev-parse", "HEAD"), old)
+        dirty.unlink()
+
+        result = runner.verify_public_repo_ci(self.candidate)
+        self.assertTrue(result["ok"] and not result["skipped"], result["output"])
+        self.assertEqual(runner.git(managed, "rev-parse", "HEAD"), runner.git(self.repo, "rev-parse", "HEAD"))
+        self.assertEqual(runner.git(managed, "status", "--porcelain"), b"")
+
+    def test_refresh_uses_deploy_proxy_and_keeps_local_head_on_fetch_timeout(self):
+        del os.environ["XIAOR_PUBLIC_CI_REPO"]
+        key = self.home / ".ssh/id_ed25519_xiaor_deploy"
+        key.parent.mkdir()
+        key.touch()
+        with (
+            mock.patch.object(runner.shutil, "which", return_value="/usr/bin/nc"),
+            mock.patch.object(runner, "git", side_effect=[
+                b"", b"origin-url\n", subprocess.TimeoutExpired("git fetch", 20),
+            ]) as git,
+        ):
+            runner._refresh_public_ci_repo(self.repo)
+        self.assertEqual(git.call_args.args, (self.repo, "fetch", "origin", "main"))
+        self.assertEqual(git.call_args.kwargs["timeout"], 20)
+        ssh = shlex.split(git.call_args.kwargs["env"]["GIT_SSH_COMMAND"])
+        self.assertIn(str(key), ssh)
+        self.assertIn("ProxyCommand=nc -X connect -x 127.0.0.1:7890 %h %p", ssh)
+
     def test_gate_skips_nested_runs_but_requires_pytest_and_contracts(self):
         self.commit_fixture()
         with mock.patch.object(runner, "_find_ci_python", return_value="") as find_python:

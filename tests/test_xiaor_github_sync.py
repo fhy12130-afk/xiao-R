@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import shlex
 import shutil
 import subprocess
 import sys
@@ -150,6 +151,104 @@ class XiaorGithubSyncTests(unittest.TestCase):
             result = gate(self.clone)
         self.assertTrue(result["blocked_ci"])
         self.assertIn("no cluster contract tests", result["reason"])
+
+    def test_ci_python_rejects_python39_and_uses_main_venv_from_worktree(self):
+        ci = runpy.run_path(str(SYNC_BIN))["_ci"]
+        wt = self.root / "wt"
+        _git(self.clone, "worktree", "add", "--detach", str(wt), "HEAD")
+        python = shlex.quote(sys.executable)
+        legacy = self.root / "python3.9"
+        # Run the real probe with pytest available but a simulated older version.
+        legacy.write_text(
+            '#!/bin/sh\ntouch "$0.probed"\n'
+            f"exec {python} -c 'import sys, pytest; sys.version_info = (3, 9); exec(sys.argv[1])' \"$2\"\n"
+        )
+        legacy.chmod(0o755)
+        venv = self.clone / ".venv/bin/python"
+        venv.parent.mkdir(parents=True)
+        venv.write_text(f'#!/bin/sh\nexec {python} "$@"\n')
+        venv.chmod(0o755)
+        # Ignore any CI interpreters installed globally on the host.
+        available = {str(legacy), str(venv), sys.executable}
+        with (
+            patch.dict(os.environ, XIAOR_CI_PYTHON=str(legacy)),
+            patch("shutil.which", side_effect=lambda name: name if name in available else None),
+        ):
+            self.assertEqual(ci["find_ci_python"](self.home, wt), str(venv))
+        self.assertTrue((self.root / "python3.9.probed").exists())
+
+    def test_host_tool_prefers_path_then_real_home_then_ci_venv(self):
+        find_tool = runpy.run_path(str(SYNC_BIN))["_ci"]["find_host_tool"]
+        name = "xiaor-fixture-tool"
+        ci_py = self.clone / ".venv/bin/python"
+        paths = (self.root / "bin", self.home / "opt/bin", self.home / ".local/bin", ci_py.parent)
+        for directory in paths:
+            directory.mkdir(parents=True)
+            (directory / name).touch(mode=0o755)
+        with (
+            patch.dict(os.environ, PATH=str(paths[0]), HOME=str(self.root / "isolated")),
+            patch("pwd.getpwuid") as lookup,
+        ):
+            lookup.return_value.pw_dir = str(self.home)
+            for directory in paths:
+                tool = directory / name
+                self.assertEqual(find_tool(name, str(ci_py)), str(tool))
+                tool.chmod(0o644)
+            self.assertEqual(find_tool(name, str(ci_py)), "")
+
+    def test_missing_workflow_tools_fail_closed_as_infrastructure_errors(self):
+        ci = runpy.run_path(str(SYNC_BIN))["_ci"]
+        self._enable_ci()
+        workflow = self.clone / ".github/workflows/ci.yml"
+        with patch.dict(os.environ, XIAOR_DISABLE_RUFF_LINT="0", XIAOR_REQUIRE_GITLEAKS="1"):
+            for tool, step in (("ruff", "ruff check"), ("gitleaks", "gitleaks")):
+                with self.subTest(tool=tool):
+                    workflow.write_text(f"- run: {step}\n")
+                    result = ci["run_contracts"](self.clone, sys.executable, ruff_bin="", gitleaks_bin="")
+                    self.assertEqual(result, {
+                        "ok": False,
+                        "output": f"Public CI gate failed-closed: {tool} required by workflow is missing",
+                    })
+                    self.assertTrue(ci["is_ci_infra_error"](result["output"]))
+        workflow.write_text("- run: ruff check\n- run: gitleaks\n")
+        (self.clone / "xiaor-cluster/router-core/inbox_review.py").write_text("V = 2\n")
+        with patch.dict(os.environ, XIAOR_DISABLE_RUFF_LINT="1", XIAOR_REQUIRE_GITLEAKS="0"):
+            result = ci["run_contracts"](self.clone, sys.executable, ruff_bin="", gitleaks_bin="")
+        self.assertTrue(result["ok"], result)
+
+    def test_gitleaks_blocks_staged_overlay_and_latest_commit(self):
+        ci = runpy.run_path(str(SYNC_BIN))["_ci"]
+        workflow = self.clone / ".github/workflows/ci.yml"
+        workflow.parent.mkdir(parents=True)
+        workflow.write_text("- uses: gitleaks/gitleaks-action@v2\n")
+        (self.clone / "tests").mkdir()
+        (self.clone / "tests/test_xiaor_cluster_core.py").write_text("def test_ok(): pass\n")
+        (self.clone / "xiaor-cluster/router-core/inbox_review.py").write_text("# fixture-leak\n")
+        scanner = self.root / "gitleaks"
+        scanner.write_text(
+            "#!/bin/sh\n"
+            "printf '%s\\n' \"$@\" > gitleaks.args\n"
+            'case "$2" in\n'
+            "  --staged) git diff --cached ;;\n"
+            "  --log-opts=-1) git show HEAD ;;\n"
+            "esac | grep -F '+# fixture-leak' || exit 0\n"
+            "exit 1\n"
+        )
+        scanner.chmod(0o755)
+        for overlay, flag in ((True, "--staged"), (False, "--log-opts=-1")):
+            with self.subTest(flag=flag):
+                if not overlay:
+                    _git(self.clone, "commit", "-am", "fixture leak")
+                result = ci["run_contracts"](
+                    self.clone, sys.executable, ruff_bin="", gitleaks_bin=str(scanner), stage_overlay=overlay,
+                )
+                self.assertFalse(result["ok"], result)
+                self.assertIn("gitleaks failed (1)", result["output"])
+                self.assertIn("fixture-leak", result["output"])
+                self.assertEqual(
+                    (self.clone / "gitleaks.args").read_text().splitlines(),
+                    ["git", flag, "--redact", "--no-banner", str(self.clone)],
+                )
 
     def test_installed_cli_loads_protected_checks_from_home_argument(self):
         initial = self._enable_ci()
