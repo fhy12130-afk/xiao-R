@@ -8,6 +8,10 @@ from datetime import datetime, timezone, timedelta
 
 import mobile
 import router_core as core
+from alwayson import (
+    SPACED_MENU, _review_details, compact_menu_count, decision_recap, decision_topic, has_pending_review,
+    label_options,
+)
 
 REVIEW = """你是小r，在微信发出前替用户核实这一个问题。原通知和旧卡只用于定位。
 读现场资料，逐项检查：同一对象和这次事件现在还存在吗？是否已经答过、被后来安排取代或在授权内？有什么具体取舍只有用户能做？
@@ -15,14 +19,18 @@ REVIEW = """你是小r，在微信发出前替用户核实这一个问题。原�
 读看板时比较记录时间。主机掉线本身不能证明作业受影响。可由负责人先做的核查不发给用户。
 短期状态（费用、掉线、机器空闲等）须有近期直接证据，旧快照不算。长期未决定事项也要看有无后续记录。分工或旧提议单独不能证明用户必须决定。
 发件人的汇总与引用它的旧卡是同一来源。优先引用负责方的直接记录。尤其是不可逆的进一步操作：用户已经完成原先要求时，只有独立证据表明有新问题需要用户选择才能再推。仅凭关机、失联、可能收费、建议释放等记录均不能证明有实际费用或需要释放。
-如果资料显示这件事已经有了结果（用户答过、负责方已按某个选项执行或重投、被后来的安排取代、对象已不存在），返回 {"verdict":"resolved","source":"现场资料中的键","quote":"直接说明事项已解决的连续原文","reason":"哪条记录、什么时间说明已解决"}，这项会被关闭、不再提醒。
+已拍板后只有独立证据证实新风险使其中一项必须改判，才可对该项二次确认。此时 send 必须另附
+{"original_decision":"用户原决定及范围","completed_items":["已办妥子项"],"remaining_item":"仅剩的子项","new_risk":"新查明的具体风险"}。
+这些字段均须有现场依据，quote 要直接证明新风险。程序会先回溯再展示风险，其他字段只谈剩余子项的改判选项。证据不全返回 hold。首次提问省略这四个字段。
+除此以外，如果资料显示这件事已经有了结果（用户答过、负责方已按某个选项执行或重投、被后来的安排取代、对象已不存在），返回 {"verdict":"resolved","source":"现场资料中的键","quote":"直接说明事项已解决的连续原文","reason":"哪条记录、什么时间说明已解决"}，这项会被关闭、不再提醒。
 判断时以最新时间的记录为准：较早的“等用户定”被较晚的执行记录覆盖。
 如果不能核实，返回 {"verdict":"hold","reason":"具体缺的证据或相反记录"}。
 确实需要决定，返回 {"verdict":"send","source":"现场资料中的键","quote":"该来源里直接支持判断的连续原文",
 "context":"给第一次听说此事的人解释对象、它有什么用、这次发生了什么以及哪份记录说明现状",
 "stakes":"现在为何需要他判断，选不同做法或暂缓有什么具体后果",
 "advice":"你建议怎样选，为什么","question":"用白话问一个能直接回答的问题"}。
-一个字段一两句，整张卡控制在400个汉字。各字段在微信里分段显示并自动带标签，字段里不要写“建议”“请你定”之类的前缀，也不要用 Markdown 符号。保留原事项和原负责人，别创造新任务、数值或时限。
+一个字段一两句，整张卡控制在400个汉字。当前选项统一写作 A：…、B：…，多议题时程序会为每个字母加唯一议题前缀。各字段在微信里分段显示并自动带标签，字段里不要写“建议”“请你定”之类的前缀，也不要用 Markdown 符号。保留原事项和原负责人，别创造新任务、数值或时限。
+引用这些选项时写“选 A”或“选 B”，技术缩写、路径和文件名保持原样。
 不把技术细节当背景堆砌，必要的文件名、分支名和缩写当场解释。资料能定位主机时写明是哪一台，说明确切的执行前提，避免笼统说“本机”。"""
 
 
@@ -63,7 +71,10 @@ def resolve_option(history, user_reply, turn_id):
             or last.get("state", "open") != "open"):
         return None
     offer = last.get("content")
-    if not isinstance(offer, str) or _CLOSED.search(offer):
+    # Compact or space-only menus cannot supply an exact quote, and can make a separate
+    # punctuated menu in the same offer ambiguous.
+    if (not isinstance(offer, str) or _CLOSED.search(offer)
+            or SPACED_MENU.search(offer) or compact_menu_count(offer)):
         return None
     labels = list(_OPTION.finditer(offer))
     if len(labels) < 2:
@@ -152,8 +163,30 @@ def close_resolved(c, row, reason):
     print("decision auto-resolved", row["id"], reason[:120], flush=True)
 
 
+def _review_card(item, result, prefix=""):
+    # An old card can flag a reconfirmation, but only fresh evidence can justify it.
+    recap = decision_recap(result)
+    if not recap and _review_details(item, result):
+        raise ValueError("二次确认缺少原决定、已办子项、剩余子项或新风险")
+    card = dict(item, facts=result["context"], stakes=result["stakes"],
+                advice=result["advice"], question=result["question"])
+    fields = ("title", "facts", "stakes", "advice", "question")
+    for key in fields:
+        value = card[key].strip()
+        if not value:
+            return None
+        card[key] = label_options(value, prefix)
+    card["facts"] = recap + card["facts"]
+    if len("".join(card[k] for k in fields).encode()) < 1650:
+        return card
+    return None
+
+
 def verify_choice(c, choice, item):
-    row = c.execute("""select p.id,p.event,p.owner,e.worker as sender,e.source,e.body from phone_choices p join events e
+    row = c.execute("""select p.id,p.event,p.owner,e.worker as sender,e.source,e.body,
+        exists(select 1 from phone_choices q join events other on other.id=q.event
+               where q.id<>p.id and q.state='open' and other.status='open') as multiple
+        from phone_choices p join events e
         on e.id=p.event where p.id=? and p.state='open' and e.status='open'""",(choice,)).fetchone()
     if not row:
         return None
@@ -163,7 +196,11 @@ def verify_choice(c, choice, item):
         print("decision evidence unavailable",choice,type(error).__name__,flush=True)
         docs = {}
     payload = {"原通知":row["body"],"旧卡":item,"现场资料":docs}
-    signature = hashlib.sha256((REVIEW+json.dumps(payload,ensure_ascii=False,sort_keys=True)).encode()).hexdigest()
+    # Cards are checked separately, then batched across events. The choice id
+    # disambiguates identical titles even when the batch order changes.
+    multiple = row["multiple"] or has_pending_review()
+    prefix = f"{decision_topic(item['title'])}·P{choice}" if multiple else ""
+    signature = hashlib.sha256((REVIEW+prefix+json.dumps(payload,ensure_ascii=False,sort_keys=True)).encode()).hexdigest()
     previous = c.execute("select * from decision_reviews where choice=? and event=?",(choice,row["event"])).fetchone()
     now = int(time.time())
     if previous and now < previous["retry"] and signature == previous["signature"]:
@@ -183,12 +220,9 @@ def verify_choice(c, choice, item):
             if result.get("verdict") == "resolved" and verified and (result.get("reason") or "").strip():
                 close_resolved(c, row, f"{reason}（{source} · {quote}）")
                 return None
-            if result.get("verdict") == "send":
-                fields = [result[k].strip() for k in ("context","stakes","advice","question","quote")]
-                context,stakes,advice,question,quote = fields
-                if (verified and all(fields)
-                        and len(("".join(fields[:4])+item["title"]).encode()) < 1650):
-                    card = dict(item,facts=context,stakes=stakes,advice=advice,question=question)
+            if result.get("verdict") == "send" and verified:
+                card = _review_card(item, result, prefix)
+                if card:
                     reason = result["source"]+" · "+quote
                     retry = 300
         except (ValueError, KeyError, TypeError, AttributeError, OSError) as error:

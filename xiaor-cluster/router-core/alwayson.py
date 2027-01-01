@@ -17,6 +17,7 @@ import json
 import os
 import re
 import shlex
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -1309,11 +1310,154 @@ def fire_due_timers(c, record_event, *, resume_confirmations=True):
 
 # ---------------- 原语 4：Deferred Approval（review_gate 微信拍板联动） ----------------
 
-def list_pending_reviews():
-    out = []
-    if not os.path.isdir(REVIEW_DIR):
-        return out
-    for n in sorted(os.listdir(REVIEW_DIR)):
+DECISION_RULES = (
+    "同时有两个及以上未结待拍板议题（含此前和异步通知）时，保留每个选项的唯一议题前缀，禁止改写成裸字母。"
+    "二次确认首段先回溯用户原决定和已办妥的子项，再说明仅剩哪一项、发现了什么新风险，只对该项给出改判选项。"
+    "无新证据不重问。"
+)
+DECISION_PROMPT = DECISION_RULES + (
+    "多议题时每个议题用唯一短前缀，"
+    "选项、建议和追问都写全标签，如超算A/超算B、小店A/小店B，禁止裸写“选 A/选 B”。"
+    "裸字母有歧义时不猜、不执行。已拍板后只有核实的新风险才需局部二次确认。"
+)
+
+
+def decision_topic(title):
+    words = re.search(r"[\u4e00-\u9fffA-Za-z0-9]+", title or "")
+    return words[0][:4] if words else "议题"
+
+
+# Explicit menus can skip letters. Without a cue accept only the conventional
+# A/B series, so that paths, I/O and N/A in surrounding prose stay intact.
+_COMPACT_MENU = re.compile(
+    r"""(?P<series>
+        (?:
+            (?P<cue>选[择项]?|方案)[ \t]*
+            (?!(?:[Ii][ \t]*[/／][ \t]*[Oo]|[Nn][ \t]*[/／][ \t]*[Aa]))
+            [A-Za-z][ \t]*[/／、][ \t]*(?:(?:选[择项]?|方案)[ \t]*)?[A-Za-z]
+          | (?<![A-Za-z0-9_./／\\-])[Aa][ \t]*[/／、][ \t]*[Bb]
+        )
+        (?:[ \t]*[/／、][ \t]*[A-Za-z])*(?![A-Za-z0-9_/／\\-]|\.[A-Za-z0-9])
+    )""", re.VERBOSE,
+)
+_MENU_OPTION = re.compile(
+    _COMPACT_MENU.pattern + r"""|(?P<lead>
+        (?:
+            (?:选[择项]?|方案|回复?)[ \t]*
+          | (?:建议|推荐|还是|或者?)[ \t]*(?=(?:\*\*)?[（(]?[A-Da-d])
+          | (?P<marker>^[ \t]*(?:[-•*][ \t]+)?|[ \t]|[，,、；;：:。？?][ \t]*)
+            (?=(?:\*\*)?[（(]?[A-Za-z](?:\*\*)?(?:[ \t]*(?:[：、．()（）]|:(?![/\\])|或)|\.(?![.A-Za-z0-9])))
+          | (?:^|[，,、；;：:。？?])[ \t]*(?=[A-D][ \t]+[\u4e00-\u9fff])
+          | ^[ \t]*(?=(?:\*\*)?[A-Za-z](?:\*\*)?[ \t]*$)
+        )(?:\*\*)?[（(]?
+    )(?P<letter>[A-Za-z])
+    (?![A-Za-z0-9_\\-]|\.[A-Za-z0-9]|[ \t]*[/／、][ \t]*[A-Za-z](?![A-Za-z0-9]))
+    """, re.MULTILINE | re.VERBOSE,
+)
+
+
+def label_options(text, prefix):
+    if not prefix or not text:
+        return text
+
+    # Punctuation alone also occurs in O(n), units like (s), and key/value
+    # pairs. Infer a list only from a run of option markers starting at A.
+    markers = {m["letter"].upper() for m in _MENU_OPTION.finditer(text) if m["letter"]}
+    sequence = set()
+    for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
+        if letter not in markers:
+            break
+        sequence.add(letter)
+
+    def label(menu):
+        if menu["series"]:
+            return re.sub(r"[A-Za-z]", lambda m: prefix + m[0].upper(), menu[0])
+        if menu["marker"] is not None:
+            in_list = len(sequence) >= 2 and menu["letter"].upper() in sequence
+            standalone = menu["letter"] in "ABCD" and text.startswith("：", menu.end())
+            if not (in_list or standalone):
+                return menu[0]
+        return menu["lead"] + prefix + menu["letter"].upper()
+
+    return _MENU_OPTION.sub(label, text)
+
+
+RECONFIRM_FIELDS = ("original_decision", "completed_items", "remaining_item", "new_risk")
+
+
+def _review_details(req, dec):
+    """An empty decision field does not supersede evidence in the request."""
+    details = {}
+    for key in RECONFIRM_FIELDS:
+        for source in (dec, req):
+            value = source.get(key)
+            if isinstance(value, list):
+                value = [s for s in value if s is not None and (not isinstance(s, str) or s.strip())]
+            if value and (not isinstance(value, str) or value.strip()):
+                details[key] = value
+                break
+    return details
+
+
+def decision_recap(item):
+    """Keep the historical choice separate from the new menu."""
+    original, completed, remaining, risk = (item.get(key) for key in RECONFIRM_FIELDS)
+    if isinstance(completed, list) and all(isinstance(s, str) for s in completed):
+        completed = "、".join(s.strip() for s in completed if s.strip())
+    parts = (original, completed, remaining, risk)
+    if not all(isinstance(s, str) and s.strip() for s in parts):
+        return ""
+    return (f"你之前已拍板「{original.strip()}」。已办妥：{completed.strip()}。\n\n"
+            f"仅剩「{remaining.strip()}」需要二次确认。新风险：{risk.strip()}。\n")
+
+
+def _has_open_phone_choice():
+    """Scheduled briefings have no Router connection. Never create a database here."""
+    try:
+        path = xc.resolve_state_dir() / "router.sqlite"
+        if not path.is_file():
+            return False
+        with contextlib.closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True,
+                                               timeout=0.2)) as db:
+            return db.execute("""select 1 from phone_choices p join events e on e.id=p.event
+                                 where p.state='open' and e.status='open' limit 1""").fetchone() is not None
+    except (OSError, sqlite3.Error, RuntimeError):
+        # If the other store is unavailable, use a scoped label to avoid a collision.
+        return True
+
+
+def _prepare_review_questions(items):
+    counts = {}
+    multiple = len(items) > 1 or (len(items) == 1 and _has_open_phone_choice())
+    for item in items:
+        prefix = ""
+        if multiple:
+            topic = decision_topic(item["title"])
+            key = topic.casefold()
+            counts[key] = counts.get(key, 0) + 1
+            prefix = topic if counts[key] == 1 else f"{topic}·{counts[key]}"
+            item["title"] = label_options(item["title"], prefix)
+            answer, separator, conclusion = item["codex"].partition("：")
+            item["codex"] = label_options(answer, prefix) + separator + label_options(conclusion, prefix)
+            item["notes"] = [label_options(note, prefix) for note in item["notes"]]
+            for model in ("claude", "gemini"):
+                review = item.get(model)
+                if not isinstance(review, dict):
+                    continue
+                for key in ("answer", "summary", "reason"):
+                    if isinstance(review.get(key), str):
+                        review[key] = label_options(review[key], prefix)
+        # Patrol projects only id, at, title and question. Keep the question
+        # ready to display, with history separate from the current choices.
+        item["question"] = decision_recap(item) + label_options(item["question"] or "", prefix)
+
+
+def _pending_review_items():
+    try:
+        names = sorted(os.listdir(REVIEW_DIR))
+    except OSError:
+        return
+    for n in names:
         if n.startswith(".") or "selftest" in n:
             continue
         d = os.path.join(REVIEW_DIR, n)
@@ -1324,19 +1468,34 @@ def list_pending_reviews():
             dec = json.loads(Path(f"{d}/decision.json").read_text(encoding="utf-8")) if os.path.exists(f"{d}/decision.json") else {}
         except (OSError, ValueError):
             continue
-        if dec.get("status") != "pending_user":
+        if not isinstance(req, dict) or not isinstance(dec, dict) or dec.get("status") != "pending_user":
             continue
-        out.append({
+        details = _review_details(req, dec)
+        if details and not decision_recap(details):
+            # Hold only this review. Never reissue its options as a new decision.
+            print(f"复核 {n} 二次确认资料不完整，暂缓提问", file=sys.stderr)
+            continue
+        yield {
             "id": n,
             "gate": req.get("gate"),
             "title": req.get("title", ""),
             "question": req.get("question", ""),
-            "codex": f"{req.get('proposed_answer','-')}：{req.get('proposed_conclusion','')[:140]}",
+            "codex": f"{req.get('proposed_answer','-')}：{req.get('proposed_conclusion','')}",
             "claude": dec.get("claude"),
             "gemini": dec.get("gemini"),
-            "notes": dec.get("notes", []),
+            "notes": dec.get("notes") or [],
             "at": dec.get("at", ""),
-        })
+            **details,
+        }
+
+
+def has_pending_review():
+    return next(_pending_review_items(), None) is not None
+
+
+def list_pending_reviews():
+    out = list(_pending_review_items())
+    _prepare_review_questions(out)
     return out
 
 
@@ -1348,12 +1507,16 @@ def format_reviews_text():
     for it in items:
         c = it.get("claude") or {}
         g = it.get("gemini") or {}
+        question = it.get("question") or ""
+        if question:
+            question += "\n"
         lines.append(
-            f"\n• {it['id']}（闸门{it['gate']}）{it['title']}\n"
-            f"  Codex：{it['codex'][:100]}\n"
-            f"  Claude：{c.get('verdict','-')}/{c.get('answer','-')} {(c.get('summary') or '')[:80]}\n"
-            f"  Gemini：{g.get('verdict','-')}/{g.get('answer','-')} {(g.get('summary') or g.get('reason') or '')[:80]}\n"
-            f"  分歧：{'；'.join(it['notes'])[:120]}"
+            f"• {it['id']}（闸门{it['gate']}）{it['title']}\n"
+            f"{question}"
+            f"  Codex：{it['codex']}\n"
+            f"  Claude：{c.get('verdict','-')}/{c.get('answer','-')} {c.get('summary') or ''}\n"
+            f"  Gemini：{g.get('verdict','-')}/{g.get('answer','-')} {g.get('summary') or g.get('reason') or ''}\n"
+            f"  分歧：{'；'.join(it['notes'])}"
         )
     lines.append("\n👉 回复 `/approve <id> [理由]` 或 `/reject <id> <理由>`，或直接说白话让我代填。")
     return "\n".join(lines)
@@ -1404,7 +1567,6 @@ def live_state(scope="all", fresh=False):
 
 def live_gpu_status():
     """实时查近 5 分钟 GPU 采样（samples.db 表 s）+ 当前在线 AutoDL 队列（q ls），秒级返回。"""
-    import sqlite3
     from concurrent.futures import ThreadPoolExecutor
     now = time.time()
     lines = [f"实时采样截至：{datetime.fromtimestamp(now, _resolve_tz()).strftime('%m-%d %H:%M:%S')}"]
@@ -1564,6 +1726,7 @@ def review_batch_with_gemini(batch_prompt, persona_text):
         "实况优先于旧看板，已恢复的异常不报，节选缺项不代表已恢复。",
         "仅主线结论改变、复核分歧或需用户拍板、需用户动手的故障、到点定时提醒设 notify=true。"
         "urgency 仅严重故障、主机宕机、定时提醒为 high，其余通知 normal。静默时 notify=false、low、message 为空串。",
+        DECISION_PROMPT,
         f"只输出四字段 JSON，不展开推理。reason 一句≤{INBOX_REASON_CHARS}字。message 一条中文微信≤{INBOX_MESSAGE_CHARS}字且≤1400 UTF-8 字节，"
         "说清 worker、重点和选项后果，不用黑话、Markdown 或固定口令。ml-train 实验带 Idea 编号和一句白话，过滤内部代号。"
         'message 只能写给用户看的纯中文正文，严禁把 JSON 对象或 {"notify":...} 塞进 message。',
@@ -1679,8 +1842,6 @@ def insert_turns(c, sid, pairs, ts=None):
 
 def persist_turns_safe(c, sid, pairs, ts=None, *, retries=3):
     """安全持久化对话历史：遇锁回滚并退避重试，最终失败仅记日志不抛异常，防止已产生副作用的回合被外层误重跑。"""
-    import sqlite3
-
     if not pairs:
         return True
     for attempt in range(max(1, int(retries))):
@@ -1748,7 +1909,7 @@ def fallback_chat_with_gemini(
         "当前主模型网关暂时不可用，由你（Gemini 只读兜底模式）直接回复用户在微信/客户端的问题。\n"
         f"约束：只能只读回答与查询 {BOARD} 下已有信息，**不要声称自己执行了派工、改文件或拍板写盘**；"
         "如果用户想直接拍板复核或设定时器，告诉他可以直接发 `/approve <id>`、`/reject <id> <理由>` 或 `/timers +2h 内容`（零模型立即生效）。\n"
-        "回复简洁自然，手机好读。\n\n"
+        f"{DECISION_PROMPT}\n回复简洁自然，手机好读。\n\n"
         f"=== 最近对话 ===\n{hist_txt}\n\n"
         f"=== 全集群此刻六维实时实况 ===\n{live_all}\n\n"
         f"=== SUMMARY.md ===\n{summary}\n\n"
@@ -1897,6 +2058,24 @@ def is_selfrun(sid, origin):
     return str(sid).startswith("self-") or str(origin).startswith(("timer:", "self"))
 
 
+_BARE_CHOICE = re.compile(
+    r"(?:(?<!\w)|(?<=选)|(?<=选择)|(?<=选项)|(?<=方案)|(?<=回复)|(?<=还是)|(?<=或))"
+    r"([AB])(?![A-Za-z0-9])(\*{0,2}[：:、.．)）])?", re.I,
+)
+SPACED_MENU = re.compile(r"^[ \t]*A[ \t]+\S[^\n]*\n\s*B[ \t]+\S", re.I | re.M)
+
+
+def compact_menu_count(offer):
+    """Count choice lists, excluding reply instructions and prose like 对比 A、B 两组."""
+    count = 0
+    for menu in _COMPACT_MENU.finditer(offer):
+        if not menu["cue"]:
+            if not re.search(r"[/／]", menu[0]) or re.search(r"回复?[ \t]*[：:]?[ \t]*$", offer[:menu.start()]):
+                continue
+        count += 1
+    return count
+
+
 def confirmed_option(history, text):
     """Only collapse identical replies to the immediately preceding A/B offer."""
     if not history or history[-1].get("role") != "assistant" or history[-1].get("_proactive"):
@@ -1905,11 +2084,23 @@ def confirmed_option(history, text):
     if not match:
         return ""
     offer = history[-1].get("content") or ""
-    labels = re.findall(r"(?<![A-Za-z0-9])([AB])\*{0,2}[：:、.．)）]", offer, re.I)
-    if re.search(r"选|方案|回复|确认|拍板|[?？]", offer):
-        labels += re.findall(r"(?<![A-Za-z0-9])([AB])(?![A-Za-z0-9])", offer, re.I)
-    if {label.upper() for label in labels} == {"A", "B"} or re.search(
-            r"(?:^|\n)\s*A\s+.+\n\s*B\s+\S", offer, re.I):
+    # A suffix in 超算A or 小店B is not a bare choice. Never collapse two
+    # independent A/B menus into one confirmation by taking their set.
+    question = re.search(r"选|方案|回复|确认|拍板|[?？]", offer)
+    matches = list(_BARE_CHOICE.finditer(offer))
+    labels = [m[1].upper() for m in matches if m[2]]
+    # Count all space-delimited menus too, even without a question keyword.
+    # Keep the usual "回复 A/B" footer out of the menu count.
+    for _ in SPACED_MENU.finditer(offer):
+        labels.extend(("A", "B"))
+    compact = compact_menu_count(offer)
+    if compact > 1 or (compact and set(labels) == {"A", "B"}):
+        return ""
+    if question and set(labels) != {"A", "B"}:
+        labels = [m[1].upper() for m in matches]
+    if labels.count("A") > 1 and labels.count("B") > 1:
+        return ""
+    if set(labels) == {"A", "B"}:
         return match[1]
     return ""
 
@@ -2261,6 +2452,21 @@ def _recent_worker_sessions_hint(workers_list):
     return hints
 
 
+def _compact_review(item):
+    """Bound background evidence only. The review tool and WeChat keep full text."""
+    excerpt = {key: item[key] for key in ("id", "gate", "title", "at") if key in item}
+    excerpt["question"] = inbox_excerpt(item.get("question") or "", 240)
+    excerpt["codex"] = inbox_excerpt(item.get("codex") or "", 140)
+    for model in ("claude", "gemini"):
+        review = item.get(model)
+        if isinstance(review, dict):
+            excerpt[model] = {key: inbox_excerpt(str(review[key]), 80)
+                              for key in ("verdict", "answer") if review.get(key)}
+            excerpt[model]["summary"] = inbox_excerpt(review.get("summary") or review.get("reason") or "", 100)
+    excerpt["notes"] = inbox_excerpt("；".join(item.get("notes") or []), 120)
+    return excerpt
+
+
 def _compact_context_pack(c, workers_list, tz=None, *, wechat=False, background=False):
     import casebook
 
@@ -2289,7 +2495,7 @@ def _compact_context_pack(c, workers_list, tz=None, *, wechat=False, background=
         facts = [t[2] for t in scored_facts[:3]]
     revs = []
     with contextlib.suppress(Exception):
-        revs = list_pending_reviews()[:6]
+        revs = [_compact_review(item) for item in list_pending_reviews()[:6]]
     timers = []
     with contextlib.suppress(Exception):
         timers = list_timers(c, tz=cur_tz)[:8]

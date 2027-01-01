@@ -1271,6 +1271,7 @@ def ask(c, sid, text, origin, *, review=None, long=False, model_override=None):
     if core_rules:
         sysmsg += "\n核心称谓与红线\n" + "\n".join(core_rules)
     report_prompt = memory.development_report_prompt(c, ROOT)
+    sysmsg += "\n\n## 待拍板事项与二次确认\n" + alwayson.DECISION_PROMPT
     sysmsg += ROOT_CAUSE_PROMPT + report_prompt
     background = alwayson.is_selfrun(sid, origin)
     messages = []
@@ -2198,7 +2199,8 @@ def _resume_confirmation(c, tid, payload):
              "confirmation_ready": still_current}
     allowed = (alwayson._READ_ONLY_TOOLS - {"web_search"}) | {"assign", "memory_write", "set_timer"}
     report_prompt = memory.development_report_prompt(c, ROOT)
-    prompt = (PERSONA.read_text() + "\n" + INSTRUCTIONS.read_text() + ROOT_CAUSE_PROMPT + report_prompt
+    prompt = (PERSONA.read_text() + "\n" + INSTRUCTIONS.read_text() + "\n" + alwayson.DECISION_PROMPT
+              + ROOT_CAUSE_PROMPT + report_prompt
               + alwayson.stalled_prompt(state["previous_stall"]))
     finish = (partial(_development_report, workspace=xc.resolve_path(None, "workspace", "router/workspace"),
                       question=offer) if report_prompt else None)

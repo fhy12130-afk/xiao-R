@@ -124,6 +124,13 @@ class ConfirmedDispatchTests(unittest.TestCase):
             self.assertIn(f"- {name}(", prompt)
         self.assert_executed_once()
 
+    def test_router_prompt_scopes_concurrent_and_reopened_decisions(self):
+        self.send(["晚间还有哪些事需要我决定？"], plan("没有待决事项。"))
+        prompt = self.prompts[0][1]
+        for rule in ("此前和异步通知", "超算A/超算B", "小店A/小店B",
+                     "首段先回溯用户原决定和已办妥的子项", "只对该项给出改判选项"):
+            self.assertIn(rule, prompt)
+
     def test_short_answers_automatically_record_the_exact_option_and_turn(self):
         for count, (reply, index) in enumerate(
                 [("a", 0), ("A", 0), ("选A", 0), ("选 a", 0), ("b", 1), ("C", 2)], 1):
