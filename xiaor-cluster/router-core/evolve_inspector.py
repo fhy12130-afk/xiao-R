@@ -5,6 +5,7 @@ import json
 import re
 import time
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 
 import alwayson
@@ -100,14 +101,13 @@ def _traces(home, since, now, tz):
     traces = []
     has_conversations = False
     # Use mtime only to skip cold archives. Individual row timestamps decide inclusion.
-    oldest = min(since, time.time() - 86400)
     for path in (home / "router/sessions").glob("*.jsonl"):
         lines = []
         hops = 0
         has_user = False
         started = None
         try:
-            if path.is_symlink() or not path.is_file() or path.stat().st_mtime < oldest:
+            if path.is_symlink() or not path.is_file() or path.stat().st_mtime < since:
                 continue
             for row in evolve_client._rows(path):
                 stamp = alwayson.parse_ts_epoch(row.get("timestamp", row.get("ts")), tz=tz)
@@ -147,7 +147,8 @@ def _usage(path, since, now):
                                  for k in ("steps", "tool_calls", "seconds"))
         if (steps >= 5 or calls >= 6 or (row.get("name") == "router-chat" and seconds > 45)
                 or str(row.get("status")).lower() in ("failed", "failure", "error", "timeout", "stalled", "loop")):
-            fields = ("ts", "time", "name", "status", "steps", "tool_calls", "seconds", "error")
+            fields = ("ts", "time", "name", "status", "steps", "tool_calls", "seconds",
+                      "queue_seconds", "exec_seconds", "error")
             anomalies.append(alwayson._brief_evidence({k: row[k] for k in fields if k in row}, 350))
     return "\n".join(anomalies)
 
@@ -234,15 +235,45 @@ def _submit(home, today, findings):
     return submitted
 
 
+def _inspection_delay(now, tz):
+    """Reserve 03:00–03:35 local time for the dream run, outside the model queue."""
+    local = datetime.fromtimestamp(now, tz)
+    if local.hour == 3 and local.minute < 35:
+        return (local.replace(minute=35, second=0, microsecond=0) - local).total_seconds()
+    return 0
+
+
 def run_nightly_dialogue_inspection(home: Path, *, state: Path | None = None,
                                     usage_path: Path | None = None, dry: bool = False,
                                     use_llm: bool = True, now: float | None = None, llm_fn=None) -> dict:
-    """Read only the external logs. No router state initialization is needed, even on a fresh install."""
+    """Return the inspection result synchronously. Only live jobs wait for the nightly window."""
     home = Path(home)
+    live = now is None and not dry and use_llm and llm_fn is None
     now = time.time() if now is None else now
-    since = now - 86400
     tz = perf_audit._resolve_audit_tz(home)
     today = datetime.fromtimestamp(now, tz).date().isoformat()
+    if not live:
+        return _inspect(home, now, tz, today, usage_path, dry, use_llm, llm_fn)
+
+    # Keep the wait and submission in the caller's lifetime. A separate lock
+    # leaves the proposal inbox available and is released even on interruption.
+    path = evolve_client._data(home, "evolve", "reports", f"nightly-review-{today}.json")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with memory_daily.file_lock(path.parent / ".nightly-review.lock", blocking=False) as acquired:
+        if not acquired:
+            return {"ok": False, "skipped": "already_running", "date": today}
+        try:
+            previous = evolve_client._json(path, None)
+        except ValueError:
+            previous = None
+        if (isinstance(previous, dict) and previous.get("ok") is True and not previous.get("skipped")
+                and previous.get("date") == today and isinstance(previous.get("findings"), list)):
+            return previous
+        return _inspect(home, now, tz, today, usage_path, dry, use_llm, llm_fn, live=True)
+
+
+def _inspect(home, now, tz, today, usage_path=None, dry=False, use_llm=True, llm_fn=None, *, live=False):
+    since = now - 86400
     empty = {"ok": True, "findings": [], "submitted": [], "morning_digest": ""}
     episodes, wechat = _wechat(since, now, tz)
     has_conversations, traces = _traces(home, since, now, tz)
@@ -252,24 +283,36 @@ def run_nightly_dialogue_inspection(home: Path, *, state: Path | None = None,
         return {**empty, "skipped": "no_llm"}
     usage = _usage(usage_path or Path.home() / ".local/state/agy-task/usage.jsonl", since, now)
     material = f"{wechat}\n{traces}\n{usage}"
+    if live:
+        delay = _inspection_delay(time.time(), tz)
+        if delay:
+            time.sleep(delay)
+
+    # Keep the original evidence window, but recheck pending proposals and
+    # allowed modules just before calling the model.
+    from router_core import nightly_json
+
     allowed = _modules(home)
     active, _ = _tickets(home)
     prompt = (PROMPT + "可改模块 " + "、".join(sorted(allowed))
               + "\n待处理 code " + ("、".join(sorted(active)) or "无")
               + "\n\n送审材料\n" + material)
-    data = (llm_fn(prompt, SCHEMA) if llm_fn else
-            memory_daily.agy_json("evolve-dialogue-inspector", prompt, SCHEMA,
-                                  tier="deep", lane="xiaor-bg", timeout=420))
+    name = "evolve-dialogue-inspector"
+    timeout = 420
+    if dry and llm_fn is None:
+        # agy_json enforces the model timeout and also allows for lock wait and process overhead.
+        llm_fn = partial(memory_daily.agy_json, name, tier="deep", timeout=timeout, lane="xiaor-bg")
+        timeout = None
+    attempts = []
+    data = nightly_json(name, prompt, SCHEMA, timeout=timeout, llm_fn=llm_fn, attempts=attempts)
+    report = {**empty, "ts": now, "date": today, "reviewed_episodes": len(episodes), "attempts": attempts}
     if not isinstance(data, dict) or not isinstance(data.get("findings"), list):
-        return {**empty, "skipped": "llm_unavailable"}
+        return {**report, "ok": False, "skipped": "llm_unavailable"}
     findings, rejected = _validate(data, material, allowed)
     digest = data.get("morning_digest")
-    report = {
-        "ok": True, "ts": now, "date": today, "reviewed_episodes": len(episodes),
-        "findings": findings, "rejected_ungrounded": rejected,
-        "submitted": [] if dry else _submit(home, today, findings),
-        "morning_digest": alwayson._brief_evidence(digest, 180) if isinstance(digest, str) else "",
-    }
+    report.update(findings=findings, rejected_ungrounded=rejected,
+                  submitted=[] if dry else _submit(home, today, findings),
+                  morning_digest=alwayson._brief_evidence(digest, 180) if isinstance(digest, str) else "")
     if not dry:
         path = evolve_client._data(home, "evolve", "reports", f"nightly-review-{today}.json")
         evolve_client._dump(path, report)

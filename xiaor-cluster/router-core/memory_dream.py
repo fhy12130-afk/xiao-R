@@ -24,6 +24,7 @@ from pathlib import Path
 
 import memory_daily as md
 import memory_index as mi
+import person_store
 import xiaor_config as xc
 
 WEIGHTS = {"relevance": 0.30, "frequency": 0.24, "diversity": 0.15, "recency": 0.15,
@@ -32,6 +33,7 @@ PROMOTE_MIN_SCORE = 0.55
 PROMOTE_MIN_DAYS = 2
 MAX_PROMOTE_PER_NIGHT = 6
 MAX_CONFLICT_PROMOTE = 4
+PERSON_MERGE_BATCH_SIZE = 20
 SHADOW_NIGHTS = 7
 LOSS_FENCE = 0.15
 MEMORY_MAX_CHARS = 6000
@@ -72,6 +74,15 @@ EVAL_SCHEMA = {
         "id": {"type": "integer"}, "question": {"type": "string"}, "expect": {"type": "string"}},
         "required": ["id", "question", "expect"]}}},
     "required": ["items"],
+}
+PERSON_MERGE_SCHEMA = {
+    "type": "object",
+    "properties": {"merges": {"type": "array", "items": {
+        "type": "object",
+        "properties": {key: {"type": "string"} for key in ("category", "from_subject", "to_subject")},
+        "required": ["category", "from_subject", "to_subject"],
+    }}},
+    "required": ["merges"],
 }
 
 
@@ -715,6 +726,89 @@ def _write_diary(home, today, light_out, rem_out, deep_out, eval_out):
     _atomic(p["dreams"], new.rstrip() + "\n")
 
 
+def merge_person_topics(payload, *, batch_size=PERSON_MERGE_BATCH_SIZE, llm_fn=None, attempts=None,
+                        batch_stats=None):
+    """Return one merge map, or None if every nonempty batch failed."""
+    from router_core import nightly_json
+
+    if batch_size < 1:
+        raise ValueError("batch_size must be positive")
+    topics = payload["topics"]
+    merges = []
+    failed = succeeded = 0
+    for start in range(0, len(topics), batch_size):
+        batch = topics[start:start + batch_size]
+        prompt = json.dumps({**payload, "topics": batch}, ensure_ascii=False)
+        data = nightly_json("dream-person-merge", prompt, PERSON_MERGE_SCHEMA, timeout=300,
+                            llm_fn=llm_fn, attempts=attempts)
+        if not data or not isinstance(data.get("merges"), list):
+            failed += 1
+            continue
+        succeeded += 1
+        # A model response must not rename a subject belonging to another batch.
+        sources = {(topic["category"], topic["subject"]) for topic in batch}
+        for item in data["merges"]:
+            if (isinstance(item, dict) and isinstance(item.get("category"), str)
+                    and isinstance(item.get("from_subject"), str)
+                    and isinstance(item.get("to_subject"), str)
+                    and (item["category"], item["from_subject"]) in sources):
+                merges.append(item)
+    if batch_stats is not None:
+        batch_stats["failed_batches"] = batch_stats.get("failed_batches", 0) + failed
+        batch_stats["successful_batches"] = batch_stats.get("successful_batches", 0) + succeeded
+    if failed and not succeeded:
+        return None
+    return {"merges": merges, "failed_batches": failed}
+
+
+def _person_revision(directory):
+    """Identify the store inputs without copying observations into the dream summary."""
+    revision = {}
+    for name in ("observations.jsonl", "vetoed.md"):
+        try:
+            info = (directory / name).lstat()
+        except FileNotFoundError:
+            continue
+        revision[name] = [info.st_ino, info.st_size, info.st_mtime_ns]
+    return revision
+
+
+def _dream_person_merge(home):
+    store_home = home if home is not None else xc.xiaor_home()
+    directory = Path(store_home) / "router/person"
+    if not (directory / "observations.jsonl").is_file():
+        return {"skipped": "no_observations"}
+    # The run lock serializes simultaneous launches. A second launch after a
+    # successful run can reuse its result only for the same night's unchanged inputs.
+    revision = _person_revision(directory)
+    with contextlib.suppress(OSError, ValueError):
+        last = json.loads(paths(home)["last"].read_text(encoding="utf-8"))
+        if isinstance(last, dict) and last.get("date") == _today().isoformat():
+            prior = last.get("person_merge")
+            if (isinstance(prior, dict) and prior.get("revision") == revision
+                    and prior.get("successful_batches") and not prior.get("failed_batches") and "error" not in prior):
+                return {**prior, "reused": True}
+    summary = {"attempts": [], "failed_batches": 0, "successful_batches": 0}
+
+    def merge(payload):
+        try:
+            return merge_person_topics(payload, attempts=summary["attempts"], batch_stats=summary)
+        except Exception as exc:
+            # The store tolerates callback failures. Keep them visible in the diary summary.
+            summary["error"] = type(exc).__name__
+            return None
+
+    # One distillation per run. The store rechecks the snapshot and owner
+    # vetoes after all batches, before applying the combined result.
+    person_store.distill_observations(store_home, merge_fn=merge)
+    if summary["failed_batches"] and not summary["successful_batches"]:
+        summary.setdefault("error", "all_batches_failed")
+    if (summary["successful_batches"] and not summary["failed_batches"] and "error" not in summary
+            and _person_revision(directory) == revision):
+        summary["revision"] = revision
+    return summary
+
+
 def run(*, home: Path | None = None, state: Path | None = None, use_llm: bool = True) -> dict:
     p = ensure_layout(home)
     # Admission lock only; owner commands use the short-lived commit lock.
@@ -726,6 +820,13 @@ def run(*, home: Path | None = None, state: Path | None = None, use_llm: bool = 
 
 def _run(home, state, use_llm):
     today = _today().isoformat()
+    # Use the start of the 03:00 dream window, ahead of REM, evaluation and inspection.
+    person_out = {"skipped": "no_llm"}
+    if use_llm:
+        try:
+            person_out = _dream_person_merge(home)
+        except Exception as exc:
+            person_out = {"error": type(exc).__name__}
     with contextlib.suppress(Exception):
         md.flush(home=home, state=state, force=True, use_llm=use_llm)
     mi.refresh(home=home, state=state)
@@ -738,7 +839,7 @@ def _run(home, state, use_llm):
         eval_out = {"ran": False, "reason": f"{type(exc).__name__}: {exc}"[:160]}
     _write_diary(home, today, light_out, rem_out, deep_out, eval_out)
     summary = {"date": today, "light": light_out, "rem": {k: rem_out.get(k) for k in ("themes", "conflicts", "error")},
-               "deep": deep_out, "eval": eval_out}
+               "deep": deep_out, "eval": eval_out, "person_merge": person_out}
     _atomic(paths(home)["last"], json.dumps(summary, ensure_ascii=False, indent=2))
     git_snapshot(home, f"dream {today}: +{len(deep_out['applied'])} ({deep_out['mode']})")
     mi.refresh(home=home, state=state, blocking=False)

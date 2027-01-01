@@ -12,6 +12,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -137,6 +138,94 @@ def lock(name):
 
 def workers():
     return sorted(p.name for p in (ROOT / "workers").iterdir() if p.is_dir() and (p / "worker.env").is_file())
+
+
+def _nightly_agy(name, prompt, schema, *, timeout=300):
+    """Keep the agy-task envelope. memory_daily.agy_json discards failure status and steps."""
+    with tempfile.TemporaryDirectory(prefix="nightly-") as td:
+        path = Path(td) / "schema.json"
+        path.write_text(json.dumps(schema, ensure_ascii=False), encoding="utf-8")
+        # agy-task counts its own lock wait against --timeout. Queue in Router
+        # and ask for immediate admission so each admitted call gets the full budget.
+        cmd = [str(BIN / "agy-task"), "--name", name, "--lane", "xiaor-bg", "--tier", "deep",
+               "--no-tools", "--cwd", td, "--schema", str(path), "--lock-wait", "0",
+               "--timeout", str(timeout)]
+        try:
+            proc = subprocess.run(cmd, input=prompt, text=True, capture_output=True, timeout=timeout + 10)
+            result = json.loads(proc.stdout.strip().splitlines()[-1])
+        except subprocess.TimeoutExpired:
+            return {"status": "timeout"}  # Unknown progress, unsafe to assume zero steps.
+        except (OSError, ValueError, IndexError):
+            return {"status": "error"}
+        if not isinstance(result, dict) or (result.get("ok") is True and proc.returncode):
+            return {"status": "error"}
+        return result
+
+
+def _nightly_attempt(invoke, *, queue_timeout=600):
+    queued = started = time.monotonic()
+    delay = 5
+    while True:
+        result = invoke()
+        ended = time.monotonic()
+        if not isinstance(result, dict):
+            result = {"status": "error"}
+        if (result.get("status") != "busy" or result.get("steps") or result.get("tool_calls")
+                or result.get("had_side_effect_tool")):
+            return result, started - queued, ended - started
+        remaining = queue_timeout - (ended - queued)
+        if remaining <= 0:
+            return {"status": "timeout", "steps": 0, "phase": "queue"}, ended - queued, 0
+        # Even a short final wait earns one last nonblocking admission probe.
+        time.sleep(min(delay, remaining))
+        delay = min(delay * 2, 30)
+        started = time.monotonic()
+
+
+def nightly_json(name, prompt, schema, *, timeout=300, queue_timeout=600, llm_fn=None, attempts=None):
+    """Share one queue budget across at most two read-only execution attempts.
+
+    For callbacks that enforce their own deadline, timeout=None records elapsed
+    time without applying a second cutoff to provider startup and lock wait.
+    """
+    def invoke():
+        if llm_fn is not None:
+            data = llm_fn(prompt, schema)
+            # Legacy callbacks can return the decoded payload directly. A
+            # declared "ok" or "status" belongs to the payload, while extra
+            # task fields (e.g. steps or nested data) still identify envelopes.
+            if isinstance(data, dict):
+                fields = data.keys()
+                if fields <= schema.get("properties", {}).keys() or fields.isdisjoint(("ok", "status")):
+                    return {"ok": True, "data": data}
+            return data
+        return _nightly_agy(name, prompt, schema, timeout=timeout)
+
+    remaining_queue = queue_timeout
+    for attempt in range(2):
+        result, queue_seconds, exec_seconds = _nightly_attempt(invoke, queue_timeout=remaining_queue)
+        remaining_queue = max(0, remaining_queue - queue_seconds)
+        # agy-task enforces --timeout itself. Launch and result collection are
+        # included in our elapsed time, and bounded by subprocess.run's watchdog.
+        if llm_fn is not None and timeout is not None and exec_seconds > timeout:
+            result = {**result, "ok": False, "status": "timeout"}
+        ok = result.get("ok") is True and isinstance(result.get("data"), dict)
+        status = "ok" if ok else result.get("status")
+        if not isinstance(status, str) or not status.strip() or (not ok and status == "ok"):
+            status = "error"
+        phase = result.get("phase") or "execution"
+        if attempts is not None:
+            attempts.append({"name": name, "status": status, "steps": result.get("steps"),
+                             "phase": phase,
+                             "queue_seconds": queue_seconds, "exec_seconds": exec_seconds})
+        if ok:
+            return result["data"]
+        if (attempt or phase != "execution" or status != "timeout"
+                or type(result.get("steps")) is not int or result["steps"] != 0
+                or result.get("tool_calls", 0) != 0 or result.get("had_side_effect_tool")):
+            break
+        time.sleep(5)
+    return None
 
 
 class DispatchRejected(ValueError):
